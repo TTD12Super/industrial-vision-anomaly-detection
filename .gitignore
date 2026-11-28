@@ -17,3 +17,17 @@ artifacts/predictions/
 # Local environment
 .env
 **/__pycache__/
+# Generated Python bytecode and test caches
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+
+# Local virtual environments and environment overrides
+.venv/
+venv/
+.env.*
+!.env.example
+
+# Local secret material
+.secrets/
+secrets.local/

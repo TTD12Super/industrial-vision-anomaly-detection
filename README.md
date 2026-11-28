@@ -167,11 +167,19 @@ production database. The live database suites were not run as part of Phase
 
 The repository also retains notebooks, `predict.py`, dataset preparation,
 `scripts/run_production.py`, detector comparison tools, and historical
-baseline/performance reports. They support research and offline evaluation;
-they are separate from the FastAPI startup path described here and may read
-datasets or write generated reports. Review the individual command before
-running it. The historical anomaly-score report at `reports/final_report.md`
-is not the Phase 5 product-classification result.
+baseline/performance reports. These are offline workflows, separate from the
+FastAPI serving path. The offline pipeline now includes exact-first
+classification/anomaly orchestration, PatchCore and PaDiM localization
+branches, and optional heatmap refinement; these options are not automatically
+activated by FastAPI and do not replace its exact-kNN image decision. Dinomaly,
+AnomalyCLIP, VisA, and nested-classifier results are separate exploratory
+benchmarks, not production behavior or a new deployment guarantee. Some MVTec
+anomaly comparisons used the official test split after it had informed earlier
+method/resolution choices. See [evaluation evidence](docs/evaluation-results.md)
+for their scope and limitations. Review each command before running it; research
+commands may read datasets or write generated reports. The historical anomaly-
+score report at `reports/final_report.md` is not the Phase 5
+product-classification result.
 
 Useful existing references include [`AI config/model.md`](<AI config/model.md>),
 [`AI config/MULTI_DETECTOR_IMPLEMENTATION.md`](<AI config/MULTI_DETECTOR_IMPLEMENTATION.md>),

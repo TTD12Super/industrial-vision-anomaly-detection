@@ -151,3 +151,31 @@ live backend, MongoDB, and inference were not run. The full test suite results
 were generated before this documentation phase and are not rerun here.
 
 Evidence: `reports/production/phase9_2_production_configuration_20261127T100120Z_91c2/phase9_2_production_configuration_report.md`.
+
+## Separate offline research results added on `develop`
+
+These reports describe experimental workflows and must not be read as changes
+to the current FastAPI decision path. In the offline `exact_first` workflow,
+exact kNN remains the decision authority; separate PatchCore and PaDiM
+localization branches run only after an exact-first DEFECT result. Optional
+refiners have configuration-specific threshold directories. The backend
+serving adapter continues to call the exact-kNN `infer_image` path and does
+not require PatchCore, PaDiM, or refiner artifacts.
+
+| Evidence | Scope and reported result | Interpretation limit |
+|---|---|---|
+| [Nested GOOD-only classification CV](../reports/experiments/goal_15_category_classification_nested_cv/README.md) | 2,540 MVTec train/good embeddings; five outer folds; fixed classifier and nested model selection both reported 100% out-of-fold accuracy/macro F1. | No defective images, unknown products, camera shift, or physical/session grouping; exploratory in-domain evidence. Production weights were not changed. |
+| [MVTec heatmap comparison](../reports/experiments/goal_15_category_heatmap_methods_320/README.md) | Raw PatchCore, DINO affinity, open5, and exact-kNN localization compared on 1,725 MVTec test images; raw PatchCore retained as the comparison baseline. Exact kNN reported lower pixel AP and only 1,722/1,725 maps. | The official test had informed earlier method/resolution choices; comparison is exploratory, not an untouched final estimate. Exact decoded-pixel audit found no cross-split exact matches but does not exclude perceptual/session leakage. |
+| [AnomalyCLIP relation-map benchmark](../reports/experiments/goal_15_category_screw_heatmap_transfers_anomalyclip_336_mps_run2/REPORT.md) | MVTec 15-category exploratory maps; three variants reported macro Pixel AP 31.68% (raw), 21.65% (relation map), and 33.83% (fusion). | Thresholded precision/recall/F1 use category-specific thresholds. The official test split had previously been inspected; this is exploratory, not production evidence. Per-image score tensors were not retained for recalculating alternative metrics. |
+| [VisA capsules benchmark](../reports/experiments/goal_heatmap_external_visa/README.md) | Separate capsules-only transfer benchmark; raw PatchCore reported Pixel AP 30.104% and AUROC 97.636% in its report. | A separate external-data experiment, not MVTec or Inspectra production validation; the benchmark used its public test set and is exploratory. No VisA data is included in the runtime candidate. |
+| [Dinomaly feasibility pilot protocol](../reports/experiments/goal_15_category_dinomaly_pilot/README.md) | Documents a pinned original Dinomaly ViTill-Small feasibility-pilot protocol and its train/validation/test safeguards. | The repository path contains the protocol README, not completed pilot score outputs. Do not infer a completed or accepted production result; the README says a 5,000-step run would be a feasibility check, not convergence. |
+
+The MVTec decoded-pixel audit found zero exact pixel-array duplicates across
+its train, validation, and test partitions, but it cannot establish
+independence by physical item or capture session and does not detect
+perceptual near-duplicates. Earlier test-informed method selection remains a
+limitation even with that audit. None of these studies replaces, recalibrates,
+or updates the frozen Phase 5 classifier evaluation, production thresholds,
+or candidate. The cancelled Phase 8 OOD evaluation remains out of scope; the
+VisA research benchmark above is a distinct historical experiment and must not
+be described as completion of that cancelled phase.

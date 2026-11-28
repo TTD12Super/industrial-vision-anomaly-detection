@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import csv
-from datetime import datetime, timezone
-import gc
 import hashlib
+import csv
+import pickle
+from datetime import datetime, timezone
 import json
 from pathlib import Path
-import platform
-import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import matplotlib
 
@@ -32,12 +30,12 @@ from sklearn.metrics import (
 import torch
 
 from ..anomaly.detectors import AnomalyDetector, AnomalyResult, create_detector
-from ..anomaly.feature_bank import FeatureBankResult, load_feature_bank, load_or_build_feature_bank
+from ..anomaly.feature_bank import FeatureBankResult, load_or_build_feature_bank
 from ..anomaly.knn import nearest_neighbor_scores
 from ..anomaly.maps import make_anomaly_maps, plot_anomaly_examples
 from ..anomaly.multi_layer import MultiLayerConfig
+from ..anomaly.refinement import postprocess_mask, propagate_scores, refine_heatmap
 from ..anomaly.thresholds import (
-    binary_anomaly_masks,
     calibrate_category_image_thresholds,
     calibrate_category_pixel_thresholds,
     classify_image_score,
@@ -52,11 +50,13 @@ from ..classification.embeddings import (
     build_global_embedding_artifact,
     category_mapping,
     make_embedding_metadata,
+    load_compatible_embedding_artifacts,
     read_classification_manifest,
     save_embedding_artifacts,
+    sha256_file,
 )
 from ..classification.product_test_evaluation import discover_mvtec_test_images
-from ..classification.router import resolve_category_bank, route_product
+from ..classification.router import route_product
 from ..core.dinov2 import DINOv2Config, SharedDINOv2, image_tensor
 from ..data.preprocessing import (
     category_directories,
@@ -68,6 +68,14 @@ from ..data.preprocessing import (
 )
 from ..evaluation.visualization import plot_dataset_distribution, save_figure
 from ..evaluation.performance import synchronize
+from ..evaluation.evaluation import evaluate_product_classifier, select_linear_classifier
+import gc
+import platform
+import sys
+from ..anomaly.feature_bank import load_feature_bank
+from ..anomaly.thresholds import binary_anomaly_masks
+from ..classification.router import resolve_category_bank
+
 
 
 @dataclass(frozen=True)
@@ -94,6 +102,11 @@ class ProductionConfig:
     covariance_regularization: float = 0.01
     target_acceptance_rate: float = 0.99
     classification_confidence_threshold: float = 0.50
+    heatmap_refiner: str = "none"
+    affinity_top_k: int = 128
+    affinity_temperature: float = 0.10
+    affinity_eta: float = 1.0
+    mask_postprocess: str = "raw"
     device: str | None = None
     artifact_namespace: str | None = None
     artifacts_only: bool = False
@@ -101,6 +114,16 @@ class ProductionConfig:
     artifact_output_dir: Path | None = None
     torch_hub_dir: Path | None = None
     force: bool = False
+
+
+HEATMAP_REFINERS = (
+    "none",
+    "dino_affinity",
+    "heatmap_open3",
+    "heatmap_open5",
+    "heatmap_open7",
+    "heatmap_open9",
+)
 
 
 def _error_message(error: Exception) -> str:
@@ -124,6 +147,10 @@ def infer_exact_first(
             "decision": None,
             "decision_source": None,
             "decision_status": "unavailable",
+            "anomaly_decision": None,
+            "anomaly_decision_is_defect": None,
+            "anomaly_decision_source": None,
+            "anomaly_decision_status": "unavailable",
             "primary_error": _error_message(error),
             "anomaly_score": None,
             "threshold": None,
@@ -137,6 +164,9 @@ def infer_exact_first(
             "anomaly_map": None,
             "patchcore": {"status": "not_run", "heatmap": None, "error": None},
             "padim": {"status": "not_run", "mask": None, "error": None},
+            "patchcore_heatmap": None,
+            "padim_heatmap": None,
+            "padim_binary_mask": None,
             "localization_status": {"patchcore": "not_run", "padim": "not_run"},
         }
 
@@ -152,7 +182,14 @@ def infer_exact_first(
     result["anomaly_map"] = None
     result["patchcore"] = {"status": "not_run", "heatmap": None, "error": None}
     result["padim"] = {"status": "not_run", "mask": None, "error": None}
+    result["patchcore_heatmap"] = None
+    result["padim_heatmap"] = None
+    result["padim_binary_mask"] = None
     result["localization_status"] = {"patchcore": "not_run", "padim": "not_run"}
+    result["anomaly_decision"] = None
+    result["anomaly_decision_is_defect"] = None
+    result["anomaly_decision_source"] = None
+    result["anomaly_decision_status"] = "unavailable"
 
     if result.get("decision") is None and result.get("is_defect") is not None:
         result["decision"] = "DEFECT" if bool(result["is_defect"]) else "GOOD"
@@ -170,6 +207,10 @@ def infer_exact_first(
     result["decision_source"] = "exact_knn"
     result["decision_status"] = "available"
     result["decision_is_defect"] = decision == "DEFECT"
+    result["anomaly_decision"] = decision
+    result["anomaly_decision_is_defect"] = decision == "DEFECT"
+    result["anomaly_decision_source"] = "exact_knn"
+    result["anomaly_decision_status"] = "available"
     result["image_score"] = result.get("anomaly_score")
     result["image_threshold"] = result.get("threshold")
     result["label"] = decision
@@ -184,6 +225,7 @@ def infer_exact_first(
             raise ValueError("PatchCore heatmap must be a finite non-empty 2D array")
         result["heatmap"] = heatmap
         result["anomaly_map"] = heatmap
+        result["patchcore_heatmap"] = heatmap
         result["patchcore"] = {"status": "available", "heatmap": heatmap, "error": None}
         result["localization_status"]["patchcore"] = "available"
     except Exception as error:
@@ -192,11 +234,22 @@ def infer_exact_first(
         result["localization_status"]["patchcore"] = "failed"
 
     try:
-        mask = np.asarray(padim_runner(), dtype=bool)
+        padim_output = padim_runner()
+        padim_heatmap = None
+        if isinstance(padim_output, dict):
+            padim_heatmap = padim_output.get("heatmap")
+            padim_output = padim_output.get("binary_mask")
+        mask = np.asarray(padim_output, dtype=bool)
         if mask.ndim != 2 or mask.size == 0:
             raise ValueError("PaDiM mask must be a non-empty 2D array")
         status = "available" if bool(mask.any()) else "empty"
         result["binary_mask"] = mask
+        result["padim_binary_mask"] = mask
+        if padim_heatmap is not None:
+            padim_heatmap = np.asarray(padim_heatmap, dtype=np.float32)
+            if padim_heatmap.ndim != 2 or not np.isfinite(padim_heatmap).all():
+                raise ValueError("PaDiM heatmap must be a finite 2D array")
+            result["padim_heatmap"] = padim_heatmap
         result["padim"] = {"status": status, "mask": mask, "error": None}
         result["localization_status"]["padim"] = status
     except Exception as error:
@@ -218,6 +271,195 @@ def _write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> Non
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+
+
+_ERROR_ANALYSIS_FIELDS = [
+    "image_path",
+    "true_category",
+    "predicted_category",
+    "routed_category",
+    "localization_category",
+    "confidence",
+    "routing_status",
+    "defect_type",
+    "is_defect",
+    "decision",
+    "anomaly_decision",
+    "anomaly_decision_source",
+    "anomaly_decision_status",
+    "global_distance",
+    "rejection_reason",
+]
+
+
+def _error_analysis_rows(inference_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Serialize rejected or misrouted rows without conflating route and anomaly fields."""
+
+    return [
+        {
+            "image_path": item["image_path"],
+            "true_category": item["true_category"],
+            "predicted_category": item.get("predicted_category"),
+            "routed_category": item.get("category"),
+            "localization_category": item.get("localization_category"),
+            "confidence": item.get("confidence"),
+            "routing_status": item.get("status"),
+            "defect_type": item["defect_type"],
+            "is_defect": item["ground_truth_is_defect"],
+            # Keep the legacy field for existing consumers; the explicit fields
+            # identify the anomaly verdict and its provenance unambiguously.
+            "decision": item.get("decision"),
+            "anomaly_decision": item.get("anomaly_decision"),
+            "anomaly_decision_source": item.get("anomaly_decision_source"),
+            "anomaly_decision_status": item.get("anomaly_decision_status"),
+            "global_distance": item.get("nearest_global_distance"),
+            "rejection_reason": item.get("reason", "") if item.get("rejected") else "",
+        }
+        for item in inference_rows
+        if item.get("rejected") or item.get("category") != item["true_category"]
+    ]
+
+
+_LOCALIZATION_SOURCES = ("exact_knn", "patchcore", "padim")
+_LOCALIZATION_METRICS = (
+    "map_images",
+    "mask_images",
+    "map_coverage",
+    "mask_coverage",
+    "rejected_images",
+    "rejected_map_images",
+    "rejected_mask_images",
+    "rejected_map_coverage",
+    "rejected_mask_coverage",
+    "pixel_auroc",
+    "pixel_average_precision",
+    "precision",
+    "recall",
+    "f1",
+    "specificity",
+    "dice",
+    "iou",
+    "evaluated_pixels",
+)
+_LOCALIZATION_SUBGROUP_METRICS = (
+    "good_image_count",
+    "good_map_images",
+    "good_mask_images",
+    "good_map_coverage",
+    "good_mask_coverage",
+    "good_false_positive_pixel_rate",
+    "good_predicted_mask_area_mean_pixels",
+    "good_predicted_mask_area_mean_ratio",
+    "defect_image_count",
+    "defect_map_images",
+    "defect_mask_images",
+    "defect_map_coverage",
+    "defect_mask_coverage",
+    "defect_rejected_images",
+    "defect_rejected_map_images",
+    "defect_rejected_mask_images",
+    "defect_rejected_map_coverage",
+    "defect_rejected_mask_coverage",
+    "defect_evaluated_pixels",
+    "defect_pixel_auroc",
+    "defect_pixel_average_precision",
+    "defect_precision",
+    "defect_recall",
+    "defect_f1",
+    "defect_specificity",
+    "defect_dice",
+    "defect_iou",
+)
+_LOCALIZATION_CSV_FIELDS = [
+    "true_category",
+    "image_count",
+    *(
+        f"{source}_{metric}"
+        for source in _LOCALIZATION_SOURCES
+        for metric in _LOCALIZATION_METRICS
+    ),
+    *(
+        f"{source}_{metric}"
+        for source in _LOCALIZATION_SOURCES
+        for metric in _LOCALIZATION_SUBGROUP_METRICS
+    ),
+]
+
+
+def _localization_metric_rows(anomaly_report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten per-category, per-detector localization metrics for CSV output."""
+
+    rows: list[dict[str, Any]] = []
+    for category_report in anomaly_report.get("per_category", []):
+        row: dict[str, Any] = {
+            "true_category": category_report["true_category"],
+            "image_count": category_report["image_count"],
+        }
+        for source in _LOCALIZATION_SOURCES:
+            metrics = category_report.get("sources", {}).get(source)
+            ranking = metrics.get("ranking", {}) if metrics else {}
+            thresholded = metrics.get("thresholded", {}) if metrics else {}
+            values = {
+                "map_images": metrics.get("map_images") if metrics else None,
+                "mask_images": metrics.get("mask_images") if metrics else None,
+                "map_coverage": metrics.get("map_coverage") if metrics else None,
+                "mask_coverage": metrics.get("mask_coverage") if metrics else None,
+                "rejected_images": metrics.get("rejected_images") if metrics else None,
+                "rejected_map_images": metrics.get("rejected_map_images") if metrics else None,
+                "rejected_mask_images": metrics.get("rejected_mask_images") if metrics else None,
+                "rejected_map_coverage": metrics.get("rejected_map_coverage") if metrics else None,
+                "rejected_mask_coverage": metrics.get("rejected_mask_coverage") if metrics else None,
+                "pixel_auroc": ranking.get("auroc"),
+                "pixel_average_precision": ranking.get("average_precision"),
+                "precision": thresholded.get("precision"),
+                "recall": thresholded.get("recall"),
+                "f1": thresholded.get("f1"),
+                "specificity": thresholded.get("specificity"),
+                "dice": thresholded.get("dice"),
+                "iou": thresholded.get("iou"),
+                "evaluated_pixels": thresholded.get("evaluated_pixels"),
+            }
+            row.update({f"{source}_{metric}": value for metric, value in values.items()})
+            subgroups = metrics.get("subgroups", {}) if metrics else {}
+            good = subgroups.get("good", {})
+            good_area = good.get("predicted_mask_area", {})
+            defect = subgroups.get("defect", {})
+            defect_ranking = defect.get("ranking", {})
+            defect_thresholded = defect.get("thresholded", {})
+            subgroup_values = {
+                "good_image_count": good.get("image_count"),
+                "good_map_images": good.get("map_images"),
+                "good_mask_images": good.get("mask_images"),
+                "good_map_coverage": good.get("map_coverage"),
+                "good_mask_coverage": good.get("mask_coverage"),
+                "good_false_positive_pixel_rate": good.get("false_positive_pixel_rate"),
+                "good_predicted_mask_area_mean_pixels": good_area.get("mean_pixels"),
+                "good_predicted_mask_area_mean_ratio": good_area.get("mean_ratio"),
+                "defect_image_count": defect.get("image_count"),
+                "defect_map_images": defect.get("map_images"),
+                "defect_mask_images": defect.get("mask_images"),
+                "defect_map_coverage": defect.get("map_coverage"),
+                "defect_mask_coverage": defect.get("mask_coverage"),
+                "defect_rejected_images": defect.get("rejected_images"),
+                "defect_rejected_map_images": defect.get("rejected_map_images"),
+                "defect_rejected_mask_images": defect.get("rejected_mask_images"),
+                "defect_rejected_map_coverage": defect.get("rejected_map_coverage"),
+                "defect_rejected_mask_coverage": defect.get("rejected_mask_coverage"),
+                "defect_evaluated_pixels": defect_thresholded.get("evaluated_pixels"),
+                "defect_pixel_auroc": defect_ranking.get("auroc"),
+                "defect_pixel_average_precision": defect_ranking.get("average_precision"),
+                "defect_precision": defect_thresholded.get("precision"),
+                "defect_recall": defect_thresholded.get("recall"),
+                "defect_f1": defect_thresholded.get("f1"),
+                "defect_specificity": defect_thresholded.get("specificity"),
+                "defect_dice": defect_thresholded.get("dice"),
+                "defect_iou": defect_thresholded.get("iou"),
+            }
+            row.update(
+                {f"{source}_{metric}": value for metric, value in subgroup_values.items()}
+            )
+        rows.append(row)
+    return rows
 
 
 def _plot_confusion(matrix: np.ndarray, labels: list[str], path: Path, title: str) -> None:
@@ -272,6 +514,22 @@ def _score_with_bank(
     return score, anomaly_map
 
 
+def _validation_rows_by_category(
+    rows: list[dict[str, str]], categories: Iterable[str]
+) -> dict[str, list[dict[str, str]]]:
+    selected = {
+        category: [
+            row for row in rows
+            if row["category"] == category and row["split"] == "validation"
+        ]
+        for category in categories
+    }
+    missing = sorted(category for category, category_rows in selected.items() if not category_rows)
+    if missing:
+        raise ValueError(f"No validation images for threshold calibration: {missing}")
+    return selected
+
+
 def _calibrate_anomaly_thresholds(
     rows: list[dict[str, str]],
     processed_root: Path,
@@ -281,10 +539,9 @@ def _calibrate_anomaly_thresholds(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     image_scores: dict[str, list[float]] = {}
     pixel_scores: dict[str, list[float]] = {}
+    validation_rows = _validation_rows_by_category(rows, banks)
     for category in sorted(banks):
-        selected = [row for row in rows if row["category"] == category and row["split"] == "validation"]
-        if not selected:
-            selected = [row for row in rows if row["category"] == category and row["split"] == "train"][:1]
+        selected = validation_rows[category]
         scores: list[float] = []
         pixels: list[np.ndarray] = []
         for row in selected:
@@ -375,7 +632,6 @@ def _artifact_only_thresholds(
     if image_thresholds is None or pixel_thresholds is None:
         raise ValueError("No category thresholds were produced.")
     return bank_metadata, image_thresholds, pixel_thresholds
-
 
 def _run_artifacts_only(config: ProductionConfig) -> dict[str, Any]:
     """Create serving artifacts using train/good only; never inspect test content."""
@@ -615,7 +871,6 @@ def _run_artifacts_only(config: ProductionConfig) -> dict[str, Any]:
         )
         raise
 
-
 def _backend_pipeline_service(artifact_dir: Path):
     """Import and construct the repository backend artifact loader."""
 
@@ -625,7 +880,6 @@ def _backend_pipeline_service(artifact_dir: Path):
     from backend.services.mvtec_pipeline_service import MVTECPipelineService
 
     return MVTECPipelineService(artifact_dir)
-
 
 def _finalize_artifacts_only(config: ProductionConfig) -> dict[str, Any]:
     """Validate an incomplete candidate and publish its completion records only."""
@@ -796,7 +1050,6 @@ def _finalize_artifacts_only(config: ProductionConfig) -> dict[str, Any]:
     status_path.write_text(json.dumps({"status": "complete", "run_id": run_id}, indent=2) + "\n", encoding="utf-8")
     return {"artifact_dir": str(artifact_dir), "report_dir": str(report_dir), **provenance}
 
-
 def _detector_config(config: ProductionConfig) -> MultiLayerConfig:
     return MultiLayerConfig(
         layers=config.detector_layers,
@@ -809,6 +1062,128 @@ def _detector_config(config: ProductionConfig) -> MultiLayerConfig:
     )
 
 
+def _validate_category_train_paths(train_paths: dict[str, list[Path]]) -> None:
+    missing = [category for category, paths in train_paths.items() if not paths]
+    if missing:
+        raise ValueError(f"No training images for categories: {missing}")
+
+
+def _encoder_artifact_identity(encoder: SharedDINOv2) -> dict[str, Any]:
+    checkpoints = sorted(
+        (encoder.artifact_root / "torch_hub" / "checkpoints").glob(
+            f"{encoder.config.model_name}*_pretrain.pth"
+        )
+    )
+    return {
+        **encoder.metadata(),
+        "checkpoint_sha256": sha256_file(checkpoints[0]) if len(checkpoints) == 1 else None,
+    }
+
+
+def _training_images_sha256(paths: list[Path], processed_root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        relative_path = path.resolve().relative_to(processed_root.resolve()).as_posix()
+        digest.update(relative_path.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(sha256_file(path).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _detector_artifact_identity(
+    category: str,
+    detector: AnomalyDetector,
+    config: MultiLayerConfig,
+    encoder_identity: dict[str, Any],
+    manifest_sha256: str,
+    training_images_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "category": category,
+        "detector": detector.name,
+        "configuration": json.loads(json.dumps(config.to_dict())),
+        "encoder": encoder_identity,
+        "training_manifest_sha256": manifest_sha256,
+        "training_images_sha256": training_images_sha256,
+        "cache_reusable": encoder_identity["checkpoint_sha256"] is not None,
+    }
+
+
+def _load_or_fit_detector(
+    detector: AnomalyDetector,
+    category: str,
+    paths: list[Path],
+    encoder: SharedDINOv2,
+    batch_size: int,
+    artifact_path: Path,
+    artifact_name: str,
+    expected_config: MultiLayerConfig,
+    expected_identity: dict[str, Any],
+    force: bool,
+) -> AnomalyDetector:
+    artifact_file = artifact_path / artifact_name
+    metadata_file = artifact_path / "artifact_metadata.json"
+    can_check_cache = (
+        not force
+        and expected_identity["cache_reusable"]
+        and artifact_file.is_file()
+        and metadata_file.is_file()
+    )
+    if can_check_cache:
+        try:
+            stored_identity = json.loads(metadata_file.read_text(encoding="utf-8"))
+            metadata_matches = isinstance(stored_identity, dict) and (
+                stored_identity.get("artifact_file_sha256") == sha256_file(artifact_file)
+                and stored_identity.get("artifact_file_size") == artifact_file.stat().st_size
+                and {
+                    key: value
+                    for key, value in stored_identity.items()
+                    if key not in {"artifact_file_sha256", "artifact_file_size"}
+                }
+                == expected_identity
+            )
+        except (OSError, json.JSONDecodeError):
+            metadata_matches = False
+        if metadata_matches:
+            try:
+                detector.load(artifact_path)
+                detector.validate_artifacts()
+            except (
+                AttributeError,
+                EOFError,
+                KeyError,
+                OSError,
+                pickle.UnpicklingError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+            ):
+                metadata_matches = False
+        if (
+            metadata_matches
+            and detector.config == expected_config
+            and detector.category == expected_identity["category"]
+            and detector.patch_grid == encoder.patch_grid
+            and detector.padded_size == encoder.padded_size
+            and detector.image_size == encoder.config.image_size
+        ):
+            return detector
+    detector.config = expected_config
+    detector.fit(category, paths, encoder, batch_size)
+    detector.save(artifact_path)
+    saved_identity = {
+        **expected_identity,
+        "artifact_file_sha256": sha256_file(artifact_file),
+        "artifact_file_size": artifact_file.stat().st_size,
+    }
+    metadata_file.write_text(
+        json.dumps(saved_identity, indent=2) + "\n", encoding="utf-8"
+    )
+    return detector
+
+
 def _score_with_detector(
     image_path: Path,
     encoder: SharedDINOv2,
@@ -817,6 +1192,79 @@ def _score_with_detector(
     with torch.inference_mode():
         features = encoder.forward(torch.stack([image_tensor(image_path, encoder.config)]))
     return detector.predict(features)
+
+
+def _make_refined_anomaly_map(
+    patch_scores: np.ndarray,
+    patch_features: torch.Tensor,
+    encoder: SharedDINOv2,
+    config: ProductionConfig,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply the configured patch- or map-space refiner consistently."""
+
+    scores = patch_scores
+    if config.heatmap_refiner == "dino_affinity":
+        scores = propagate_scores(
+            scores,
+            patch_features.detach().cpu().numpy(),
+            config.affinity_top_k,
+            config.affinity_temperature,
+            config.affinity_eta,
+        )
+    anomaly_map = make_anomaly_maps(
+        torch.as_tensor(scores)[None, :],
+        encoder.patch_grid,
+        encoder.padded_size,
+        encoder.config.image_size,
+    )[0]
+    if config.heatmap_refiner.startswith("heatmap_"):
+        anomaly_map = refine_heatmap(anomaly_map, config.heatmap_refiner)
+    return scores, anomaly_map
+
+
+def _threshold_artifact_dir(
+    artifact_dir: Path, threshold_name: str, heatmap_refiner: str
+) -> Path:
+    root = artifact_dir / "thresholds" / threshold_name
+    if heatmap_refiner != "none":
+        root = root / "refiners" / heatmap_refiner
+    return root
+
+
+def _score_detector_paths(
+    paths: list[Path],
+    encoder: SharedDINOv2,
+    detector: AnomalyDetector,
+    batch_size: int,
+    config: ProductionConfig,
+) -> list[AnomalyResult]:
+    """Score paths in batches for efficient validation calibration."""
+
+    if not paths or batch_size < 1:
+        raise ValueError("paths must be non-empty and batch_size must be positive")
+    results: list[AnomalyResult] = []
+    for start in range(0, len(paths), batch_size):
+        batch = torch.stack(
+            [image_tensor(path, encoder.config) for path in paths[start : start + batch_size]]
+        )
+        with torch.inference_mode():
+            features = encoder.forward(batch)
+        batch_results = detector.predict_batch(features)
+        for index, result in enumerate(batch_results):
+            patch_scores, anomaly_map = _make_refined_anomaly_map(
+                result.patch_scores,
+                features.patch_embeddings[index],
+                encoder,
+                config,
+            )
+            batch_results[index] = AnomalyResult(
+                float(np.max(patch_scores)),
+                anomaly_map,
+                patch_scores,
+                result.metadata,
+            )
+        results.extend(batch_results)
+    return results
 
 
 def _calibrate_detector_thresholds(
@@ -828,26 +1276,17 @@ def _calibrate_detector_thresholds(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     image_scores: dict[str, list[float]] = {}
     pixel_scores: dict[str, list[float]] = {}
+    validation_rows = _validation_rows_by_category(rows, detectors)
     for category in sorted(detectors):
-        selected = [
-            row for row in rows
-            if row["category"] == category and row["split"] == "validation"
-        ]
-        if not selected:
-            selected = [
-                row for row in rows
-                if row["category"] == category and row["split"] == "train"
-            ][:1]
-        scores: list[float] = []
-        pixels: list[np.ndarray] = []
-        for row in selected:
-            result = _score_with_detector(
-                processed_root / row["image_path"], encoder, detectors[category]
-            )
-            scores.append(result.image_score)
-            pixels.append(result.anomaly_map.reshape(-1))
-        image_scores[category] = scores
-        pixel_scores[category] = np.concatenate(pixels).tolist()
+        selected = validation_rows[category]
+        paths = [processed_root / row["image_path"] for row in selected]
+        results = _score_detector_paths(
+            paths, encoder, detectors[category], config.batch_size, config
+        )
+        image_scores[category] = [result.image_score for result in results]
+        pixel_scores[category] = np.concatenate(
+            [result.anomaly_map.reshape(-1) for result in results]
+        ).tolist()
     return (
         calibrate_category_image_thresholds(image_scores, config.target_acceptance_rate),
         calibrate_category_pixel_thresholds(pixel_scores, config.target_acceptance_rate),
@@ -864,22 +1303,14 @@ def _calibrate_detector_pixel_thresholds(
     """Calibrate only the pixel threshold needed by a localization detector."""
 
     pixel_scores: dict[str, list[float]] = {}
+    validation_rows = _validation_rows_by_category(rows, detectors)
     for category in sorted(detectors):
-        selected = [
-            row for row in rows
-            if row["category"] == category and row["split"] == "validation"
-        ]
-        if not selected:
-            selected = [
-                row for row in rows
-                if row["category"] == category and row["split"] == "train"
-            ][:1]
-        maps = [
-            _score_with_detector(
-                processed_root / row["image_path"], encoder, detectors[category]
-            ).anomaly_map.reshape(-1)
-            for row in selected
-        ]
+        selected = validation_rows[category]
+        paths = [processed_root / row["image_path"] for row in selected]
+        results = _score_detector_paths(
+            paths, encoder, detectors[category], config.batch_size, config
+        )
+        maps = [result.anomaly_map.reshape(-1) for result in results]
         pixel_scores[category] = np.concatenate(maps).tolist()
     return calibrate_category_pixel_thresholds(pixel_scores, config.target_acceptance_rate)
 
@@ -887,6 +1318,7 @@ def _calibrate_detector_pixel_thresholds(
 def _infer_with_detector(
     item: dict[str, Any],
     encoder: SharedDINOv2,
+    classifier_encoder: SharedDINOv2,
     classifier: dict[str, Any] | None,
     reference_artifact: dict[str, Any] | None,
     mapping: dict[str, int],
@@ -902,14 +1334,21 @@ def _infer_with_detector(
         features = encoder.forward(
             torch.stack([image_tensor(item["image_path"], encoder.config)])
         )
+        classifier_features = (
+            features
+            if classifier_encoder is encoder
+            else classifier_encoder.forward(
+                torch.stack([image_tensor(item["image_path"], classifier_encoder.config)])
+            )
+        )
     route = route_product(
-        features.global_embedding,
+        classifier_features.global_embedding,
         classifier,
         reference_artifact,
         mapping,
         calibration,
         config.artifact_root,
-        encoder.metadata(),
+        classifier_encoder.metadata(),
         config.classification_confidence_threshold,
         resolve_bank=False,
     )
@@ -923,42 +1362,72 @@ def _infer_with_detector(
             "patch_scores": None,
             "anomaly_map": None,
             "binary_mask": None,
+            "anomaly_detector": config.detector,
+            "anomaly_decision": None,
+            "anomaly_decision_is_defect": None,
+            "anomaly_decision_source": None,
+            "anomaly_decision_status": "not_run",
+            # Legacy anomaly-decision aliases retained for existing consumers.
+            "decision": None,
+            "decision_is_defect": None,
+            "decision_source": None,
+            "decision_status": "not_run",
+            # Classification may reject the route while localization still uses
+            # the classifier candidate; this field must never affect routing.
+            "localization_category": route.predicted_category,
         }
     )
-    if route.rejected or route.category not in detectors:
+    localization_category = result["localization_category"]
+    if localization_category not in detectors:
         return result
-    detector_result = detectors[route.category].predict(features)
-    result["anomaly_score"] = detector_result.image_score
-    result["patch_scores"] = detector_result.patch_scores
-    result["anomaly_map"] = detector_result.anomaly_map
-    decision = classify_image_score(route.category, detector_result.image_score, image_thresholds)
+    detector_result = detectors[localization_category].predict(features)
+    patch_scores, anomaly_map = _make_refined_anomaly_map(
+        detector_result.patch_scores,
+        features.patch_embeddings[0],
+        encoder,
+        config,
+    )
+    result["anomaly_score"] = float(np.max(patch_scores))
+    result["patch_scores"] = patch_scores
+    result["anomaly_map"] = anomaly_map
+    anomaly_decision = classify_image_score(
+        localization_category, result["anomaly_score"], image_thresholds
+    )
+    pixel_threshold = float(
+        pixel_thresholds["categories"][localization_category]["threshold"]
+    )
     result.update(
         {
-            "threshold": decision["threshold"],
-            "label": decision["label"],
-            "is_defect": decision["is_defect"],
-            "decision": decision["label"],
+            "threshold": anomaly_decision["threshold"],
+            "label": anomaly_decision["label"],
+            "is_defect": anomaly_decision["is_defect"],
+            "anomaly_decision": anomaly_decision["label"],
+            "anomaly_decision_is_defect": anomaly_decision["is_defect"],
+            "anomaly_decision_source": config.detector,
+            "anomaly_decision_status": "available",
+            # Legacy aliases for consumers that have not migrated yet.
+            "decision": anomaly_decision["label"],
             "decision_source": config.detector,
             "decision_status": "available",
-            "decision_is_defect": decision["is_defect"],
-            "image_score": detector_result.image_score,
-            "image_threshold": decision["threshold"],
-            "binary_mask": binary_anomaly_masks(
-                route.category,
-                detector_result.anomaly_map[None, ...],
-                pixel_thresholds,
-            )[0].numpy(),
+            "decision_is_defect": anomaly_decision["is_defect"],
+            "image_score": result["anomaly_score"],
+            "image_threshold": anomaly_decision["threshold"],
+            "binary_mask": postprocess_mask(
+                anomaly_map, pixel_threshold, config.mask_postprocess
+            ),
         }
     )
     return result
 
 
 def _safe_ranking(scores: list[float], labels: list[int]) -> dict[str, float | None]:
-    if len(set(labels)) < 2:
+    score_values = np.asarray(scores, dtype=np.float32)
+    label_values = np.asarray(labels, dtype=np.int64)
+    if np.unique(label_values).size < 2:
         return {"auroc": None, "average_precision": None}
     return {
-        "auroc": float(roc_auc_score(labels, scores)),
-        "average_precision": float(average_precision_score(labels, scores)),
+        "auroc": float(roc_auc_score(label_values, score_values)),
+        "average_precision": float(average_precision_score(label_values, score_values)),
     }
 
 
@@ -1008,27 +1477,183 @@ def _anomaly_report(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "recall": float(recall_score(labels, predictions, zero_division=0)),
             "f1": float(f1_score(labels, predictions, zero_division=0)),
         }
-    pixel_scores: list[float] = []
-    pixel_labels: list[int] = []
-    pixel_predictions: list[int] = []
-    pixel_rows = [
-        row for row in evaluated
-        if row.get("heatmap") is not None and row.get("binary_mask") is not None
-    ]
-    for row in pixel_rows:
-        truth = np.asarray(row["mask"], dtype=np.uint8).reshape(-1)
-        score_map = np.asarray(row["heatmap"], dtype=np.float32).reshape(-1)
-        prediction = np.asarray(row["binary_mask"], dtype=np.uint8).reshape(-1)
-        pixel_scores.extend(score_map.tolist())
-        pixel_labels.extend((truth > 0).astype(np.int64).tolist())
-        pixel_predictions.extend(prediction.astype(np.int64).tolist())
-    report["pixel"] = {"ranking": _safe_ranking(pixel_scores, pixel_labels)}
-    if pixel_predictions:
-        report["pixel"]["thresholded"] = {
-            "precision": float(precision_score(pixel_labels, pixel_predictions, zero_division=0)),
-            "recall": float(recall_score(pixel_labels, pixel_predictions, zero_division=0)),
-            "f1": float(f1_score(pixel_labels, pixel_predictions, zero_division=0)),
+
+    def pixel_report(
+        map_key: str,
+        mask_key: str | None,
+        scoped_rows: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        scoped_rows = rows if scoped_rows is None else scoped_rows
+        map_rows = [row for row in scoped_rows if row.get(map_key) is not None]
+        score_chunks: list[np.ndarray] = []
+        label_chunks: list[np.ndarray] = []
+        prediction_chunks: list[np.ndarray] = []
+        mask_rows = [
+            row for row in map_rows
+            if mask_key is not None and row.get(mask_key) is not None
+        ]
+        for row in map_rows:
+            truth = np.asarray(row["mask"], dtype=np.uint8).reshape(-1)
+            score_map = np.asarray(row[map_key], dtype=np.float32).reshape(-1)
+            score_chunks.append(score_map)
+            label_chunks.append((truth > 0).astype(np.int64))
+        for row in mask_rows:
+            prediction_chunks.append(
+                np.asarray(row[mask_key], dtype=np.uint8).reshape(-1).astype(np.int64)
+            )
+        pixel_scores = np.concatenate(score_chunks) if score_chunks else np.empty(0, dtype=np.float32)
+        pixel_labels = np.concatenate(label_chunks) if label_chunks else np.empty(0, dtype=np.int64)
+        pixel_predictions = (
+            np.concatenate(prediction_chunks) if prediction_chunks else np.empty(0, dtype=np.int64)
+        )
+        rejected_rows = [row for row in scoped_rows if row.get("rejected")]
+        rejected_map_rows = [row for row in map_rows if row.get("rejected")]
+        rejected_mask_rows = [row for row in mask_rows if row.get("rejected")]
+        result: dict[str, Any] = {
+            "map_key": map_key,
+            "map_images": len(map_rows),
+            "mask_images": len(mask_rows),
+            "map_coverage": len(map_rows) / len(scoped_rows) if scoped_rows else 0.0,
+            "mask_coverage": len(mask_rows) / len(scoped_rows) if scoped_rows else 0.0,
+            "rejected_images": len(rejected_rows),
+            "rejected_map_images": len(rejected_map_rows),
+            "rejected_mask_images": len(rejected_mask_rows),
+            "rejected_map_coverage": (
+                len(rejected_map_rows) / len(rejected_rows) if rejected_rows else None
+            ),
+            "rejected_mask_coverage": (
+                len(rejected_mask_rows) / len(rejected_rows) if rejected_rows else None
+            ),
+            "ranking": _safe_ranking(pixel_scores, pixel_labels),
         }
+        if mask_rows:
+            mask_label_chunks: list[np.ndarray] = []
+            for row in mask_rows:
+                mask_label_chunks.append(
+                    (np.asarray(row["mask"], dtype=np.uint8).reshape(-1) > 0).astype(np.int64)
+                )
+            mask_labels = np.concatenate(mask_label_chunks)
+            tn, fp, fn, tp = confusion_matrix(
+                mask_labels, pixel_predictions, labels=[0, 1]
+            ).ravel()
+            denominator = 2 * tp + fp + fn
+            union = tp + fp + fn
+            result["thresholded"] = {
+                "precision": float(precision_score(mask_labels, pixel_predictions, zero_division=0)),
+                "recall": float(recall_score(mask_labels, pixel_predictions, zero_division=0)),
+                "f1": float(f1_score(mask_labels, pixel_predictions, zero_division=0)),
+                "specificity": float(tn / (tn + fp)) if tn + fp else 0.0,
+                "dice": float(2 * tp / denominator) if denominator else 0.0,
+                "iou": float(tp / union) if union else 0.0,
+                "evaluated_pixels": len(mask_labels),
+            }
+        return result
+
+    def subgroup_reports(
+        scoped_rows: list[dict[str, Any]],
+        map_key: str,
+        mask_key: str | None,
+    ) -> dict[str, Any]:
+        """Evaluate GOOD/DEFECT groups after inference without changing routing."""
+
+        good_rows = [row for row in scoped_rows if not row.get("ground_truth_is_defect")]
+        defect_rows = [row for row in scoped_rows if row.get("ground_truth_is_defect")]
+        good_map_rows = [row for row in good_rows if row.get(map_key) is not None]
+        good_mask_rows = [
+            row for row in good_map_rows
+            if mask_key is not None and row.get(mask_key) is not None
+        ]
+        predicted_areas = [
+            int(np.asarray(row[mask_key], dtype=bool).sum())
+            for row in good_mask_rows
+        ]
+        predicted_sizes = [
+            int(np.asarray(row[mask_key], dtype=bool).size)
+            for row in good_mask_rows
+        ]
+        predicted_pixels = sum(predicted_areas)
+        total_pixels = sum(predicted_sizes)
+        predicted_area_ratios = [
+            area / size for area, size in zip(predicted_areas, predicted_sizes) if size
+        ]
+        good_report = {
+            "image_count": len(good_rows),
+            "map_images": len(good_map_rows),
+            "mask_images": len(good_mask_rows),
+            "map_coverage": len(good_map_rows) / len(good_rows) if good_rows else 0.0,
+            "mask_coverage": len(good_mask_rows) / len(good_rows) if good_rows else 0.0,
+            "false_positive_pixel_rate": (
+                float(predicted_pixels / total_pixels) if total_pixels else None
+            ),
+            "predicted_mask_area": {
+                "sample_count": len(predicted_areas),
+                "total_pixels": predicted_pixels,
+                "mean_pixels": float(np.mean(predicted_areas)) if predicted_areas else None,
+                "mean_ratio": (
+                    float(np.mean(predicted_area_ratios)) if predicted_area_ratios
+                    else None
+                ),
+            },
+        }
+        return {
+            "good": good_report,
+            "defect": {
+                **pixel_report(map_key, mask_key, defect_rows),
+                "image_count": len(defect_rows),
+            },
+        }
+
+    def detector_report(
+        map_key: str,
+        mask_key: str | None,
+        scoped_rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        result = pixel_report(map_key, mask_key, scoped_rows)
+        result["subgroups"] = subgroup_reports(scoped_rows, map_key, mask_key)
+        return result
+
+    detector_reports: dict[str, Any] = {}
+    detector_specs: dict[str, tuple[str, str | None]] = {}
+    if any(row.get("anomaly_detector") for row in rows):
+        detector = next(
+            (row.get("anomaly_detector") for row in rows if row.get("anomaly_detector")),
+            "unknown",
+        )
+        detector_specs[detector] = ("heatmap", "binary_mask")
+        detector_reports[detector] = detector_report("heatmap", "binary_mask", rows)
+    else:
+        detector_specs = {
+            "patchcore": ("patchcore_heatmap", None),
+            "padim": ("padim_heatmap", "padim_binary_mask"),
+        }
+        detector_reports["patchcore"] = detector_report(
+            "patchcore_heatmap", None, rows
+        )
+        detector_reports["padim"] = detector_report(
+            "padim_heatmap", "padim_binary_mask", rows
+        )
+    report["detectors"] = detector_reports
+    # Ground-truth categories are used only to group completed predictions for evaluation.
+    per_category = []
+    categories = sorted(
+        {row.get("true_category") for row in rows if row.get("true_category") is not None}
+    )
+    for category in categories:
+        category_rows = [row for row in rows if row.get("true_category") == category]
+        per_category.append(
+            {
+                "true_category": category,
+                "image_count": len(category_rows),
+                "sources": {
+                    detector: detector_report(map_key, mask_key, category_rows)
+                    for detector, (map_key, mask_key) in detector_specs.items()
+                },
+            }
+        )
+    report["per_category"] = per_category
+    # Backward-compatible headline: independent runs have one detector; exact-first
+    # keeps PatchCore as the continuous heatmap headline and exposes PaDiM beside it.
+    report["pixel"] = next(iter(detector_reports.values()))
     return report
 
 
@@ -1132,9 +1757,39 @@ def _load_mask(item: dict[str, Any], image_size: int) -> np.ndarray:
         return np.asarray(mask.convert("L").resize((image_size, image_size))) > 0
 
 
+def _pipeline_description(summary: dict[str, Any]) -> str:
+    """Describe the actual orchestration and detector used by a production run."""
+
+    configuration = summary.get("configuration", {})
+    orchestration = configuration.get("orchestration", "exact_first")
+    detector = configuration.get("detector", "exact_knn")
+    prefix = "raw validation → preprocessing → train/validation split → product classification/routing"
+    if orchestration == "exact_first":
+        return (
+            f"`{prefix} → Exact kNN image decision → DEFECT: "
+            "PatchCore heatmap + PaDiM binary mask → evaluation`"
+        )
+    independent_descriptions = {
+        "exact_knn": "independent Exact kNN anomaly decision",
+        "patchcore": "independent PatchCore heatmap and mask evaluation",
+        "padim": "independent PaDiM anomaly map and binary mask evaluation",
+    }
+    detector_description = independent_descriptions.get(
+        detector, f"independent {detector} detector evaluation"
+    )
+    return f"`{prefix} → {detector_description} → evaluation`"
+
+
 def _markdown_report(summary: dict[str, Any], report_dir: Path) -> str:
     classification = summary["classification"]
     anomaly = summary["anomaly"]
+    configuration = summary["configuration"]
+
+    def metric_text(value: Any, percent: bool = False) -> str:
+        if value is None:
+            return "n/a"
+        return f"{float(value):.2%}" if percent else f"{float(value):.4f}"
+
     lines = [
         f"# Production run report: `{summary['dataset_name']}`",
         "",
@@ -1142,15 +1797,17 @@ def _markdown_report(summary: dict[str, Any], report_dir: Path) -> str:
         "",
         "## Pipeline",
         "",
-        "`raw validation → preprocessing → train/validation split → classification → Exact kNN decision → optional localization → evaluation`",
+        _pipeline_description(summary),
         "",
         f"- Dataset root: `{summary['dataset_root']}`",
         f"- Processed root: `{summary['processed_root']}`",
         f"- Categories: **{len(summary['categories'])}**",
         f"- Classification: **{'enabled' if summary['classification_enabled'] else 'disabled (one category)'}**",
-        f"- Image decision authority: **{summary['configuration']['decision_authority']}**",
-        f"- Product confidence threshold: **{summary['configuration']['classification_confidence_threshold']:.2f}**",
-        f"- kNN neighbors: **{summary['configuration']['k']}**",
+        f"- Orchestration: **{configuration['orchestration']}**",
+        f"- Configured detector: **{configuration['detector']}**",
+        f"- Image decision authority: **{configuration['decision_authority']}**",
+        f"- Product confidence threshold: **{configuration['classification_confidence_threshold']:.2f}**",
+        f"- kNN neighbors: **{configuration['k']}**",
         "",
         "## Product classification",
         "",
@@ -1168,16 +1825,74 @@ def _markdown_report(summary: dict[str, Any], report_dir: Path) -> str:
         f"- Images without completed anomaly inference: **{anomaly['anomaly_skipped_images']}**",
         f"- Image AUROC / AP: **{anomaly['image']['ranking']['auroc']} / {anomaly['image']['ranking']['average_precision']}**",
         f"- Pixel AUROC / AP: **{anomaly['pixel']['ranking']['auroc']} / {anomaly['pixel']['ranking']['average_precision']}**",
-        "",
-        "## Inference latency",
-        "",
-        f"- Device: **{summary['performance']['inference']['device']}**",
-        f"- Mean / median / p95: **{summary['performance']['inference']['mean_seconds']:.4f} / {summary['performance']['inference']['median_seconds']:.4f} / {summary['performance']['inference']['p95_seconds']:.4f} s/image**",
-        f"- Throughput: **{summary['performance']['inference']['images_per_second']:.2f} images/s**",
-        "",
-        "## Generated files",
-        "",
     ]
+
+    lines.extend(["", "## Localization coverage", ""])
+    lines.append(
+        f"- Classifier-rejected rows: **{classification['unknown_rejected_predictions']}**"
+    )
+    for detector_name, detector_report in anomaly.get("detectors", {}).items():
+        rejected_images = detector_report.get("rejected_images", 0)
+        rejected_map_images = detector_report.get("rejected_map_images", 0)
+        rejected_mask_images = detector_report.get("rejected_mask_images", 0)
+        lines.append(
+            f"- `{detector_name}` rejected localization: maps **{rejected_map_images}/{rejected_images} "
+            f"({metric_text(detector_report.get('rejected_map_coverage'), True)})**; "
+            f"masks **{rejected_mask_images}/{rejected_images} "
+            f"({metric_text(detector_report.get('rejected_mask_coverage'), True)})**"
+        )
+
+    lines.extend(["", "## GOOD-vs-DEFECT localization", ""])
+    for detector_name, detector_report in anomaly.get("detectors", {}).items():
+        subgroups = detector_report.get("subgroups", {})
+        good = subgroups.get("good", {})
+        good_area = good.get("predicted_mask_area", {})
+        defect = subgroups.get("defect", {})
+        defect_ranking = defect.get("ranking", {})
+        defect_thresholded = defect.get("thresholded", {})
+        lines.append(
+            f"- `{detector_name}` GOOD: map coverage "
+            f"**{good.get('map_images', 0)}/{good.get('image_count', 0)} "
+            f"({metric_text(good.get('map_coverage'), True)})**; "
+            f"mask coverage **{good.get('mask_images', 0)}/{good.get('image_count', 0)} "
+            f"({metric_text(good.get('mask_coverage'), True)})**; "
+            f"false-positive pixel rate "
+            f"**{metric_text(good.get('false_positive_pixel_rate'), True)}** "
+            f"(conditional on available GOOD masks; interpret with GOOD mask coverage); "
+            f"mean predicted-mask area **{metric_text(good_area.get('mean_pixels'))} px "
+            f"({metric_text(good_area.get('mean_ratio'), True)})**."
+        )
+        lines.append(
+            f"- `{detector_name}` DEFECT: map coverage "
+            f"**{defect.get('map_images', 0)}/{defect.get('image_count', 0)} "
+            f"({metric_text(defect.get('map_coverage'), True)})**; "
+            f"mask coverage **{defect.get('mask_images', 0)}/{defect.get('image_count', 0)} "
+            f"({metric_text(defect.get('mask_coverage'), True)})**; "
+            f"Pixel AUROC/AP "
+            f"**{metric_text(defect_ranking.get('auroc'))} / "
+            f"{metric_text(defect_ranking.get('average_precision'))}**; "
+            f"precision/recall/F1/specificity/Dice/IoU "
+            f"**{metric_text(defect_thresholded.get('precision'))} / "
+            f"{metric_text(defect_thresholded.get('recall'))} / "
+            f"{metric_text(defect_thresholded.get('f1'))} / "
+            f"{metric_text(defect_thresholded.get('specificity'))} / "
+            f"{metric_text(defect_thresholded.get('dice'))} / "
+            f"{metric_text(defect_thresholded.get('iou'))}**."
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Inference latency",
+            "",
+            f"- Device: **{summary['performance']['inference']['device']}**",
+            f"- Mean / median / p95: **{summary['performance']['inference']['mean_seconds']:.4f} / {summary['performance']['inference']['median_seconds']:.4f} / {summary['performance']['inference']['p95_seconds']:.4f} s/image**",
+            f"- Throughput: **{summary['performance']['inference']['images_per_second']:.2f} images/s**",
+            "",
+            "## Generated files",
+            "",
+        ]
+    )
     for name in summary["output_files"].values():
         lines.append(f"- `{report_dir / name}`")
     return "\n".join(lines) + "\n"
@@ -1191,6 +1906,25 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
         raise ValueError("detector must be one of: exact_knn, patchcore, padim")
     if config.orchestration not in {"exact_first", "independent"}:
         raise ValueError("orchestration must be one of: exact_first, independent")
+    if config.heatmap_refiner not in HEATMAP_REFINERS:
+        raise ValueError(f"heatmap_refiner must be one of: {', '.join(HEATMAP_REFINERS)}")
+    if (
+        config.orchestration == "independent"
+        and config.detector == "exact_knn"
+        and config.heatmap_refiner != "none"
+    ):
+        raise ValueError(
+            "heatmap_refiner is not supported for independent exact_knn; "
+            "use patchcore or padim for refined localization"
+        )
+    if config.artifacts_only and config.finalize_artifacts_only:
+        raise ValueError("artifacts_only and finalize_artifacts_only are mutually exclusive")
+    if config.artifact_output_dir is not None and not (config.artifacts_only or config.finalize_artifacts_only):
+        raise ValueError("artifact_output_dir requires an artifact-only mode")
+    if config.artifacts_only and config.torch_hub_dir is None:
+        raise ValueError("artifacts_only requires an explicit torch_hub_dir for offline execution")
+    if config.finalize_artifacts_only and config.artifact_output_dir is None:
+        raise ValueError("finalize_artifacts_only requires artifact_output_dir")
     if config.finalize_artifacts_only:
         return _finalize_artifacts_only(config)
     if config.artifacts_only:
@@ -1239,30 +1973,70 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
         )
         encoder = exact_encoder
     else:
-        encoder = SharedDINOv2(
+        classifier_encoder = SharedDINOv2(
             DINOv2Config(
                 image_size=(config.image_size, config.image_size),
-                feature_layers=()
-                if config.detector == "exact_knn"
-                else config.detector_layers,
+                feature_layers=(),
             ),
             artifact_root=artifact_base,
             device=config.device,
         )
-        exact_encoder = encoder
-        localization_encoder = encoder
+        exact_encoder = classifier_encoder
+        localization_encoder = (
+            classifier_encoder
+            if config.detector == "exact_knn"
+            else SharedDINOv2(
+                DINOv2Config(
+                    image_size=(config.image_size, config.image_size),
+                    feature_layers=config.detector_layers,
+                ),
+                artifact_root=artifact_base,
+                device=config.device,
+            )
+        )
+        encoder = localization_encoder
+
+    classifier_encoder = exact_encoder
 
     classifier = None
     reference_artifact = None
     calibration: dict[str, Any] = {}
+    validation_classification: dict[str, Any] | None = None
     classification_report: dict[str, Any] | None = None
     if len(categories) > 1:
-        train_artifact = build_global_embedding_artifact(rows, "train", processed_root, encoder, mapping, config.batch_size)
-        validation_artifact = build_global_embedding_artifact(rows, "validation", processed_root, encoder, mapping, config.batch_size)
-        embedding_metadata = make_embedding_metadata(rows, mapping, manifest_info["manifest_path"], processed_root, encoder)
-        save_embedding_artifacts(artifact_dir / "embeddings", train_artifact, validation_artifact, mapping, embedding_metadata)
-        classifier_config = LinearClassifierConfig()
-        classifier = fit_linear_classifier(train_artifact, mapping, classifier_config)
+        embedding_metadata = make_embedding_metadata(rows, mapping, manifest_info["manifest_path"], processed_root, classifier_encoder)
+        cached_embeddings = None if config.force else load_compatible_embedding_artifacts(
+            artifact_dir / "embeddings", embedding_metadata
+        )
+        if cached_embeddings is None:
+            train_artifact = build_global_embedding_artifact(
+                rows, "train", processed_root, classifier_encoder, mapping, config.batch_size
+            )
+            validation_artifact = build_global_embedding_artifact(
+                rows, "validation", processed_root, classifier_encoder, mapping, config.batch_size
+            )
+            save_embedding_artifacts(
+                artifact_dir / "embeddings",
+                train_artifact,
+                validation_artifact,
+                mapping,
+                embedding_metadata,
+            )
+        else:
+            train_artifact, validation_artifact = cached_embeddings
+        classifier, classifier_config, validation_classification, _ = select_linear_classifier(
+            train_artifact,
+            validation_artifact,
+            mapping,
+            [
+                LinearClassifierConfig(C=value, max_iter=500)
+                for value in (0.1, 1.0, 10.0)
+            ],
+        )
+        _write_json(
+            artifact_dir / "classification_validation_summary.json",
+            validation_classification,
+        )
         save_linear_classifier(artifact_dir / "classifier", classifier, mapping, classifier_config, embedding_metadata)
         reference_artifact = train_artifact
         calibration = calibrate_open_set_thresholds(
@@ -1280,6 +2054,14 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
         category: [processed_root / row["image_path"] for row in rows if row["category"] == category and row["split"] == "train"]
         for category in categories
     }
+    _validate_category_train_paths(train_paths)
+    manifest_sha256 = sha256_file(manifest_info["manifest_path"])
+    detector_encoder_identity = (
+        _encoder_artifact_identity(localization_encoder)
+        if exact_first or config.detector in {"patchcore", "padim"}
+        else {}
+    )
+    training_images_hashes: dict[str, str] = {}
     banks: dict[str, FeatureBankResult] = {}
     detectors: dict[str, AnomalyDetector] = {}
     localization_detectors: dict[str, dict[str, AnomalyDetector]] = {
@@ -1288,11 +2070,7 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
     }
     if exact_first or config.detector == "exact_knn":
         for category in categories:
-            paths = train_paths[category] or [
-                processed_root / row["image_path"]
-                for row in rows
-                if row["category"] == category
-            ]
+            paths = train_paths[category]
             bank = load_or_build_feature_bank(
                 artifact_dir / "feature_banks",
                 category,
@@ -1316,17 +2094,36 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
             for detector_name in ("patchcore", "padim"):
                 detector_root = artifact_dir / "detectors" / detector_name
                 for category in categories:
-                    paths = train_paths[category] or [
-                        processed_root / row["image_path"]
-                        for row in rows
-                        if row["category"] == category
-                    ]
+                    paths = train_paths[category]
                     kwargs: dict[str, Any] = {"config": multi_layer_config}
                     if detector_name == "patchcore":
                         kwargs["k"] = config.k
                     detector = create_detector(detector_name, **kwargs)
-                    detector.fit(category, paths, localization_encoder, config.batch_size)
-                    detector.save(detector_root / category)
+                    artifact_path = detector_root / category
+                    if category not in training_images_hashes:
+                        training_images_hashes[category] = _training_images_sha256(
+                            paths, processed_root
+                        )
+                    artifact_identity = _detector_artifact_identity(
+                        category,
+                        detector,
+                        multi_layer_config,
+                        detector_encoder_identity,
+                        manifest_sha256,
+                        training_images_hashes[category],
+                    )
+                    _load_or_fit_detector(
+                        detector,
+                        category,
+                        paths,
+                        localization_encoder,
+                        config.batch_size,
+                        artifact_path,
+                        "coreset.pt" if detector_name == "patchcore" else "statistics.pt",
+                        multi_layer_config,
+                        artifact_identity,
+                        config.force,
+                    )
                     localization_detectors[detector_name][category] = detector
             pixel_thresholds = _calibrate_detector_pixel_thresholds(
                 rows,
@@ -1339,26 +2136,53 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
         multi_layer_config = _detector_config(config)
         detector_root = artifact_dir / "detectors" / config.detector
         for category in categories:
-            paths = train_paths[category] or [
-                processed_root / row["image_path"]
-                for row in rows
-                if row["category"] == category
-            ]
+            paths = train_paths[category]
             kwargs: dict[str, Any] = {"config": multi_layer_config}
             if config.detector == "patchcore":
                 kwargs["k"] = config.k
             detector = create_detector(config.detector, **kwargs)
-            detector.fit(category, paths, encoder, config.batch_size)
-            detector.save(detector_root / category)
+            artifact_path = detector_root / category
+            artifact_name = {
+                "patchcore": "coreset.pt",
+                "padim": "statistics.pt",
+            }.get(config.detector)
+            if artifact_name:
+                if category not in training_images_hashes:
+                    training_images_hashes[category] = _training_images_sha256(paths, processed_root)
+                artifact_identity = _detector_artifact_identity(
+                    category,
+                    detector,
+                    multi_layer_config,
+                    detector_encoder_identity,
+                    manifest_sha256,
+                    training_images_hashes[category],
+                )
+                _load_or_fit_detector(
+                    detector,
+                    category,
+                    paths,
+                    localization_encoder,
+                    config.batch_size,
+                    artifact_path,
+                    artifact_name,
+                    multi_layer_config,
+                    artifact_identity,
+                    config.force,
+                )
+            else:
+                detector.fit(category, paths, localization_encoder, config.batch_size)
+                detector.save(artifact_path)
             detectors[category] = detector
         image_thresholds, pixel_thresholds = _calibrate_detector_thresholds(
-            rows, processed_root, detectors, encoder, config
+            rows, processed_root, detectors, localization_encoder, config
         )
     threshold_name = "exact_first" if exact_first else config.detector
-    threshold_root = artifact_dir / "thresholds" / threshold_name
+    threshold_root = _threshold_artifact_dir(
+        artifact_dir, threshold_name, config.heatmap_refiner
+    )
     _write_json(threshold_root / "image_thresholds.json", image_thresholds)
     _write_json(threshold_root / "pixel_thresholds.json", pixel_thresholds)
-    if exact_first or config.detector == "exact_knn":
+    if config.heatmap_refiner == "none" and (exact_first or config.detector == "exact_knn"):
         # Keep the historical CLI paths valid for the baseline model.
         _write_json(artifact_dir / "image_thresholds.json", image_thresholds)
         _write_json(artifact_dir / "pixel_thresholds.json", pixel_thresholds)
@@ -1413,20 +2237,37 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
                 detector = localization_detectors["patchcore"].get(category)
                 if detector is None:
                     raise RuntimeError(f"PatchCore artifact is unavailable for category: {category}")
-                return detector.predict(localization_features()).anomaly_map
+                features = localization_features()
+                detector_result = detector.predict(features)
+                _, heatmap = _make_refined_anomaly_map(
+                    detector_result.patch_scores,
+                    features.patch_embeddings[0],
+                    localization_encoder,
+                    config,
+                )
+                return heatmap
 
-            def padim_runner() -> np.ndarray:
+            def padim_runner() -> dict[str, np.ndarray]:
                 exact_result = exact_result_holder["result"]
                 category = exact_result.get("category")
                 detector = localization_detectors["padim"].get(category)
                 if detector is None:
                     raise RuntimeError(f"PaDiM artifact is unavailable for category: {category}")
-                detector_result = detector.predict(localization_features())
-                return binary_anomaly_masks(
-                    category,
-                    detector_result.anomaly_map[None, ...],
-                    pixel_thresholds,
-                )[0].numpy()
+                features = localization_features()
+                detector_result = detector.predict(features)
+                _, heatmap = _make_refined_anomaly_map(
+                    detector_result.patch_scores,
+                    features.patch_embeddings[0],
+                    localization_encoder,
+                    config,
+                )
+                threshold = float(pixel_thresholds["categories"][category]["threshold"])
+                return {
+                    "heatmap": heatmap,
+                    "binary_mask": postprocess_mask(
+                        heatmap, threshold, config.mask_postprocess
+                    ),
+                }
 
             result = infer_exact_first(exact_runner, patchcore_runner, padim_runner)
         elif config.detector == "exact_knn":
@@ -1449,6 +2290,7 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
             result = _infer_with_detector(
                 item,
                 encoder,
+                classifier_encoder,
                 classifier,
                 reference_artifact,
                 mapping,
@@ -1458,6 +2300,8 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
                 pixel_thresholds,
                 config,
             )
+        if not exact_first and config.detector == "exact_knn":
+            result["anomaly_detector"] = "exact_knn"
         synchronize(encoder.device)
         inference_latencies.append(time.perf_counter() - started)
         if result.get("decision_is_defect") is None and result.get("is_defect") is not None:
@@ -1479,31 +2323,20 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
     _write_json(report_dir / "classification_test_summary.json", classification_report)
     _write_json(report_dir / "anomaly_metrics.json", anomaly_report)
     _write_csv(
+        report_dir / "localization_metrics.csv",
+        _localization_metric_rows(anomaly_report),
+        _LOCALIZATION_CSV_FIELDS,
+    )
+    _write_csv(
         report_dir / "per_category_metrics.csv",
         per_category,
         ["category", "support", "correct", "incorrect", "rejected", "accuracy", "rejection_rate"],
     )
-    error_rows = [
-        {
-            "image_path": item["image_path"],
-            "true_category": item["true_category"],
-            "predicted_category": item.get("predicted_category"),
-            "routed_category": item.get("category"),
-            "confidence": item.get("confidence"),
-            "routing_status": item.get("status"),
-            "defect_type": item["defect_type"],
-            "is_defect": item["ground_truth_is_defect"],
-            "decision": item.get("decision"),
-            "global_distance": item.get("nearest_global_distance"),
-            "rejection_reason": item.get("reason", "") if item.get("rejected") else "",
-        }
-        for item in inference_rows
-        if item.get("rejected") or item.get("category") != item["true_category"]
-    ]
+    error_rows = _error_analysis_rows(inference_rows)
     _write_csv(
         report_dir / "error_analysis.csv",
         error_rows,
-        ["image_path", "true_category", "predicted_category", "routed_category", "confidence", "routing_status", "defect_type", "is_defect", "decision", "global_distance", "rejection_reason"],
+        _ERROR_ANALYSIS_FIELDS,
     )
     true_ids = [mapping[item["true_category"]] for item in inference_rows]
     pred_ids = [
@@ -1539,7 +2372,7 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
         examples = [
             item
             for item in inference_rows
-            if item.get("category") == category
+            if item.get("localization_category", item.get("category")) == category
             and item.get("anomaly_evaluated")
             and item.get("heatmap") is not None
         ]
@@ -1587,12 +2420,18 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
             "padim_reduced_dim": config.padim_reduced_dim,
             "covariance_regularization": config.covariance_regularization,
             "classification_confidence_threshold": config.classification_confidence_threshold,
+            "heatmap_refiner": config.heatmap_refiner,
+            "affinity_top_k": config.affinity_top_k,
+            "affinity_temperature": config.affinity_temperature,
+            "affinity_eta": config.affinity_eta,
+            "mask_postprocess": config.mask_postprocess,
             "target_acceptance_rate": config.target_acceptance_rate,
             "artifact_namespace": config.artifact_namespace,
         },
         "preparation": preparation,
         "manifest": manifest_info,
         "classification": classification_report,
+        "classification_validation": validation_classification,
         "anomaly": anomaly_report,
         "performance": {
             "inference": _latency_summary(inference_latencies, encoder.device),
@@ -1601,7 +2440,9 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
             "final_report": "final_report.md",
             "summary": "final_summary.json",
             "classification_summary": "classification_test_summary.json",
+            "classification_validation": "classification_validation_summary.json",
             "anomaly_metrics": "anomaly_metrics.json",
+            "localization_metrics": "localization_metrics.csv",
             "per_category": "per_category_metrics.csv",
             "errors": "error_analysis.csv",
             "confusion_matrix": "confusion_matrix.png",
@@ -1612,6 +2453,7 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
             "pixel_thresholds": str(threshold_root / "pixel_thresholds.json"),
         },
     }
+    _write_json(report_dir / "classification_validation_summary.json", validation_classification)
     _write_json(report_dir / "final_summary.json", summary)
     (report_dir / "final_report.md").write_text(_markdown_report(summary, report_dir), encoding="utf-8")
     return summary

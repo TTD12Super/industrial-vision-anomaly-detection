@@ -45,6 +45,11 @@ reproducibility and evaluation but are not needed for the current completed
 API response. Do not prune any file from the frozen candidate based on this
 short summary; the manifest is the authoritative inventory.
 
+This candidate is for the existing FastAPI exact-kNN serving path. Offline
+PatchCore, PaDiM, refiner, Dinomaly, and AnomalyCLIP experiments have separate
+inputs and outputs; their artifacts are not automatically loaded by the API
+and are not a reason to alter this candidate.
+
 ## DINOv2 offline cache
 
 The serving pipeline uses `dinov2_vitb14`, revision

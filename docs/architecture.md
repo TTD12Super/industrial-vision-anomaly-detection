@@ -124,6 +124,28 @@ MongoDB and ready AI. HTTP 503 means degraded readiness; inspect the returned
 database and AI fields. A successful health request is not a measurement of
 classification or anomaly quality.
 
+## Separate offline research pipeline
+
+`scripts/run_production.py` invokes `mvtec_system.production.run_production`;
+it is a dataset-driven artifact-generation/evaluation command, not the FastAPI
+request handler. Its CLI supports independent exact-kNN, PatchCore, and PaDiM
+runs plus `exact_first` orchestration. In exact-first mode, exact kNN owns the
+GOOD/DEFECT decision and thresholds. If the exact result is DEFECT, the offline
+workflow may run separate PatchCore heatmap and PaDiM mask branches for
+localization; those outputs do not replace the exact decision. The offline
+workflow also exposes optional heatmap refiners and stores thresholds in
+configuration-specific paths. The FastAPI adapter does not import or require
+these detector/refiner artifacts and continues to use the frozen exact-kNN
+serving candidate. Artifact-only and artifact-finalization modes are also
+provided by this offline command; they do not run as part of backend startup.
+
+Research reports and benchmarks—including nested GOOD-only classifier CV,
+PatchCore/PaDiM comparisons, heatmap-refiner transfers, Dinomaly, AnomalyCLIP,
+and the separate VisA capsules benchmark—are experimental evidence with their
+own datasets, splits, configurations, and limitations. They are not
+interchangeable with the frozen Phase 5 classifier evaluation or evidence of
+current FastAPI deployment behavior.
+
 ## MongoDB and filesystem storage
 
 MongoDB stores detection metadata, UTC creation time, score, decision,

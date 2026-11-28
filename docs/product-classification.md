@@ -119,6 +119,22 @@ contained known MVTec categories only, accepted all 1,725 examples, and did not
 include unsupported real-world products. Do not interpret the 100% known-class
 acceptance as evidence that every unknown product will be rejected.
 
+## Separate nested cross-validation research
+
+A later exploratory study evaluated the frozen DINOv2 global embeddings from
+2,540 MVTec `train/good` images using five outer stratified group folds and four
+inner model-selection folds. The fixed logistic-regression baseline (`C=0.1`)
+and nested model selection both reported 100% out-of-fold top-1 accuracy,
+macro accuracy, and macro F1; nested selection chose logistic regression with
+`C=0.01` in each outer fold. This was a training-partition, GOOD-only study;
+it does not assess defective-image recognition, UNKNOWN rejection, or camera
+shift, and it did not change production classifier weights. The dataset has no
+physical-object or acquisition-session IDs, so decoded-pixel grouping cannot
+rule out those dependencies. See
+[`reports/experiments/goal_15_category_classification_nested_cv/README.md`](../reports/experiments/goal_15_category_classification_nested_cv/README.md)
+and its `summary.json` for the protocol and per-image evidence. Keep this result
+separate from the frozen Phase 5 test result above.
+
 ## Anomaly detection after routing
 
 Classification and anomaly detection use different representations and

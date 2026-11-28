@@ -1,12 +1,18 @@
-"""MongoDB integration tests (REAL server; skipped when unavailable).
+"""Destructive Mongo tests; skipped unless a disposable target is explicitly opted in."""
 
-Uses the isolated ``industrial_anomaly_detection_test`` database — never the
-development/production database — and removes its documents afterwards.
-"""
-
-import os
 import unittest
 from datetime import datetime, timezone
+from backend.tests.mongo_test_safety import (
+    UnsafeMongoTestConfiguration,
+    resolve_mongo_test_target,
+)
+
+try:
+    TEST_TARGET = resolve_mongo_test_target()
+    TEST_TARGET_ERROR = ""
+except UnsafeMongoTestConfiguration as exc:
+    TEST_TARGET = None
+    TEST_TARGET_ERROR = str(exc)
 
 try:
     from pymongo import MongoClient
@@ -17,37 +23,36 @@ except ImportError:
 
 
 def _server_available() -> bool:
-    if not HAS_PYMONGO:
+    if not HAS_PYMONGO or TEST_TARGET is None:
         return False
+    client = None
     try:
-        client = MongoClient(
-            os.environ.get("MONGODB_URI", "mongodb://localhost:27017"),
-            serverSelectionTimeoutMS=2000,
-        )
+        client = MongoClient(TEST_TARGET.uri, serverSelectionTimeoutMS=2000)
         client.admin.command("ping")
-        client.close()
         return True
     except Exception:
         return False
+    finally:
+        if client is not None:
+            client.close()
 
 
-@unittest.skipIf(not _server_available(), "MongoDB server is unavailable")
+@unittest.skipUnless(TEST_TARGET is not None and _server_available(), TEST_TARGET_ERROR or "MongoDB test target is unavailable")
 class TestMongoIntegration(unittest.TestCase):
-    DB_NAME = "industrial_anomaly_detection_test"
+    DB_NAME = TEST_TARGET.database_name if TEST_TARGET is not None else None
 
     @classmethod
     def setUpClass(cls):
         from backend.database.repository import DetectionRepository, ensure_indexes
 
-        uri = os.environ.get("MONGODB_URI", "mongodb://localhost:27017")
-        cls.client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+        cls.client = MongoClient(TEST_TARGET.uri, serverSelectionTimeoutMS=5000)
         cls.collection = cls.client[cls.DB_NAME]["detections"]
         ensure_indexes(cls.collection)
         cls.repo = DetectionRepository(cls.collection)
 
     @classmethod
     def tearDownClass(cls):
-        cls.collection.delete_many({})
+        cls.client.drop_database(cls.DB_NAME)
         cls.client.close()
 
     def tearDown(self):

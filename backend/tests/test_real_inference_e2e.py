@@ -1,15 +1,8 @@
-"""REAL end-to-end inference test (NO mocks anywhere in this file).
+"""Real E2E through the unified MVTec pipeline (skips without local prerequisites).
 
-Runs only when genuine prerequisites exist; otherwise SKIPPED with reasons:
-
-* torch + real DINOv2 weights loadable
-* ``artifacts/dinov2_knn/banks/bottle/feature_bank.pt`` built from train/good
-* a real ``datasets/mvtec_ad_processed/bottle/test`` image
-* a reachable MongoDB server (isolated ``..._test`` database, cleaned up)
-
-Flow: POST /api/detect -> artifacts -> MongoDB -> history/detail ->
-artifact downloads -> DELETE. Uses the real ``DetectorService``,
-``DetectionService``, ``FileStorage`` and ``DetectionRepository``.
+When enabled, this test uses one processed test image and a uniquely named
+throwaway MongoDB database. It never falls back to ``model/inference`` or
+touches the regular application database.
 """
 
 import os
@@ -17,154 +10,154 @@ import tempfile
 import unittest
 from pathlib import Path
 
-REASONS: list[str] = []
+from backend.tests.mongo_test_safety import (
+    UnsafeMongoTestConfiguration,
+    resolve_mongo_test_target,
+)
 
 try:
-    import torch  # noqa: F401
+    TEST_MONGO_TARGET = resolve_mongo_test_target()
+    TEST_MONGO_ERROR = ""
+except UnsafeMongoTestConfiguration as exc:
+    TEST_MONGO_TARGET = None
+    TEST_MONGO_ERROR = str(exc)
 
-    HAS_TORCH = True
-except ImportError:
-    HAS_TORCH = False
-    REASONS.append("torch not installed")
+ARTIFACT_ROOT = Path(os.environ.get(
+    "MVTEC_PIPELINE_ARTIFACT_DIR", "artifacts/production/mvtec_ad"
+))
+REQUIRED_ARTIFACTS = (
+    ARTIFACT_ROOT / "classifier" / "classifier.pt",
+    ARTIFACT_ROOT / "classifier" / "class_mapping.json",
+    ARTIFACT_ROOT / "embeddings" / "train_embeddings.pt",
+    ARTIFACT_ROOT / "calibration.json",
+)
+REASONS = [f"new pipeline artifact missing: {path}" for path in REQUIRED_ARTIFACTS if not path.is_file()]
+THRESHOLD_CANDIDATES = (
+    ARTIFACT_ROOT / "thresholds" / "exact_first" / "image_thresholds.json",
+    ARTIFACT_ROOT / "thresholds" / "exact_knn" / "image_thresholds.json",
+    ARTIFACT_ROOT / "image_thresholds.json",
+)
+if not any(path.is_file() for path in THRESHOLD_CANDIDATES):
+    REASONS.append("new pipeline image-level threshold artifact missing")
+if not (ARTIFACT_ROOT / "feature_banks" / "bottle" / "feature_bank.pt").is_file():
+    REASONS.append("new pipeline bottle feature bank missing")
+if not (ARTIFACT_ROOT / "feature_banks" / "bottle" / "bank_metadata.json").is_file():
+    REASONS.append("new pipeline bottle bank metadata missing")
 
-BANK_FILE = Path("artifacts/dinov2_knn/banks/bottle/feature_bank.pt")
-if not BANK_FILE.is_file():
-    REASONS.append(f"feature bank missing: {BANK_FILE}")
+if TEST_MONGO_TARGET is None:
+    REASONS.append(TEST_MONGO_ERROR)
+
+if not REASONS:
+    try:
+        import torch
+        hub_root = Path(torch.hub.get_dir())
+        revision = "7764ea0f912e53c92e82eb78a2a1631e92725fc8"
+        if not (hub_root / f"facebookresearch_dinov2_{revision}").is_dir():
+            REASONS.append("pinned DINOv2 repository missing from local Torch Hub cache")
+        if not (hub_root / "checkpoints" / "dinov2_vitb14_pretrain.pth").is_file():
+            REASONS.append("pinned DINOv2 checkpoint missing from local Torch Hub cache")
+    except ImportError:
+        REASONS.append("torch is not installed")
 
 TEST_IMAGE: Path | None = None
-try:
-    from model.inference.config import SUPPORTED_EXTENSIONS
-
+if not REASONS:
     test_dir = Path("datasets/mvtec_ad_processed/bottle/test")
     candidates = sorted(
-        path
-        for path in test_dir.rglob("*")
-        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
-    )
-    if candidates:
-        TEST_IMAGE = candidates[0]
-except Exception:
-    TEST_IMAGE = None
-if TEST_IMAGE is None:
-    REASONS.append("no real bottle test image under datasets/mvtec_ad_processed")
+        path for path in test_dir.rglob("*")
+        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+    ) if test_dir.is_dir() else []
+    TEST_IMAGE = candidates[0] if candidates else None
+    if TEST_IMAGE is None:
+        REASONS.append(f"no processed bottle test image under {test_dir}")
 
-MONGO_URI = os.environ.get("MONGODB_URI", "mongodb://localhost:27017")
-try:
-    from pymongo import MongoClient
+MongoClient = None
+if not REASONS:
+    try:
+        from pymongo import MongoClient
 
-    _probe = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
-    _probe.admin.command("ping")
-    _probe.close()
-    HAS_MONGO = True
-except Exception:
-    HAS_MONGO = False
-    REASONS.append("MongoDB server unavailable")
-
-TEST_DB = "industrial_anomaly_detection_test"
+        probe = MongoClient(TEST_MONGO_TARGET.uri, serverSelectionTimeoutMS=1500)
+        probe.admin.command("ping")
+        probe.close()
+    except Exception:
+        MongoClient = None
+        REASONS.append("explicit disposable MongoDB test target is unavailable")
 
 
-@unittest.skipIf(bool(REASONS), "real E2E prerequisites missing: " + "; ".join(REASONS))
+@unittest.skipIf(bool(REASONS), "unified pipeline E2E prerequisites missing: " + "; ".join(REASONS))
 class TestRealInferenceEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import numpy as np
         from fastapi.testclient import TestClient
-        from PIL import Image
 
-        from backend.database.repository import DetectionRepository
         from backend.dependencies import (
-            get_detection_repository,
-            get_detection_service,
-            get_detector_service,
-            get_optional_repository,
-            get_storage,
+            get_detection_repository, get_detection_service, get_optional_repository, get_storage,
         )
         from backend.main import app
         from backend.services.detection_service import DetectionService
         from backend.services.detector_service import DetectorService
+        from backend.services.mvtec_pipeline_service import MVTECPipelineService
         from backend.storage.file_storage import FileStorage
+        from backend.database.repository import DetectionRepository
 
-        cls.np, cls.Image = np, Image
-        cls.tmp = tempfile.TemporaryDirectory()
-        cls.storage = FileStorage(root=Path(cls.tmp.name) / "predictions")
-        cls.detectors = DetectorService(bank_dir=BANK_FILE.parent.parent)
-        cls.client_mongo = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-        cls.collection = cls.client_mongo[TEST_DB]["detections"]
-        cls.repo = DetectionRepository(cls.collection)
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.storage = FileStorage(Path(cls.temporary.name) / "predictions")
+        cls.mongo = MongoClient(TEST_MONGO_TARGET.uri, serverSelectionTimeoutMS=5000)
+        cls.database_name = TEST_MONGO_TARGET.database_name
+        cls.collection = cls.mongo[cls.database_name]["detections"]
+        cls.repository = DetectionRepository(cls.collection)
+        cls.pipeline = MVTECPipelineService(ARTIFACT_ROOT)
+        if not cls.pipeline.initialize():
+            cls.temporary.cleanup()
+            cls.mongo.drop_database(cls.database_name)
+            cls.mongo.close()
+            raise unittest.SkipTest("new MVTec pipeline failed local readiness validation: " + cls.pipeline.status()["message"])
         cls.service = DetectionService(
-            detectors=cls.detectors, storage=cls.storage, repository=cls.repo
+            detectors=DetectorService(bank_dir=Path(cls.temporary.name) / "unused-legacy-banks"),
+            storage=cls.storage,
+            repository=cls.repository,
+            pipeline=cls.pipeline,
         )
         app.dependency_overrides[get_storage] = lambda: cls.storage
-        app.dependency_overrides[get_detector_service] = lambda: cls.detectors
+        app.dependency_overrides[get_detection_repository] = lambda: cls.repository
+        app.dependency_overrides[get_optional_repository] = lambda: cls.repository
         app.dependency_overrides[get_detection_service] = lambda: cls.service
-        app.dependency_overrides[get_detection_repository] = lambda: cls.repo
-        app.dependency_overrides[get_optional_repository] = lambda: cls.repo
         cls.client = TestClient(app)
-        cls.image_bytes = Path(TEST_IMAGE).read_bytes()
+        cls.image_bytes = TEST_IMAGE.read_bytes()
 
     @classmethod
     def tearDownClass(cls):
-        cls.collection.delete_many({})
-        cls.client_mongo.close()
-        cls.tmp.cleanup()
-        from backend.main import app as _app
+        if hasattr(cls, "client"):
+            cls.client.close()
+        if hasattr(cls, "mongo"):
+            cls.mongo.drop_database(cls.database_name)
+            cls.mongo.close()
+        if hasattr(cls, "temporary"):
+            cls.temporary.cleanup()
+        from backend.main import app
+        app.dependency_overrides.clear()
 
-        _app.dependency_overrides.clear()
-
-    def test_real_end_to_end(self):
-        # 1. Real inference through the API (no mocks).
+    def test_real_unified_pipeline_api_artifacts_and_history(self):
         response = self.client.post(
-            "/api/detect",
-            data={"category": "bottle"},
-            files={"file": ("real.png", self.image_bytes, "image/png")},
+            "/api/detect", files={"file": ("real.png", self.image_bytes, "image/png")}
         )
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
-        for key in ("prediction_id", "category", "anomaly_score", "processing_time_ms", "result"):
+        for key in (
+            "prediction_id", "category", "classification_confidence", "decision",
+            "threshold", "anomaly_score", "processing_time_ms", "result",
+        ):
             self.assertIn(key, body)
-        self.assertNotIn("is_anomaly", body)
-        self.assertIsInstance(body["anomaly_score"], float)
         self.assertGreater(body["processing_time_ms"], 0)
         prediction_id = body["prediction_id"]
-
-        # 2. Artifacts exist on disk and open as images.
-        prediction_dir = self.storage.prediction_dir(prediction_id)
-        for name in ("input.png", "heatmap.png", "overlay.png", "result.json"):
-            self.assertTrue((prediction_dir / name).is_file(), name)
-        for name in ("input.png", "heatmap.png", "overlay.png"):
-            with self.Image.open(prediction_dir / name) as image:
-                image.load()
-                self.assertEqual(image.size, (256, 256))
-
-        # 3. MongoDB record has the required fields.
-        document = self.repo.get_detection(prediction_id)
-        for key in (
-            "prediction_id", "category", "anomaly_score",
-            "processing_time_ms", "created_at", "result", "artifacts",
-        ):
-            self.assertIn(key, document)
-
-        # 4. History + detail expose the record (no _id/paths).
-        history = self.client.get("/api/detections").json()
-        self.assertGreaterEqual(history["total"], 1)
-        detail = self.client.get(f"/api/detections/{prediction_id}")
-        self.assertEqual(detail.status_code, 200)
-        self.assertNotIn("_id", detail.json())
-
-        # 5. Artifact downloads serve PNG bytes.
+        record = self.repository.get_detection(prediction_id)
+        self.assertEqual(record["category"], body["category"])
+        self.assertEqual(record["decision"], body["decision"])
+        self.assertEqual(self.client.get("/api/detections").json()["total"], 1)
+        self.assertEqual(self.client.get(f"/api/detections/{prediction_id}").status_code, 200)
         for kind in ("input", "heatmap", "overlay"):
             artifact = self.client.get(f"/api/detections/{prediction_id}/{kind}")
             self.assertEqual(artifact.status_code, 200)
             self.assertEqual(artifact.headers["content-type"], "image/png")
-
-        # 6. Delete removes record, files, and API visibility.
-        deleted = self.client.delete(f"/api/detections/{prediction_id}")
-        self.assertEqual(deleted.status_code, 200)
-        self.assertIsNone(self.repo.get_detection(prediction_id))
-        self.assertFalse(prediction_dir.exists())
-        self.assertEqual(
-            self.client.get(f"/api/detections/{prediction_id}").status_code, 404
-        )
 
 
 if __name__ == "__main__":

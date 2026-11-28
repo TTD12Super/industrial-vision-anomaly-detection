@@ -120,6 +120,71 @@ class TestDetectSuccessMock(BackendTestCase):
         )
 
 
+class TestNewPipelineApiContract(BackendTestCase):
+    class Pipeline:
+        def __init__(self, result):
+            self.result = result
+
+        def predict(self, _image_path):
+            return dict(self.result)
+
+    def test_auto_classified_result_is_saved_with_pipeline_metadata(self):
+        pipeline = self.Pipeline({
+            "status": "completed", "category": "bottle", "classification_confidence": 0.94,
+            "decision": "GOOD", "anomaly_score": 0.12, "threshold": 0.3,
+            "heatmap": np.zeros((256, 256, 3), dtype=np.uint8),
+            "overlay": np.zeros((256, 256, 3), dtype=np.uint8),
+        })
+        client, _, _ = self.make_client(pipeline=pipeline)
+        response = client.post("/api/detect", files={"file": ("img.png", make_png_bytes(), "image/png")})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["category"], "bottle")
+        self.assertEqual(body["decision"], "GOOD")
+        self.assertAlmostEqual(body["classification_confidence"], 0.94)
+        self.assertTrue(self.repo.exists(body["prediction_id"]))
+        stored = self.repo.get_detection(body["prediction_id"])
+        self.assertEqual(stored["threshold"], 0.3)
+
+    def test_unknown_category_returns_without_history_or_artifact_record(self):
+        pipeline = self.Pipeline({
+            "status": "unknown_product_category", "predicted_category": "bottle",
+            "classification_confidence": 0.31, "reason": "below confidence threshold",
+        })
+        client, storage, _ = self.make_client(pipeline=pipeline)
+        response = client.post("/api/detect", files={"file": ("img.png", make_png_bytes(), "image/png")})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "unknown_product_category")
+        self.assertIsNone(response.json()["prediction_id"])
+        self.assertEqual(self.repo.count_detections(), 0)
+        self.assertEqual(list(storage.root.iterdir()), [])
+
+    def test_inference_failure_returns_error_without_history_or_artifacts(self):
+        class FailingPipeline:
+            def predict(self, _image_path):
+                raise RuntimeError("synthetic inference failure")
+
+        client, storage, _ = self.make_client(pipeline=FailingPipeline())
+        response = client.post("/api/detect", files={"file": ("img.png", make_png_bytes(), "image/png")})
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(self.repo.count_detections(), 0)
+        self.assertEqual(list(storage.root.iterdir()), [])
+
+    def test_unready_new_pipeline_returns_503_without_history(self):
+        from backend.services.mvtec_pipeline_service import PipelineNotReadyError
+
+        class UnreadyPipeline:
+            def predict(self, _image_path):
+                raise PipelineNotReadyError("production artifacts missing")
+
+        client, storage, _ = self.make_client(pipeline=UnreadyPipeline())
+        response = client.post("/api/detect", files={"file": ("img.png", make_png_bytes(), "image/png")})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("production artifacts missing", response.json()["detail"])
+        self.assertEqual(self.repo.count_detections(), 0)
+        self.assertEqual(list(storage.root.iterdir()), [])
+
+
 class TestFileStorage(BackendTestCase):
     def test_save_and_retrieve(self):
         _, storage, _ = self.make_client()

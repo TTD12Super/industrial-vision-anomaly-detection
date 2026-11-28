@@ -42,7 +42,7 @@ test("rejects duplicates and removes one selected item", () => {
 test("continues after one failed request and records independent results", async () => {
   const { items } = addBatchFiles([], [image("ok.png"), image("fail.png"), image("ok2.png")], urls);
   const calls = [];
-  await processBatch(items, "cable", async (_category, file) => {
+  await processBatch(items, async file => {
     calls.push(file.name);
     if (file.name === "fail.png") throw new Error("mock failure");
     return { prediction_id: file.name, anomaly_score: 0.25, processing_time_ms: 4, result: {} };
@@ -55,7 +55,7 @@ test("continues after one failed request and records independent results", async
 
 test("marks every image failed if every mocked request fails", async () => {
   const { items } = addBatchFiles([], [image("a.png"), image("b.png")], urls);
-  await processBatch(items, "cable", async () => { throw new Error("offline"); }, () => {});
+  await processBatch(items, async () => { throw new Error("offline"); }, () => {});
   assert.deepEqual(items.map(item => item.status), ["failed", "failed"]);
 });
 
@@ -63,10 +63,10 @@ test("allows a second batch after the first has finished", async () => {
   const { items } = addBatchFiles([], [image("again.png")], urls);
   let calls = 0;
   const analyze = async () => ({ prediction_id: String(++calls), anomaly_score: 0.1, result: {} });
-  await processBatch(items, "wood", analyze, () => {});
+  await processBatch(items, analyze, () => {});
   items[0].status = "waiting";
   items[0].result = null;
-  await processBatch(items, "wood", analyze, () => {});
+  await processBatch(items, analyze, () => {});
   assert.equal(calls, 2);
   assert.equal(items[0].status, "completed");
 });
@@ -75,7 +75,14 @@ test("stops updating when the batch is no longer current", async () => {
   const { items } = addBatchFiles([], [image("a.png"), image("b.png")], urls);
   let current = true;
   let calls = 0;
-  await processBatch(items, "wood", async () => { calls++; current = false; return {}; }, () => {}, () => current);
+  await processBatch(items, async () => { calls++; current = false; return {}; }, () => {}, () => current);
   assert.equal(calls, 1);
   assert.deepEqual(items.map(item => item.status), ["completed", "waiting"]);
+});
+
+test("records unknown classification as a handled outcome without an anomaly score", async () => {
+  const { items } = addBatchFiles([], [image("unknown.png")], urls);
+  await processBatch(items, async () => ({ status: "unknown_product_category", reason: "low confidence" }), () => {});
+  assert.equal(items[0].status, "unknown");
+  assert.equal(items[0].result.reason, "low confidence");
 });

@@ -23,6 +23,9 @@ class Settings:
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:5173"])
     max_upload_size_mb: int = 10
     bank_dir: Path = field(default_factory=lambda: _project_root() / "artifacts" / "dinov2_knn" / "banks")
+    mvtec_pipeline_artifact_dir: Path = field(
+        default_factory=lambda: _project_root() / "artifacts" / "production" / "mvtec_ad"
+    )
     predictions_dir: Path = field(default_factory=lambda: _project_root() / "artifacts" / "predictions")
     mongodb_uri: str = "mongodb://localhost:27017"
     mongodb_database: str = "industrial_anomaly_detection"
@@ -56,6 +59,12 @@ def get_settings() -> Settings:
         cors_origins=_cors_origins(os.environ.get("CORS_ORIGINS", "http://localhost:5173")),
         max_upload_size_mb=max_mb,
         bank_dir=Path(os.environ.get("BANK_DIR", str(root / "artifacts" / "dinov2_knn" / "banks"))),
+        mvtec_pipeline_artifact_dir=Path(
+            os.environ.get(
+                "MVTEC_PIPELINE_ARTIFACT_DIR",
+                str(root / "artifacts" / "production" / "mvtec_ad"),
+            )
+        ),
         predictions_dir=Path(
             os.environ.get("PREDICTIONS_DIR", str(root / "artifacts" / "predictions"))
         ),

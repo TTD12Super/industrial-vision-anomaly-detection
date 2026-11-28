@@ -1,24 +1,25 @@
 # Backend — Industrial Vision Anomaly Detection API
 
-FastAPI REST API wrapping the Phase 1 inference pipeline
-(`model/inference`, frozen DINOv2 + exact kNN). The backend never
-re-implements AI logic: it validates requests, manages uploads, reuses
-`AnomalyDetector` instances, stores visualizations, and formats responses.
+FastAPI exposes the upload, health, category, history, and artifact APIs. The
+production detection service uses the unified pipeline in `src/mvtec_system`:
+the shared frozen DINOv2 encoder feeds the classifier/router and the selected
+category's exact kNN detector. The legacy `model/inference` service remains
+available to injected callers, but production does not fall back to it when
+the new pipeline is unavailable.
 
 ## Architecture
 
 ```text
-Frontend (Phase 4)
-  →  FastAPI (backend/main.py, backend/api/*)
-    →  DetectionService (orchestration)
-      →  DetectorService (per-category AnomalyDetector cache, lazy-load)
-        →  AnomalyDetector.predict()  (Phase 1, unchanged)
-      →  FileStorage (artifacts/predictions/<id>/input|heatmap|overlay.png)
-      →  DetectionRepository → MongoDB `detections` (metadata/history only)
+Frontend → FastAPI → DetectionService → MVTECPipelineService
+                                  ├→ shared DINOv2 + classifier/router + exact kNN
+                                  ├→ FileStorage (input/heatmap/overlay)
+                                  └→ DetectionRepository → MongoDB history
 ```
 
-Detectors are lazy-loaded per category on first request and reused. Nothing
-is preloaded at startup.
+The encoder and compatible production artifacts are initialized once during
+FastAPI lifespan startup. Category feature banks are validated at startup and
+the active bank tensor is cached for reuse. Requests are serialized around
+shared model/bank access.
 
 ## Installation
 
@@ -36,13 +37,26 @@ Adds over Phase 1: `fastapi`, `uvicorn`, `python-multipart`, `pymongo`.
 | `APP_PORT` | `8000` | Bind port |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowed origins |
 | `MAX_UPLOAD_SIZE_MB` | `10` | Upload limit |
-| `BANK_DIR` | `artifacts/dinov2_knn/banks` | Per-category `feature_bank.pt` folders |
+| `BANK_DIR` | `artifacts/dinov2_knn/banks` | Legacy per-category banks |
+| `MVTEC_PIPELINE_ARTIFACT_DIR` | `artifacts/production/mvtec_ad` | New classifier, routing, calibration, banks, and thresholds |
 | `PREDICTIONS_DIR` | `artifacts/predictions` | Stored detection artifacts |
 | `MONGODB_URI` | `mongodb://localhost:27017` | MongoDB connection string |
 | `MONGODB_DATABASE` | `industrial_anomaly_detection` | Database name |
-| `MONGODB_COLLECTION` | `detections` | Collection name |
+| `MONGODB_COLLECTION` | `detections` | History collection |
+| `MONGODB_TIMEOUT_MS` | `2000` | MongoDB server-selection timeout |
+| `INSPECTRA_PYTHON` | auto-detected | Startup-script-only Python executable override (3.13+) |
 
-Copy `.env.example` to `.env` for local development (never commit `.env`).
+Copy `.env.example` to `.env` for local development (never commit `.env`). Only
+the repository startup scripts load `.env`; they parse simple `KEY=value`
+lines and never execute shell content. Existing process environment variables
+take precedence. Direct Uvicorn launches do not load `.env` automatically.
+
+The new pipeline does not train, build banks, create thresholds, or download
+model weights at startup. Its artifact directory must contain compatible
+classifier weights/mapping, train embeddings, routing calibration, category
+feature banks with metadata sidecars, and image-level thresholds. The pinned
+DINOv2 repository and checkpoint must already exist in the local Torch Hub
+cache. `/api/health` reports degraded unless both AI and MongoDB are ready.
 
 ## MongoDB setup
 
@@ -54,17 +68,42 @@ MONGODB_DATABASE=industrial_anomaly_detection
 MONGODB_COLLECTION=detections
 ```
 
-Start the server with MongoDB running and indexes are created automatically
-(`prediction_id` unique, plus `created_at`, `category`, `anomaly_score`).
-Without MongoDB the API still starts but reports degraded health, and
-history/persistence endpoints return 503. MongoDB stores metadata/paths/URLs
-only — images stay in `FileStorage`, no GridFS.
+Indexes are ensured at startup (`prediction_id` unique, plus `created_at`,
+`category`, and `anomaly_score`). Without MongoDB the API starts in degraded
+mode and history/persistence endpoints return 503. MongoDB stores metadata and
+paths only — images stay in `FileStorage`, no GridFS.
 
 ## Run
 
-```bash
-uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
+From any current directory, use the repository startup wrapper:
+
+```powershell
+.\scripts\start_backend.ps1
 ```
+
+The wrapper resolves the repository root, preserves existing `PYTHONPATH`,
+adds `src`, sets `PYTHONDONTWRITEBYTECODE=1`, selects Python 3.13+, and uses
+the frozen versioned candidate unless `MVTEC_PIPELINE_ARTIFACT_DIR` is
+explicitly supplied. Its script-only default bind is `localhost`; `APP_HOST`
+and `APP_PORT` overrides are respected. It does not enable reload or start
+MongoDB. In POSIX shells use `sh scripts/start_backend.sh` from any directory.
+
+Before normal startup the wrapper performs a lightweight, read-only preflight
+of manifest structure, file paths/sizes, required local model-cache files and
+required serving artifacts. It does not hash the 2.63 GiB payload. For explicit
+full verification, run:
+
+```powershell
+.\scripts\start_backend.ps1 -CheckOnly -FullVerify
+```
+
+The standalone verifier can also be called with the selected Python 3.13
+executable: `python scripts/verify_production_artifacts.py --artifact-dir
+artifacts/production/mvtec_ad_candidate_20261126T153603Z --full`. Full mode
+streams SHA-256 across all manifest files. No model tensors are loaded by the
+verifier. POSIX wrapper equivalent is `sh scripts/start_backend.sh
+--check-only --full-verify`. `-CheckOnly` / `--check-only` exits without
+starting Uvicorn.
 
 Swagger: `http://localhost:8000/docs` · OpenAPI: `http://localhost:8000/openapi.json`
 
@@ -72,9 +111,9 @@ Swagger: `http://localhost:8000/docs` · OpenAPI: `http://localhost:8000/openapi
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/health` | Liveness + MongoDB status (`connected`/`disconnected`) |
-| GET | `/api/categories` | 15 MVTec categories (from Phase 1 config) |
-| POST | `/api/detect` | Multipart `category` + `file` → score + artifact URLs + history record |
+| GET | `/api/health` | API, MongoDB, and AI pipeline readiness |
+| GET | `/api/categories` | 15 MVTec categories |
+| POST | `/api/detect` | Multipart `file` → auto-routed score, calibrated decision, artifact URLs, and history record; optional legacy category hint |
 | GET | `/api/detections` | History (pagination, category/score filters, asc/desc sort) |
 | GET | `/api/detections/{id}` | One detection (no `_id`/paths exposed) |
 | DELETE | `/api/detections/{id}` | Delete history record + artifacts |
@@ -82,73 +121,57 @@ Swagger: `http://localhost:8000/docs` · OpenAPI: `http://localhost:8000/openapi
 | GET | `/api/detections/{id}/heatmap` | Anomaly heatmap (PNG) |
 | GET | `/api/detections/{id}/overlay` | Heatmap overlay (PNG) |
 
-Query examples:
-
-```text
-GET /api/detections?page=1&page_size=20
-GET /api/detections?category=bottle
-GET /api/detections?min_score=0.1&max_score=0.5
-GET /api/detections?sort_order=asc
-```
-
-Example:
-
-```bash
-curl -X POST http://localhost:8000/api/detect \
-  -F category=bottle \
-  -F file=@image.png
-```
-
-```json
-{
-  "prediction_id": "550e8400e29b41d4a716446655440000",
-  "category": "bottle",
-  "anomaly_score": 0.123456,
-  "processing_time_ms": 1234,
-  "result": {
-    "input_url": "/api/detections/<id>/input",
-    "heatmap_url": "/api/detections/<id>/heatmap",
-    "overlay_url": "/api/detections/<id>/overlay"
-  }
-}
-```
-
-No `is_anomaly` field is returned: the project has no calibrated threshold.
+Completed pipeline responses include identified category, classifier
+confidence, GOOD/DEFECT decision, anomaly score, calibrated threshold,
+processing time, prediction ID, and artifact URLs. Low-confidence category
+results are explicit unknown responses and are not saved as completed history.
+Legacy history records remain readable; fields they do not contain are null.
 
 ## Feature bank requirement
 
-`POST /api/detect` needs `<BANK_DIR>/<category>/feature_bank.pt`
-(resolved via Phase 1 `default_bank_path`). Banks are git-ignored local
-artifacts; build them with `model.inference.feature_bank.build_feature_bank`
-(see `model/inference/README.md`). Missing bank → HTTP 503 with a clear
-message. The API never builds banks, downloads datasets, or trains models.
+The production service reads the new pipeline's `<artifact root>/feature_banks/<category>/feature_bank.pt`
+and compatible `bank_metadata.json`. It also requires classifier, mapping,
+train reference embeddings, calibration, and image-level threshold artifacts.
+Missing or incompatible artifacts produce degraded health and HTTP 503; the API
+does not create or rebuild them. The old `<BANK_DIR>` is used only by the legacy
+detector service and is not a production fallback.
 
 ## Error cases
 
 | Case | Status |
 |---|---|
-| Unknown category | 400 |
+| Unsupported legacy category hint | 400 |
 | Empty / undecodable / wrong-type file | 400 |
 | File over size limit | 413 |
 | Missing multipart file | 422 |
-| Missing feature bank or AI deps | 503 |
+| New pipeline artifacts/model not ready | 503 |
 | MongoDB unavailable (persistence/history) | 503 |
 | Inference failure | 500 (no traceback leaked) |
 | Unknown prediction/artifact | 404 |
 
-## Tests (mock AI + fake history)
+## Tests
 
-```bash
-py -m unittest discover -s backend/tests -t .
-```
+Mocked inference and fake history tests require no model downloads or MongoDB.
+The real unified-pipeline E2E and Mongo integration tests are skipped unless
+they are explicitly opted in with `INSPECTRA_ENABLE_DESTRUCTIVE_MONGO_TESTS=1`,
+`INSPECTRA_TEST_MONGODB_URI`, and
+`INSPECTRA_TEST_MONGODB_DISPOSABLE=I_CONFIRM_THIS_MONGODB_TARGET_IS_DISPOSABLE`.
+They create a unique `inspectra_test_<uuid>` database and drop only that run's
+database. Remote endpoints additionally require
+`INSPECTRA_ALLOW_REMOTE_TEST_MONGODB=1`. These are process-only test controls;
+they are intentionally absent from `.env.example`. The E2E test also uses a
+temporary prediction directory. Test DB-name isolation is not proof that an
+endpoint is disposable: only opt in when the URI targets a database service
+explicitly dedicated for destructive testing. No test suite should inherit a
+shared `MONGODB_URI` as its integration target.
 
-Inference is mocked (`MockDetector`) and history uses the real repository
-code over an in-memory fake collection — no DINOv2 download, dataset, or
-MongoDB server needed. MongoDB integration tests
-(`test_mongo_integration.py`, isolated `..._test` database) run only when a
-server is reachable, otherwise they skip with a clear message.
+No auth, no Redis/Celery (synchronous inference occupies the request worker),
+and no Docker are currently configured.
 
-## Current limitations (by design)
+## Detailed technical references
 
-No auth, no Redis/Celery (sync inference blocks the worker while DINOv2
-runs), no threshold/binary labels, no Docker.
+- [System architecture and exact API schemas](../docs/architecture.md)
+- [Runtime setup and MongoDB test safety](../docs/environment.md)
+- [Frozen production artifacts](../docs/artifact-management.md)
+- [Troubleshooting](../docs/troubleshooting.md)
+- [Team handover checklist](../docs/team-handover.md)

@@ -23,7 +23,8 @@ from typing import Any
 
 from model.inference.config import validate_category
 
-from .detector_service import DetectorService
+from .detector_service import BankNotAvailableError, DetectorService
+from .mvtec_pipeline_service import PipelineNotReadyError
 from ..storage.file_storage import FileStorage, new_prediction_id
 
 logger = logging.getLogger(__name__)
@@ -66,28 +67,32 @@ class DetectionService:
         detectors: DetectorService,
         storage: FileStorage,
         repository: Any | None = None,
+        pipeline: Any | None = None,
     ) -> None:
         self.detectors = detectors
         self.storage = storage
         self.repository = repository
+        self.pipeline = pipeline
 
     def run_detection(
         self,
-        category: str,
+        category: str | None,
         data: bytes,
         filename: str | None,
         content_type: str | None,
         max_bytes: int,
     ) -> dict:
         started = time.perf_counter()
-        try:
-            validate_category(category)  # ValueError -> HTTP 400
-        except ValueError:
-            raise ValueError(f"Unsupported category: {category}") from None
+        if self.pipeline is None:
+            try:
+                validate_category(category or "")  # ValueError -> HTTP 400
+            except ValueError:
+                raise ValueError(f"Unsupported category: {category}") from None
         suffix = validate_upload(filename, content_type, len(data), max_bytes)
 
         prediction_id = new_prediction_id()
         tmp_path: Path | None = None
+        completed = False
         try:
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(data)
@@ -98,9 +103,25 @@ class DetectionService:
             except (OSError, ValueError) as exc:
                 raise ValueError(f"Invalid image: {exc}.") from exc
 
-            detector = self.detectors.get_detector(category)
             try:
-                inference = detector.predict(str(input_path))
+                if self.pipeline is not None:
+                    inference = self.pipeline.predict(input_path)
+                    if inference.get("status") == "unknown_product_category":
+                        return {
+                            **inference,
+                            "processing_time_ms": int((time.perf_counter() - started) * 1000),
+                        }
+                    resolved_category = str(inference["category"])
+                    if category and category != resolved_category:
+                        raise ValueError(
+                            f"Classifier identified {resolved_category}; supplied category does not match."
+                        )
+                else:
+                    detector = self.detectors.get_detector(category or "")
+                    inference = detector.predict(str(input_path))
+                    resolved_category = category or ""
+            except (BankNotAvailableError, PipelineNotReadyError):
+                raise
             except (ValueError, FileNotFoundError) as exc:
                 raise ValueError(f"Invalid image: {exc}.") from exc
             except (ImportError, RuntimeError) as exc:
@@ -121,36 +142,50 @@ class DetectionService:
                 prediction_id,
                 {
                     "prediction_id": prediction_id,
-                    "category": category,
+                    "category": resolved_category,
                     "anomaly_score": float(inference["anomaly_score"]),
                     "processing_time_ms": processing_ms,
+                    **self._pipeline_metadata(inference),
                 },
             )
             self._persist_metadata(
                 prediction_id=prediction_id,
-                category=category,
+                category=resolved_category,
                 anomaly_score=float(inference["anomaly_score"]),
                 processing_ms=processing_ms,
                 result_urls=result_urls,
                 input_path=input_path,
+                extra_fields=self._pipeline_metadata(inference),
             )
             logger.info(
                 "Detection %s category=%s score=%.4f took=%dms.",
                 prediction_id,
-                category,
+                resolved_category,
                 float(inference["anomaly_score"]),
                 processing_ms,
             )
-            return {
+            response = {
                 "prediction_id": prediction_id,
-                "category": category,
+                "category": resolved_category,
                 "anomaly_score": float(inference["anomaly_score"]),
                 "processing_time_ms": processing_ms,
                 "result": result_urls,
+                **self._pipeline_metadata(inference),
             }
+            if self.pipeline is not None:
+                response["status"] = "completed"
+            completed = True
+            return response
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
+            if not completed:
+                shutil.rmtree(self.storage.prediction_dir(prediction_id), ignore_errors=True)
+
+    @staticmethod
+    def _pipeline_metadata(inference: dict[str, Any]) -> dict[str, Any]:
+        fields = ("classification_confidence", "decision", "threshold")
+        return {field: inference[field] for field in fields if field in inference}
 
     def _persist_metadata(
         self,
@@ -161,6 +196,7 @@ class DetectionService:
         processing_ms: int,
         result_urls: dict[str, str],
         input_path: Path,
+        extra_fields: dict[str, Any] | None = None,
     ) -> None:
         """Insert the detection document; cleanup artifacts on failure."""
         if self.repository is None:
@@ -183,6 +219,7 @@ class DetectionService:
                 "overlay_path": str(prediction_dir / "overlay.png"),
                 "result_json_path": str(prediction_dir / "result.json"),
             },
+            **(extra_fields or {}),
         }
         try:
             self.repository.create_detection(document)

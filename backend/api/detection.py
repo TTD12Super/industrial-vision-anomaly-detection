@@ -23,6 +23,7 @@ from ..schemas.detection import (
     DetectionListResponse,
     DetectionResponse,
     DetectionSummary,
+    UnknownDetectionResponse,
 )
 from ..services.detection_service import (
     DetectionService,
@@ -30,6 +31,7 @@ from ..services.detection_service import (
     UploadTooLargeError,
 )
 from ..services.detector_service import BankNotAvailableError, ModelNotAvailableError
+from ..services.mvtec_pipeline_service import PipelineNotReadyError
 from ..storage.file_storage import FileStorage
 
 try:
@@ -49,22 +51,20 @@ _MEDIA_TYPES = {"input": "image/png", "heatmap": "image/png", "overlay": "image/
 
 @router.post(
     "/api/detect",
-    response_model=DetectionResponse,
+    response_model=DetectionResponse | UnknownDetectionResponse,
     summary="Detect anomalies in an uploaded image",
     description=(
-        "Multipart upload with `category` (one of the 15 MVTec categories) and "
-        "`file` (JPEG/PNG/WEBP). Returns a continuous `anomaly_score` plus URLs "
-        "for the stored input, heatmap, and overlay images, and saves the "
-        "detection to history. No binary Normal/Anomaly label is returned "
-        "(no calibrated threshold exists)."
+        "Multipart upload with `file` (JPEG/PNG/WEBP). The classifier identifies "
+        "the category and the unified pipeline returns a calibrated GOOD/DEFECT "
+        "decision, score, and artifact URLs. `category` is optional for legacy clients."
     ),
 )
 async def detect_anomaly(
-    category: str = Form(description="MVTec category, e.g. 'bottle'."),
+    category: str | None = Form(default=None, description="Deprecated category hint for legacy clients."),
     file: UploadFile = File(description="Image file (JPEG/PNG/WEBP, max 10 MB)."),
     service: DetectionService = Depends(get_detection_service),
     settings: Settings = Depends(get_app_settings),
-) -> DetectionResponse:
+) -> DetectionResponse | UnknownDetectionResponse:
     data = await file.read()
     try:
         result = service.run_detection(
@@ -80,9 +80,13 @@ async def detect_anomaly(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (BankNotAvailableError, ModelNotAvailableError, PersistenceError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except PipelineNotReadyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except RuntimeError as exc:
         logger.exception("Detection failed (category=%s).", category)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if result.get("status") == "unknown_product_category":
+        return UnknownDetectionResponse(**result)
     return DetectionResponse(**result)
 
 

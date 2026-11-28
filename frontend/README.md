@@ -1,31 +1,62 @@
 # Inspectra frontend
 
-This frontend is a dependency-free static web app. It uses the existing FastAPI API and does not include a model, score threshold, or local inference path.
+This dependency-free static application uses the existing FastAPI backend. It
+uploads images without requiring a category; the backend classifier routes each
+image to the corresponding anomaly feature bank. The frontend displays the
+classifier confidence, calibrated category decision, anomaly score, and stored
+visual artifacts when the production pipeline is ready.
 
 ## Run locally
 
-From the repository root, start the backend in one terminal:
+Copy `.env.example` to `.env` once if local settings are needed. From any
+working directory, start the backend in one terminal:
 
 ```powershell
-python -m uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
+.\scripts\start_backend.ps1
 ```
 
 Start the frontend static server in another terminal:
 
 ```powershell
-python -m http.server 5173 --directory frontend
+.\scripts\start_frontend.ps1
 ```
 
-Open `http://localhost:5173`. The frontend expects the API at `http://localhost:8000` by default. Change it in **System status → Backend API address** if needed. The configured URL is stored in the browser's local storage.
+On POSIX shells use `sh scripts/start_backend.sh` and `sh
+scripts/start_frontend.sh`. Both wrappers resolve the repository root, select
+Python 3.13+, and default to loopback; `INSPECTRA_PYTHON` can override the
+interpreter. The static server binds to `localhost:5173` by default; set
+`INSPECTRA_FRONTEND_HOST` and `INSPECTRA_FRONTEND_PORT` to change its address.
+Backend host/port use `APP_HOST` and
+`APP_PORT`.
+
+Open `http://localhost:5173`. The frontend expects the API at
+`http://localhost:8000` by default. If `APP_PORT` changes, set the matching
+backend address in **System status → Backend API address** (for example
+`http://localhost:8001`). The configured URL is stored in this browser's
+localStorage key `industrialVisionApiBaseUrl`. The frontend script does not
+introduce another API URL configuration source.
+
+The API reports degraded health until the new pipeline's compatible production
+artifacts and pinned DINOv2 model are available. The API does not create these
+artifacts at runtime.
 
 ## API contract used
 
-- `GET /api/health`
+- `GET /api/health` (including MongoDB and AI pipeline readiness)
 - `GET /api/categories`
-- `POST /api/detect` with multipart `category` and `file`
+- `POST /api/detect` with multipart `file` (optional deprecated `category` hint)
 - `GET /api/detections` with pagination and filter query parameters
 - `GET /api/detections/{prediction_id}`
 - `DELETE /api/detections/{prediction_id}`
 - `GET /api/detections/{prediction_id}/{input|heatmap|overlay}` for stored artifacts
 
-The UI displays the returned continuous anomaly score. The API does not expose a binary prediction or production threshold.
+Unknown-category results return explicitly without creating a successful
+inspection history record. Older records remain readable and may not contain
+classifier confidence or a calibrated decision.
+
+## Detailed references
+
+- [System architecture, API paths, and response fields](../docs/architecture.md)
+- [Environment variables and startup configuration](../docs/environment.md)
+- [Troubleshooting](../docs/troubleshooting.md)
+- [Project entry point](../README.md)

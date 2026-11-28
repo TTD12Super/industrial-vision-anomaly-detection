@@ -64,7 +64,7 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   assert.match(node("#dashboard-stats").innerHTML, /Fallback catalog/);
   assert.doesNotMatch(node("#dashboard-stats").innerHTML, /stat-mark|mark-green/);
   assert.match(node("#dashboard-history").innerHTML, /unexpected response/);
-  assert.match(node("#page-content").innerHTML, /Model health is not reported by the API/);
+  assert.match(node("#page-content").innerHTML, /Readiness is reported by the System Status health check/);
   assert.doesNotMatch(node("#page-content").innerHTML, /engine-meta.*status-dot/);
   assert.match(node(".api-indicator").innerHTML, /API connection issue/);
   assert.match(node(".api-indicator").innerHTML, /class="status-dot" aria-hidden="true"/);
@@ -121,10 +121,11 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   await new Promise(resolve => setTimeout(resolve, 20));
   const inspectMarkup = node("#page-content").innerHTML;
   assert.doesNotMatch(inspectMarkup, /step-count|01\s*<i>\/\s*03/);
-  assert.match(inspectMarkup, /id="category-select"/);
+  assert.match(inspectMarkup, /classifier identifies its category/);
+  assert.doesNotMatch(inspectMarkup, /id="category-select"/);
   assert.match(inspectMarkup, /id="file-input"[^>]*multiple/);
   assert.match(inspectMarkup, /id="analyze-button"/);
-  assert.match(inspectMarkup, /Score interpretation/);
+  assert.match(inspectMarkup, /Decision interpretation/);
 
   globalThis.location.hash = "#/history";
   windowListeners.get("hashchange")();
@@ -151,25 +152,26 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   globalThis.location.hash = "#/inspect";
   windowListeners.get("hashchange")();
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.match(node("#category-select").innerHTML, /value="wood" selected/);
+  assert.match(node("#page-content").innerHTML, /classifier identifies its category/);
 
-  healthResponse = reply({ status: "ok", service: "Inspectra API", database: "connected" });
+  healthResponse = reply({ status: "ok", service: "Inspectra API", database: "connected", ai: { status: "ready", ready: true, message: "pipeline ready", categories: ["wood", "cable"] } });
   globalThis.location.hash = "#/status";
   windowListeners.get("hashchange")();
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.match(node("#page-content").innerHTML, /SERVICE HEALTH/);
   assert.match(node("#page-content").innerHTML, /API CONFIGURATION/);
   assert.match(node("#page-content").innerHTML, /MODEL INFORMATION/);
-  assert.match(node("#page-content").innerHTML, /does not report model load state or per-category feature-bank availability/);
+  assert.match(node("#page-content").innerHTML, /Readiness reflects the production artifact set/);
   assert.match(node("#status-grid").innerHTML, /Service is online/);
   assert.match(node("#status-grid").innerHTML, /Database connected/);
   assert.match(node("#page-content").innerHTML, /id="api-config-form"[\s\S]*Save address/);
 
-  healthResponse = reply({ status: "degraded", service: "Inspectra API", database: "disconnected" }, 503);
+  healthResponse = reply({ status: "degraded", service: "Inspectra API", database: "disconnected", ai: { status: "not_ready", ready: false, message: "pipeline artifacts missing", categories: [] } }, 503);
   await listeners.get("click")[0]({ target: clickTarget({ dataset: { action: "refresh-status" } }) });
   assert.match(node("#status-grid").innerHTML, /Degraded/);
   assert.match(node("#status-grid").innerHTML, /Database connected|Degraded mode/);
   assert.match(node("#status-grid").innerHTML, /Disconnected/);
+  assert.match(node("#status-grid").innerHTML, /Pipeline not ready/);
 
   healthResponse = null;
   await listeners.get("click")[0]({ target: clickTarget({ dataset: { action: "refresh-status" } }) });

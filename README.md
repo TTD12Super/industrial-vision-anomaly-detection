@@ -1,123 +1,211 @@
-# Industrial Vision Anomaly Detection
+# Inspectra — Industrial Product Inspection
 
-An industrial computer vision project for detecting and localizing defects
-in manufacturing products using deep learning and anomaly detection techniques.
+Inspectra is a local industrial visual-inspection application for automatic
+recognition of the 15 product categories in MVTec AD and category-specific
+anomaly scoring. The serving path combines a frozen DINOv2 encoder, a linear
+product classifier and confidence router, exact patch k-nearest-neighbour
+(kNN) scoring, a FastAPI service, local image artifacts, MongoDB history, and a
+static browser interface.
 
-## Overview
+## What it does
 
-This project focuses on automated visual inspection in industrial environments.
-The system analyzes product images to identify abnormal regions, detect defects,
-and provide visual localization of the detected anomalies.
+- Identifies a supported product category from an uploaded image; users do not
+  need to select the category in the UI.
+- Returns classifier confidence, a category-specific anomaly score, a
+  calibrated GOOD/DEFECT decision, and input/heatmap/overlay links.
+- Returns an explicit `unknown_product_category` result when classifier
+  confidence falls below the configured 0.50 gate.
+- Provides inspection history and category/score filtering.
 
-Pipeline: **frozen DINOv2 ViT-B/14 → patch features → exact kNN vs normal
-bank → anomaly score/map → FastAPI → MongoDB history** (no threshold, no
-Normal/Anomaly labels — continuous scores only).
+The classifier evaluation is a closed-set MVTec result. It does not establish
+reliable rejection of arbitrary real-world products or anomaly-detection
+accuracy. See [evaluation results](docs/evaluation-results.md) for the exact
+scope and evidence qualifiers.
 
-## Setup
+## Supported categories
 
-Requires Python 3.13 (Windows dev supported) and a running MongoDB for history.
+`bottle`, `cable`, `capsule`, `carpet`, `grid`, `hazelnut`, `leather`,
+`metal_nut`, `pill`, `screw`, `tile`, `toothbrush`, `transistor`, `wood`, and
+`zipper`.
 
-```bash
-py -m pip install -r requirements.txt
-copy .env.example .env
+## Architecture
+
+```mermaid
+flowchart LR
+  U[Browser upload] --> API[FastAPI]
+  API --> PRE[Validate and preprocess]
+  PRE --> ENC[Shared frozen DINOv2]
+  ENC --> CLS[Linear classifier and confidence router]
+  CLS -->|accepted category| BANK[Category feature bank]
+  BANK --> KNN[Exact patch kNN and image threshold]
+  KNN --> STORE[PNG artifacts and result metadata]
+  STORE --> DB[MongoDB history metadata]
+  STORE --> UI[Browser result and history]
 ```
 
-`requirements.txt` covers AI (`torch`, `torchvision`, `Pillow`, `numpy`,
-`matplotlib`, ...), API (`fastapi`, `uvicorn`, `python-multipart`) and
-history (`pymongo`). CPU-only torch also works:
-`py -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`.
+See [architecture](docs/architecture.md) for request order, storage behavior,
+readiness, and error handling.
 
-## MongoDB
+## Repository map
 
-```env
-MONGODB_URI=mongodb://localhost:27017
-MONGODB_DATABASE=industrial_anomaly_detection
-MONGODB_COLLECTION=detections
+| Path | Purpose |
+|---|---|
+| `backend/` | FastAPI routes, request schemas, MongoDB repository, local artifact storage, pipeline adapter |
+| `frontend/` | Dependency-free HTML/CSS/JavaScript application |
+| `src/mvtec_system/` | DINOv2, classification/router, exact-kNN anomaly pipeline, preprocessing and evaluation modules |
+| `model/inference/` | Legacy single-category inference code; it is not a fallback for the unified production service |
+| `scripts/` | Startup, artifact verification, dataset and research utilities |
+| `artifacts/production/mvtec_ad_candidate_20261126T153603Z/` | Frozen versioned production candidate; large, local artifact files are not in ordinary Git history |
+| `datasets/` | Local raw and preprocessed MVTec datasets; not committed |
+| `reports/production/` | Phase reports and recorded evidence; historical reports are retained |
+| `docs/` | Technical, environment, evaluation, artifact, troubleshooting and handover documentation |
+
+## Prerequisites and setup
+
+The observed working runtime is Windows 11, Python 3.13.15, CPU PyTorch
+2.14.0, and the dependency versions listed in
+[environment setup](docs/environment.md). The startup wrappers select Python
+3.13 or newer, but only Python 3.13.15 on Windows was verified; a newer Python
+version is not automatically known to be compatible. Linux and macOS startup
+have not yet been runtime-verified.
+
+The repository `requirements.txt` is unpinned and is not a portable lockfile.
+Use the team's approved Python/PyTorch distribution and dependency source.
+The existing environment can be reproduced conceptually as follows, after
+confirming that environment policy and the project's CPU PyTorch build match:
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-Without MongoDB the API starts degraded (health reports `disconnected`,
-history endpoints return 503). Only metadata/paths are stored — never image
-binaries. See `backend/README.md`.
+These setup commands were not run for the documentation phase. Do not commit
+`.env`, credentials, datasets, model caches, production artifacts, or generated
+prediction data.
 
-## Dataset
+## Production artifacts
 
-The project uses **MVTec AD** (15 categories). The genuine dataset is NOT in
-the repo (requires the official request form). Expected layout:
+The backend needs the complete, frozen candidate at
+`artifacts/production/mvtec_ad_candidate_20261126T153603Z/` and the pinned
+DINOv2 repository/checkpoint in the local Torch Hub cache. The candidate has
+43 files, 2,828,849,670 bytes, and manifest SHA-256
+`3ad11213e92beaef35ab7d384dc2edb9cea4eb18732ce9b9a9255bd907f5218d`.
+It has not been copied or promoted to the absent canonical directory. The
+approved transfer location is still to be decided by the team; no download URL
+is published here.
 
-```text
-datasets/mvtec_ad/<category>/{train/good, test/<defect>, ground_truth/...}
-datasets/mvtec_ad_processed/<category>/{train/good, test/..., ground_truth/...}
+Use the explicit verification process in
+[artifact management](docs/artifact-management.md) before operating a copy.
+The regular startup check is lightweight metadata/size/cache preflight; it is
+not a full SHA-256 check.
+
+## Quick Start
+
+1. Obtain the frozen candidate and pinned DINOv2 cache through a team-approved
+   transfer method, then verify them.
+2. Copy `.env.example` to `.env` and use a local development database name.
+3. Start MongoDB using the team's approved local procedure.
+4. In separate PowerShell terminals, run:
+
+   ```powershell
+   .\scripts\start_backend.ps1
+   .\scripts\start_frontend.ps1
+   ```
+
+5. Open `http://localhost:5173`. The backend defaults to `http://localhost:8000`.
+   Check `http://localhost:8000/api/health`; a ready service reports HTTP 200.
+
+The backend script checks the versioned candidate, required model cache, and
+runtime configuration before starting Uvicorn. It does not start MongoDB or
+install packages. Startup and configuration details are in
+[environment setup](docs/environment.md) and the
+[backend guide](backend/README.md).
+
+## API
+
+The API exposes health, supported categories, single-image detection, history,
+record details, deletion, and stored input/heatmap/overlay artifacts. Detection
+uses multipart field `file`; an optional legacy `category` hint must agree with
+the classifier result. A low-confidence result is returned as
+`unknown_product_category` and is not saved as a completed detection.
+
+The exact paths, parameters, fields, and status codes are documented in
+[architecture and API behavior](docs/architecture.md). Interactive OpenAPI is
+available at `http://localhost:8000/docs` while the backend is running.
+
+## Evaluation summary
+
+The frozen Phase 5 classifier/router evaluation correctly routed 1,725 of
+1,725 known-category MVTec test images (100% accuracy, macro F1 1.0000).
+Classification and routing averaged 310.71 ms per image on the recorded
+Windows CPU environment; this is not full API anomaly-detection latency. The
+test split had historical use in separate anomaly experiments. The Phase 7
+manual E2E checklist is user-reported; independent database and screenshot
+evidence remains partial. See [evaluation results](docs/evaluation-results.md)
+before interpreting these numbers.
+
+## Tests
+
+Safe local source/unit checks (no live MongoDB target required):
+
+```powershell
+$env:PYTHONPATH = "src;$env:PYTHONPATH"
+python -B -m unittest discover -s tests/unit -t .
+python -B -m unittest discover -s backend/tests -t .
+node --test frontend/tests/*.test.mjs
 ```
 
-`datasets/` is git-ignored. Preprocessing (256×256 RGB + masks) follows
-`notebooks/01_data_exploration.ipynb`. Never substitute a different dataset
-or commit dataset files.
+The Mongo integration and real-inference E2E tests are destructive to their
+configured test database. They require the explicit safeguards documented in
+[MongoDB and test safety](docs/environment.md); never target a shared or
+production database. The live database suites were not run as part of Phase
+9.3.
 
-## Feature bank
+## Offline research and historical outputs
 
-Banks live under `artifacts/dinov2_knn/banks/<category>/feature_bank.pt`
-(git-ignored). Build from `train/good` only:
+The repository also retains notebooks, `predict.py`, dataset preparation,
+`scripts/run_production.py`, detector comparison tools, and historical
+baseline/performance reports. They support research and offline evaluation;
+they are separate from the FastAPI startup path described here and may read
+datasets or write generated reports. Review the individual command before
+running it. The historical anomaly-score report at `reports/final_report.md`
+is not the Phase 5 product-classification result.
 
-```bash
-python -m model.inference.build_feature_bank --category bottle
-python -m model.inference.build_feature_bank --all
-```
+Useful existing references include [`AI config/model.md`](<AI config/model.md>),
+[`AI config/MULTI_DETECTOR_IMPLEMENTATION.md`](<AI config/MULTI_DETECTOR_IMPLEMENTATION.md>),
+[`model/inference/README.md`](model/inference/README.md),
+[`reports/baseline_reproduction/README.md`](reports/baseline_reproduction/README.md),
+and [`reports/performance/README.md`](reports/performance/README.md).
 
-See `model/inference/README.md` for the algorithm reference.
+## Known limitations
 
-## DINOv2
+- The 0.50 confidence gate is part of the production router; real-world
+  unsupported-product rejection has not been experimentally validated.
+- The 100% Phase 5 result concerns category recognition of known MVTec test
+  images, not defect detection or anomaly localization.
+- Phase 7 automation remains BLOCKED; the separate manual evidence review is
+  PARTIAL. Browser screenshots and manual-session MongoDB records lack
+  independent verification.
+- Windows CPU is the observed working environment. POSIX wrappers are present
+  but were not runtime-verified; macOS is unverified.
+- MongoDB and prediction PNG/JSON files are separate stores and require a
+  coordinated backup/retention plan.
+- The application currently documents no authentication, queue/worker service,
+  or deployment hardening.
 
-Weights (`dinov2_vitb14`, revision `7764ea0…`) are fetched once by
-`torch.hub` into the user cache (`~/.cache/torch/hub`) and never committed.
-The backbone stays frozen; inference auto-selects device CUDA → MPS → CPU.
+## Technical documentation and team handover
 
-## Run backend
+- [Architecture and API](docs/architecture.md)
+- [Product classification methodology](docs/product-classification.md)
+- [Evaluation evidence](docs/evaluation-results.md)
+- [Environment and MongoDB test safety](docs/environment.md)
+- [Artifacts and transfer](docs/artifact-management.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [Team handover checklist](docs/team-handover.md)
+- [Backend README](backend/README.md) · [Frontend README](frontend/README.md)
 
-```bash
-uvicorn backend.main:app --reload --port 8000
-```
-
-Swagger: `http://localhost:8000/docs`. Key endpoints: `GET /api/health`,
-`GET /api/categories`, `POST /api/detect`, `GET /api/detections`,
-`GET /api/detections/{id}`, `DELETE /api/detections/{id}`.
-
-## Test
-
-```bash
-py -m unittest discover -s tests -t .          # Phase 1 (AI units)
-py -m unittest discover -s backend/tests -t .  # API + history (mocked AI)
-```
-
-GPU/model tests are absent by design; `test_real_inference_e2e.py` runs the
-full real flow only when a genuine bank + dataset image + MongoDB exist,
-otherwise it skips with reasons.
-
-## Real inference
-
-With dataset + bank present:
-
-```bash
-python scripts/smoke_test_inference.py --category bottle
-python scripts/smoke_test_inference.py --category bottle --image path/to/real.png
-```
-
-The script refuses to run without genuine data (no synthetic fallback, no
-mock). Status (this machine): real DINOv2 loads and full pipeline machinery
-is verified; genuine MVTec images are still required for true anomaly
-validation — see the latest phase report.
-
-## Objectives
-
-- Detect defective products automatically.
-- Identify and localize abnormal regions in images.
-- Reduce the dependency on manual visual inspection.
-- Evaluate different anomaly detection approaches.
-- Build a reusable pipeline for industrial image inspection.
-
-## Technologies
-
-- Python
-- PyTorch (DINOv2 ViT-B/14, exact kNN)
-- FastAPI + MongoDB (API + detection history)
-- Pillow, NumPy, Matplotlib
-- Scikit-learn, Anomalib (evaluation references)
+Current repository changes are not necessarily committed or pushed. Before a
+new member clones this state, the team must review and publish the approved
+changes and arrange artifact transfer separately.

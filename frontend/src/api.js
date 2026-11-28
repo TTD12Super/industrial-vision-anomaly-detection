@@ -1,8 +1,9 @@
 /** @typedef {{ input_url: string, heatmap_url: string, overlay_url: string }} DetectionLinks */
-/** @typedef {{ prediction_id: string, category: string, anomaly_score: number, processing_time_ms: number, result: DetectionLinks }} DetectionResponse */
-/** @typedef {{ prediction_id: string, category: string, anomaly_score: number, processing_time_ms: number, created_at: string, result: DetectionLinks }} DetectionSummary */
+/** @typedef {{ status: 'completed', prediction_id: string, category: string, classification_confidence: number, decision: 'GOOD'|'DEFECT', threshold: number, anomaly_score: number, processing_time_ms: number, result: DetectionLinks }} DetectionResponse */
+/** @typedef {{ status: 'unknown_product_category', prediction_id: null, predicted_category: string|null, classification_confidence: number, reason: string, processing_time_ms: number }} UnknownDetectionResponse */
+/** @typedef {{ prediction_id: string, category: string, anomaly_score: number, processing_time_ms: number, classification_confidence?: number|null, decision?: string|null, threshold?: number|null, created_at: string, result: DetectionLinks }} DetectionSummary */
 /** @typedef {{ items: DetectionSummary[], total: number, page: number, page_size: number }} DetectionListResponse */
-/** @typedef {{ status: string, service: string, database: string }} HealthResponse */
+/** @typedef {{ status: string, service: string, database: string, ai: { status: string, ready: boolean, message: string, categories: string[] } }} HealthResponse */
 
 const DEFAULT_API_BASE = "http://localhost:8000";
 const API_SETTING_KEY = "industrialVisionApiBaseUrl";
@@ -87,7 +88,16 @@ function requireLinks(value) {
 }
 function requireDetection(value, isSummary = false) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw unexpectedResponse();
+  if (!isSummary && value.status === "unknown_product_category") {
+    requireString(value.status); requireString(value.reason); requireNumber(value.processing_time_ms);
+    if (value.predicted_category != null) requireString(value.predicted_category);
+    if (value.classification_confidence != null) requireNumber(value.classification_confidence);
+    return value;
+  }
   requireString(value.prediction_id); requireString(value.category); requireNumber(value.anomaly_score); requireNumber(value.processing_time_ms);
+  if (value.classification_confidence != null) requireNumber(value.classification_confidence);
+  if (value.threshold != null) requireNumber(value.threshold);
+  if (value.decision != null && !["GOOD", "DEFECT"].includes(value.decision)) throw unexpectedResponse();
   if (isSummary) requireString(value.created_at);
   requireLinks(value.result);
   return value;
@@ -95,8 +105,16 @@ function requireDetection(value, isSummary = false) {
 
 /** @returns {Promise<HealthResponse>} */
 export async function getHealth() {
-  const data = await request("/api/health");
+  let data;
+  try { data = await request("/api/health"); }
+  catch (error) {
+    if (error.status === 503 && error.body?.status === "degraded") data = error.body;
+    else throw error;
+  }
   requireString(data.status); requireString(data.service); requireString(data.database);
+  if (!data.ai || typeof data.ai !== "object" || typeof data.ai.ready !== "boolean") throw unexpectedResponse();
+  requireString(data.ai.status); requireString(data.ai.message);
+  if (!Array.isArray(data.ai.categories) || data.ai.categories.some(category => typeof category !== "string")) throw unexpectedResponse();
   return data;
 }
 /** @returns {Promise<{categories: string[]}>} */
@@ -106,10 +124,9 @@ export async function getCategories() {
   return data;
 }
 
-/** @returns {Promise<DetectionResponse>} */
-export function analyzeImage(category, file) {
+/** @returns {Promise<DetectionResponse|UnknownDetectionResponse>} */
+export function analyzeImage(file) {
   const body = new FormData();
-  body.append("category", category);
   body.append("file", file, file.name);
   return request("/api/detect", { method: "POST", body }).then(data => requireDetection(data));
 }

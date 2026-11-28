@@ -12,17 +12,14 @@ from fastapi.responses import JSONResponse
 from .api import categories, detection, health
 from .config import get_settings
 from .database.mongodb import DatabaseUnavailableError
+from .dependencies import get_mvtec_pipeline_service
 
 logger = logging.getLogger("backend")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: init MongoDB (indexes) without touching the AI pipeline.
-
-    The app starts in degraded mode when MongoDB is down; detectors stay
-    lazy-loaded per category on first inference request.
-    """
+    """Initialize MongoDB and the unified AI pipeline in degraded-safe mode."""
     settings = get_settings()
     try:
         from .database.mongodb import connect
@@ -31,8 +28,13 @@ async def lifespan(app: FastAPI):
         client = connect(settings)
         ensure_indexes(client[settings.mongodb_database][settings.mongodb_collection])
         logger.info("Startup complete (database=connected).")
-    except DatabaseUnavailableError as exc:
-        logger.warning("Startup complete in degraded mode: %s", exc)
+    except DatabaseUnavailableError:
+        logger.warning("Startup complete in degraded mode (database unavailable).")
+    pipeline = get_mvtec_pipeline_service()
+    if not pipeline.initialize():
+        logger.warning("AI pipeline is not ready: %s", pipeline.status()["message"])
+    else:
+        logger.info("AI pipeline initialized (%d categories).", len(pipeline.categories))
     logger.info(
         "Starting API (bank_dir=%s, predictions_dir=%s, cors=%s).",
         settings.bank_dir,
@@ -51,12 +53,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Industrial Vision Anomaly Detection API",
     description=(
-        "REST API for industrial visual anomaly detection. "
-        "Upload an image plus its MVTec category to get a continuous "
-        "anomaly score (frozen DINOv2 + exact kNN, see `model/inference`) "
-        "and visualization URLs, with MongoDB-backed detection history. "
-        "No binary Normal/Anomaly label is returned: "
-        "the project has no calibrated threshold yet."
+        "REST API for automatic MVTec product classification and anomaly detection "
+        "using the unified `src/mvtec_system` pipeline."
     ),
     version="0.1.0",
     lifespan=lifespan,

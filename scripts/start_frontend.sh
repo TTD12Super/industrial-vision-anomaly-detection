@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd "$SCRIPT_DIR/.." && pwd)
+FRONTEND_ROOT="$REPO_ROOT/frontend"
+CHECK_ONLY=0
+for arg in "$@"; do case "$arg" in --check-only) CHECK_ONLY=1 ;; *) printf '%s\n' "Unknown option: $arg" >&2; exit 2 ;; esac; done
+fail() { printf '%s\n' "Frontend startup failed: $1" >&2; exit 1; }
+env_is_set() { printenv "$1" >/dev/null 2>&1; }
+load_safe_env() {
+    file=$1; [ -f "$file" ] || return 0; line_number=0; cr=$(printf '\r')
+    while IFS= read -r line || [ -n "$line" ]; do
+        line_number=$((line_number+1)); case "$line" in *"$cr") line=${line%"$cr"} ;; esac
+        trimmed=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); case "$trimmed" in ''|'#'*) continue ;; esac
+        case "$trimmed" in *=*) name=${trimmed%%=*}; value=${trimmed#*=} ;; *) fail ".env line $line_number is invalid; use KEY=value (shell commands are not supported)" ;; esac
+        name=$(printf '%s' "$name" | sed 's/[[:space:]]*$//')
+        case "$name" in APP_HOST|APP_PORT|CORS_ORIGINS|MAX_UPLOAD_SIZE_MB|MVTEC_PIPELINE_ARTIFACT_DIR|PREDICTIONS_DIR|MONGODB_URI|MONGODB_DATABASE|MONGODB_COLLECTION|MONGODB_TIMEOUT_MS|INSPECTRA_PYTHON|INSPECTRA_FRONTEND_HOST|INSPECTRA_FRONTEND_PORT) ;; *) fail ".env line $line_number uses unsupported key '$name'" ;; esac
+        if env_is_set "$name"; then continue; fi
+        value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); first=$(printf '%s' "$value" | cut -c1); last=$(printf '%s' "$value" | rev | cut -c1)
+        if [ "$first" = '"' ] && [ "$last" = '"' ] && [ "${#value}" -ge 2 ]; then value=${value#\"}; value=${value%\"}
+        elif [ "$first" = "'" ] && [ "$last" = "'" ] && [ "${#value}" -ge 2 ]; then value=${value#\'}; value=${value%\'}
+        elif [ "$first" = '"' ] || [ "$last" = '"' ] || [ "$first" = "'" ] || [ "$last" = "'" ]; then fail ".env line $line_number has unbalanced quotes"
+        fi
+        export "$name=$value"
+    done < "$file"
+}
+env_file=${INSPECTRA_ENV_FILE:-"$REPO_ROOT/.env"}; case "$env_file" in /*) ;; *) env_file="$REPO_ROOT/$env_file" ;; esac; load_safe_env "$env_file"
+python_override=${INSPECTRA_PYTHON:-}; python_bin=
+if [ -n "$python_override" ]; then
+    python_bin=$(command -v "$python_override" 2>/dev/null || true); [ -n "$python_bin" ] || fail 'INSPECTRA_PYTHON does not resolve to an executable.'
+    "$python_bin" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,13) else 1)' 2>/dev/null || fail 'INSPECTRA_PYTHON must be Python 3.13 or newer.'
+elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ]; then python_bin="$VIRTUAL_ENV/bin/python"
+elif [ -x "$REPO_ROOT/.venv/bin/python" ]; then python_bin="$REPO_ROOT/.venv/bin/python"
+else
+    for name in python3.13 python3 python; do candidate=$(command -v "$name" 2>/dev/null || true); [ -n "$candidate" ] || continue; if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,13) else 1)' 2>/dev/null; then python_bin=$candidate; break; fi; done
+    [ -n "$python_bin" ] || fail 'Python 3.13+ was not found. Activate a compatible environment or set INSPECTRA_PYTHON.'
+fi
+"$python_bin" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,13) else 1)' 2>/dev/null || fail 'Selected Python must be Python 3.13 or newer.'
+[ -f "$FRONTEND_ROOT/index.html" ] || fail "Frontend entry is missing under $FRONTEND_ROOT."
+if env_is_set INSPECTRA_FRONTEND_HOST; then frontend_host=$INSPECTRA_FRONTEND_HOST; [ -n "$frontend_host" ] || fail 'INSPECTRA_FRONTEND_HOST is set but empty.'; else frontend_host=localhost; fi
+if env_is_set INSPECTRA_FRONTEND_PORT; then frontend_port=$INSPECTRA_FRONTEND_PORT; [ -n "$frontend_port" ] || fail 'INSPECTRA_FRONTEND_PORT is set but empty.'; else frontend_port=5173; fi
+case "$frontend_port" in ''|*[!0-9]*) fail 'INSPECTRA_FRONTEND_PORT must be an integer from 1 to 65535.' ;; esac
+[ "$frontend_port" -ge 1 ] 2>/dev/null && [ "$frontend_port" -le 65535 ] 2>/dev/null || fail 'INSPECTRA_FRONTEND_PORT must be an integer from 1 to 65535.'
+python_version=$("$python_bin" -c 'import platform; print(platform.python_version())')
+printf 'Frontend startup configuration: Python %s; host=%s; port=%s; root=%s\n' "$python_version" "$frontend_host" "$frontend_port" "$FRONTEND_ROOT"
+[ "$CHECK_ONLY" -eq 0 ] || exit 0
+cd "$REPO_ROOT"
+exec "$python_bin" -m http.server "$frontend_port" --bind "$frontend_host" --directory "$FRONTEND_ROOT"

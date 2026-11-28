@@ -1,0 +1,153 @@
+# Evaluation Results and Evidence Status
+
+This page summarizes existing reports. It does not rerun inference or
+evaluation and does not upgrade any evidence status. Classification,
+anomaly-detection quality, backend integration, and browser E2E are separate
+claims.
+
+## Phase 5 — Product classification and routing
+
+Primary evidence:
+`reports/production/phase5_product_classification_evaluation_20261126T174500Z/`
+(`evaluation_protocol.json`, `evaluation_summary.json`,
+`evaluation_report.md`, `predictions.csv`, `runtime_metrics.json`, and
+`integrity_audit.json`).
+
+The protocol was frozen before test scoring. It evaluated all supported image
+files in the 15 processed MVTec category test folders, batch size 1, on CPU.
+The classifier evaluation did not read masks, use feature banks, calculate
+anomaly scores, or call the API/MongoDB. It attempted and successfully scored
+all 1,725 images with no failures.
+
+| Metric | Result |
+|---|---:|
+| Test images / successful predictions | 1,725 / 1,725 |
+| Correct category predictions | 1,725 |
+| Accuracy | 100.00% |
+| 95% Wilson interval for accuracy | 99.7778%–100.00% |
+| Macro precision / recall / F1 | 1.0000 / 1.0000 / 1.0000 |
+| Weighted precision / recall / F1 | 1.0000 / 1.0000 / 1.0000 |
+| Micro F1 / balanced accuracy | 1.0000 / 1.0000 |
+| Router accepted / rejected | 1,725 / 0 |
+| Known-category coverage / correct routing | 100.00% / 100.00% |
+| Mean / median top-label confidence | 0.997639 / 0.999764 |
+| Confidence standard deviation; min–max | 0.0160; 0.6059–1.0000 |
+| 15-bin expected calibration error (no recalibration) | 0.0024 |
+
+Every category had precision, recall, F1, and accuracy 1.0000; the confusion
+matrix is diagonal. Per-category test support was:
+
+| Category | Normal | Defective | Total | Correct | Precision | Recall | F1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| bottle | 20 | 63 | 83 | 83 | 1.0000 | 1.0000 | 1.0000 |
+| cable | 58 | 92 | 150 | 150 | 1.0000 | 1.0000 | 1.0000 |
+| capsule | 23 | 109 | 132 | 132 | 1.0000 | 1.0000 | 1.0000 |
+| carpet | 28 | 89 | 117 | 117 | 1.0000 | 1.0000 | 1.0000 |
+| grid | 21 | 57 | 78 | 78 | 1.0000 | 1.0000 | 1.0000 |
+| hazelnut | 40 | 70 | 110 | 110 | 1.0000 | 1.0000 | 1.0000 |
+| leather | 32 | 92 | 124 | 124 | 1.0000 | 1.0000 | 1.0000 |
+| metal_nut | 22 | 93 | 115 | 115 | 1.0000 | 1.0000 | 1.0000 |
+| pill | 26 | 141 | 167 | 167 | 1.0000 | 1.0000 | 1.0000 |
+| screw | 41 | 119 | 160 | 160 | 1.0000 | 1.0000 | 1.0000 |
+| tile | 33 | 84 | 117 | 117 | 1.0000 | 1.0000 | 1.0000 |
+| toothbrush | 12 | 30 | 42 | 42 | 1.0000 | 1.0000 | 1.0000 |
+| transistor | 60 | 40 | 100 | 100 | 1.0000 | 1.0000 | 1.0000 |
+| wood | 19 | 60 | 79 | 79 | 1.0000 | 1.0000 | 1.0000 |
+| zipper | 32 | 119 | 151 | 151 | 1.0000 | 1.0000 | 1.0000 |
+| **Total** | **467** | **1,258** | **1,725** | **1,725** |  |  |  |
+
+### Normal and defective category recognition
+
+These rows measure whether category recognition/routing was correct within
+each test subset. They are not normal/defect classification or anomaly
+detection metrics.
+
+| Group | N | Category accuracy / macro F1 | Coverage | Mean confidence | Median confidence | Mean time |
+|---|---:|---:|---:|---:|---:|---:|
+| Normal | 467 | 1.0000 / 1.0000 | 100% | 0.999807 | 0.999818 | 316.730 ms |
+| Defective | 1,258 | 1.0000 / 1.0000 | 100% | 0.996835 | 0.999693 | 308.470 ms |
+
+### Runtime and evaluation environment
+
+The recorded environment was Windows 11, Python 3.13.15, PyTorch 2.14.0+cpu,
+torchvision 0.29.0+cpu, NumPy 2.5.3, scikit-learn 1.8.0, CPU device, and batch
+size 1. Model/artifact initialization was 1.360 seconds; one synthetic warm-up
+was excluded. Total evaluation runtime was 537.84 seconds for 1,725 images.
+
+| Stage / measure | Mean | Median | P95 | P99 |
+|---|---:|---:|---:|---:|
+| Decode and preprocessing | 4.075 ms | 3.918 ms | 5.341 ms | 6.674 ms |
+| DINOv2 feature extraction | 304.427 ms | 295.513 ms | 371.636 ms | 438.585 ms |
+| Classifier prediction | 0.124 ms | 0.101 ms | 0.164 ms | 0.228 ms |
+| Router | 2.079 ms | 1.825 ms | 3.353 ms | 5.284 ms |
+| Combined classification and routing | 310.706 ms | 301.308 ms | 379.350 ms | 445.964 ms |
+
+Combined timing includes image decoding/preprocessing, feature extraction,
+classification, and routing. It excludes anomaly kNN, artifact generation,
+MongoDB, HTTP, and browser time. It is not a full inspection request
+benchmark. Memory snapshots are point-in-time samples, not continuous peak
+measurements.
+
+### Interpretation boundaries
+
+- The result applies to known-category images in this MVTec test split. It
+  does not measure anomaly detection or localization quality.
+- The active router confidence threshold is 0.50. All known test examples
+  were accepted; this does not validate rejection of real-world unsupported
+  products.
+- The frozen classifier fit and calibration use train/validation split data,
+  not test labels. However, MVTec test data had historical use in separate
+  anomaly experiments, so the test corpus is not claimed historically
+  untouched.
+- Exact-byte hash separation does not prove absence of re-encoded, resized,
+  cropped, or semantic duplicates.
+- No threshold was selected or tuned from these classification test results.
+
+## Phase 6 and Phase 6.1 — Backend integration evidence
+
+The original Phase 6 report records six live HTTP detections across bottle,
+carpet, and hazelnut, all HTTP 200 in its isolated local MongoDB and prediction
+storage. It also records 18 successful image-artifact requests, history/detail
+reads, and controlled error cases. Its initial bank-cache category reporting
+had a known instrumentation defect and its TestClient subset stalled; the
+report remains as written and is not relabeled as a full regression pass.
+
+Phase 6.1 directly instrumented the real category-bank loader and verified
+the resolved category path, metadata, tensor, and one-entry cache behavior. It
+reported five live requests, five records in a separate isolated database,
+health/history checks, and a full backend regression run of 41 passed, 0
+failed, 0 skipped. Candidate integrity was 43/43. These are historical
+integration runs in named isolated environments, not current live-service
+verification. No conclusion about production database state follows.
+
+Sources: `reports/production/phase6_backend_integration_20261126T173645Z_bb0072c6/integration_report.md` and `reports/production/phase6_1_backend_verification_20261126T175828Z_3d247d4e/phase6_1_report.md`.
+
+## Phase 7 and Phase 7.1 — Frontend E2E evidence
+
+Keep the separate evidence statuses distinct:
+
+- The browser-automation Phase 7 report is **BLOCKED**: automation did not
+  reach the UI and did not submit a detection.
+- The later manual Phase 7 report is **PARTIAL**. The user reports all 25/25
+  checklist items passed. Four prediction metadata files and twelve readable
+  prediction images were independently verified in a later reconciliation.
+- Phase 7.1 is **PARTIAL**: the manual-session database records, browser
+  screenshots, and live API/browser correlation could not be independently
+  verified. User-reported results remain user-reported, not independent
+  passes.
+
+Do not describe the full browser E2E or manual-session database verification
+as independently passed. See
+`reports/production/phase7_manual_e2e_20261127T073147Z_8c2df4a1/phase7_manual_e2e_report.md`,
+`reports/production/phase7_frontend_e2e_20261126T181555Z_29f19851/phase7_report.md`,
+and `reports/production/phase7_1_evidence_reconciliation_20261127T074017Z_a0943d72/phase7_1_evidence_reconciliation_report.md`.
+
+## Phase 9.2 — Startup/configuration verification
+
+The Phase 9.2 report records 8/8 runtime safety tests and 18/18 frontend tests
+passing, successful Windows PowerShell preflight for both startup wrappers,
+and candidate integrity 43/43. POSIX execution was blocked by the sandbox;
+live backend, MongoDB, and inference were not run. The full test suite results
+were generated before this documentation phase and are not rerun here.
+
+Evidence: `reports/production/phase9_2_production_configuration_20261127T100120Z_91c2/phase9_2_production_configuration_report.md`.

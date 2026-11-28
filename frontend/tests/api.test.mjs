@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { absoluteUrl, analyzeImage, deleteDetection, getApiBase, getCategories, getDetection, getDetections, getHealth, saveApiBase } from "../src/api.js";
 
-const health = { status: "ok", service: "test", database: "connected" };
+const health = { status: "ok", service: "test", database: "connected", ai: { status: "ready", ready: true, message: "ready", categories: ["wood"] } };
 const categories = { categories: ["wood"] };
 const links = { input_url: "/api/detections/id/input", heatmap_url: "/api/detections/id/heatmap", overlay_url: "/api/detections/id/overlay" };
 const summary = { prediction_id: "id", category: "wood", anomaly_score: 0.2, processing_time_ms: 12, created_at: "2026-10-31T00:00:00Z", result: links };
@@ -70,9 +70,28 @@ test("preserves HTTP failure details and validates successful detection and dele
   mockStorage();
   globalThis.fetch = async () => reply({ detail: "bad request" }, { status: 400 });
   await assert.rejects(getCategories(), error => error.status === 400 && error.message === "bad request");
-  globalThis.fetch = async url => String(url).endsWith("/api/detect") ? reply(detection) : reply({ message: "deleted", prediction_id: "id" });
+  let detectBodyHasCategory = true;
+  globalThis.fetch = async (url, options = {}) => {
+    if (String(url).endsWith("/api/detect")) {
+      detectBodyHasCategory = options.body.has("category");
+      return reply({ ...detection, status: "completed", classification_confidence: 0.96, decision: "GOOD", threshold: 0.4 });
+    }
+    return reply({ message: "deleted", prediction_id: "id" });
+  };
   const file = new File(["image"], "sample.png", { type: "image/png" });
-  const result = await analyzeImage("wood", file);
+  const result = await analyzeImage(file);
   assert.equal(result.prediction_id, "id");
+  assert.equal(result.decision, "GOOD");
+  assert.equal(detectBodyHasCategory, false);
   assert.deepEqual(await deleteDetection("id"), { message: "deleted", prediction_id: "id" });
+});
+
+test("accepts structured degraded health and explicit unknown-category results", async () => {
+  mockStorage();
+  const degraded = { ...health, status: "degraded", ai: { status: "not_ready", ready: false, message: "artifacts missing", categories: [] } };
+  globalThis.fetch = async url => String(url).endsWith("/api/health") ? reply(degraded, { status: 503 }) : reply({ status: "unknown_product_category", predicted_category: "wood", classification_confidence: 0.31, reason: "below configured confidence", processing_time_ms: 9 });
+  assert.deepEqual(await getHealth(), degraded);
+  const result = await analyzeImage(new File(["image"], "unknown.png", { type: "image/png" }));
+  assert.equal(result.status, "unknown_product_category");
+  assert.equal(result.prediction_id, undefined);
 });

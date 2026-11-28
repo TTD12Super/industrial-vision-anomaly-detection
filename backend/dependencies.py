@@ -46,7 +46,19 @@ def get_detection_service() -> DetectionService:
         detectors=get_detector_service(),
         storage=get_storage(),
         repository=get_detection_repository(),
+        pipeline=get_mvtec_pipeline_service(),
     )
+
+
+@lru_cache(maxsize=1)
+def get_mvtec_pipeline_service():
+    from .services.mvtec_pipeline_service import MVTECPipelineService
+
+    return MVTECPipelineService(get_settings().mvtec_pipeline_artifact_dir)
+
+
+def get_ai_status() -> dict[str, object]:
+    return get_mvtec_pipeline_service().status()
 
 
 def get_app_settings() -> Settings:

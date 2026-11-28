@@ -19,6 +19,7 @@ from backend.dependencies import (
     get_detection_repository,
     get_detection_service,
     get_detector_service,
+    get_ai_status,
     get_optional_repository,
     get_storage,
 )
@@ -68,6 +69,7 @@ class BackendTestCase(unittest.TestCase):
     def make_client(
         self,
         detector_service=None,
+        pipeline=None,
         max_upload_size_mb: int = 10,
         db_status: str = "connected",
     ) -> tuple[TestClient, FileStorage, tempfile.TemporaryDirectory]:
@@ -82,7 +84,7 @@ class BackendTestCase(unittest.TestCase):
         # REAL repository code backed by an in-memory fake collection:
         # no MongoDB server is needed for these tests.
         self.repo = DetectionRepository(FakeCollection())
-        service = DetectionService(detectors=detectors, storage=storage, repository=self.repo)
+        service = DetectionService(detectors=detectors, storage=storage, repository=self.repo, pipeline=pipeline)
         app.dependency_overrides[get_app_settings] = lambda: settings
         app.dependency_overrides[get_storage] = lambda: storage
         app.dependency_overrides[get_detector_service] = lambda: detectors
@@ -90,6 +92,9 @@ class BackendTestCase(unittest.TestCase):
         app.dependency_overrides[get_detection_repository] = lambda: self.repo
         app.dependency_overrides[get_optional_repository] = lambda: self.repo
         app.dependency_overrides[get_database_status] = lambda: db_status
+        app.dependency_overrides[get_ai_status] = lambda: {
+            "status": "ready", "ready": True, "message": "test pipeline ready", "categories": ["bottle"]
+        }
         self.addCleanup(app.dependency_overrides.clear)
         self.addCleanup(tmp.cleanup)
         return TestClient(app), storage, tmp

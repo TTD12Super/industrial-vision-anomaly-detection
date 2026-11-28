@@ -6,6 +6,9 @@
 
 # Notebook model outputs and downloaded backbone weights
 artifacts/dinov2_knn/
+artifacts/product_classifier/
+artifacts/mvtec_system/
+artifacts/production/
 .ipynb_checkpoints/
 
 # Prediction artifacts (input/heatmap/overlay/result.json)
@@ -13,3 +16,4 @@ artifacts/predictions/
 
 # Local environment
 .env
+**/__pycache__/

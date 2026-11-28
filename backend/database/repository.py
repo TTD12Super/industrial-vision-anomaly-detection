@@ -27,6 +27,9 @@ PUBLIC_FIELDS = (
     "category",
     "anomaly_score",
     "processing_time_ms",
+    "classification_confidence",
+    "decision",
+    "threshold",
     "created_at",
     "result",
 )
@@ -53,6 +56,9 @@ def serialize_detection(document: dict[str, Any] | None) -> dict[str, Any] | Non
         "category": document.get("category"),
         "anomaly_score": document.get("anomaly_score"),
         "processing_time_ms": document.get("processing_time_ms"),
+        "classification_confidence": document.get("classification_confidence"),
+        "decision": document.get("decision"),
+        "threshold": document.get("threshold"),
         "created_at": created_at,
         "result": document.get("result") or {},
     }

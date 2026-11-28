@@ -32,14 +32,14 @@ export function removeBatchItem(items, index) {
   return { items: next, removed };
 }
 
-export async function processBatch(items, category, analyze, onUpdate, isCurrent = () => true) {
+export async function processBatch(items, analyze, onUpdate, isCurrent = () => true) {
   for (const item of items) {
     if (!isCurrent()) return;
     item.status = "processing";
     onUpdate(item);
     try {
-      item.result = await analyze(category, item.file);
-      item.status = "completed";
+      item.result = await analyze(item.file);
+      item.status = item.result?.status === "unknown_product_category" ? "unknown" : "completed";
     } catch (error) {
       item.status = "failed";
       item.error = error?.message || "Inspection failed.";

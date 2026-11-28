@@ -1,0 +1,175 @@
+# Inspectra Architecture and API
+
+This document describes the current FastAPI serving path from source code in
+`backend/` and `src/mvtec_system/`. The main AI implementation is the unified
+pipeline under `src/mvtec_system`; `model/inference/` is retained legacy code
+and is not an automatic fallback when the new pipeline is unavailable.
+
+## Request flow
+
+```mermaid
+sequenceDiagram
+  actor User
+  participant UI as Static frontend
+  participant API as FastAPI
+  participant DET as DetectionService
+  participant M as MVTECPipelineService
+  participant ENC as Shared DINOv2
+  participant DB as MongoDB
+  participant FS as Local prediction files
+
+  User->>UI: Select and submit image
+  UI->>API: POST /api/detect (multipart file)
+  API->>DET: Validate bytes, type, size
+  DET->>FS: Save normalized input PNG
+  DET->>M: Predict from temporary preprocessed image
+  M->>ENC: One frozen forward pass
+  ENC-->>M: Global token and normalized patch tokens
+  M->>M: Classify and apply confidence gate
+  alt confidence below 0.50
+    M-->>DET: unknown_product_category
+    DET-->>API: UNKNOWN response; no completed record
+  else category accepted
+    M->>M: Resolve and load matching category bank
+    M->>M: Exact patch kNN, max-patch image score, image threshold
+    M->>FS: Save heatmap, overlay and result metadata
+    M->>DB: Insert history metadata and artifact paths
+    M-->>API: Category, confidence, decision, score and artifact URLs
+    API-->>UI: Detection response
+  end
+  UI->>API: GET history/detail/artifacts as needed
+```
+
+## Component responsibilities
+
+### Frontend
+
+`frontend/` is a static HTML/CSS/JavaScript application. It provides Dashboard,
+Inspect Product, Inspection History, Product Categories, and System Status.
+The browser validates image type/size, previews files, calls the API, renders
+scores and returned images, and reads history. The Inspect Product batch flow
+supports up to 10 selected files and submits them sequentially as individual
+`POST /api/detect` calls; there is no backend batch endpoint. The frontend does
+not run the model or choose a category.
+
+The API base defaults to `http://localhost:8000`; a browser's configured value
+is stored under `industrialVisionApiBaseUrl`. See [frontend/README.md](../frontend/README.md).
+
+### FastAPI backend
+
+`backend/main.py` creates the application, CORS middleware, routes and startup
+lifespan. Startup attempts MongoDB connection and index creation, then
+initializes the unified AI service. A database failure is tolerated as
+degraded startup; AI readiness is checked separately. `/api/health` is healthy
+only when both database and AI are ready, and otherwise returns HTTP 503 with
+the public health structure.
+
+`backend/api/detection.py` validates the upload and delegates orchestration to
+`DetectionService`. `backend/services/mvtec_pipeline_service.py` adapts
+`src/mvtec_system` to the API. `backend/schemas/` defines public response
+models. The API does not train a model, rebuild a bank, or create a threshold.
+
+### AI pipeline
+
+1. Upload validation accepts JPEG, PNG, or WEBP with non-empty data and a size
+   no greater than `MAX_UPLOAD_SIZE_MB` (default 10 MiB). The API also accepts
+   an optional legacy `category` form field. If present on the new pipeline,
+   it must match the automatically predicted category.
+2. `FileStorage.save_upload()` stores an RGB-normalized `input.png`. The
+   service's temporary preprocessing step resizes to 256×256 RGB using PIL
+   Lanczos. Source preprocessing uses ImageNet channel means/stds.
+3. `SharedDINOv2` runs the pinned frozen `dinov2_vitb14` model once and returns
+   both global `x_norm_clstoken` and patch `x_norm_patchtokens`. The encoder is
+   shared across classification and anomaly scoring. Its implementation pads
+   256×256 inputs by replication to 266×266 for a 14-pixel patch size, yielding
+   a 19×19 patch grid (361 patches), each 768-dimensional. Patch vectors are
+   L2-normalized; the global classifier embedding is not.
+4. Multinomial logistic regression produces logits and softmax probabilities
+   for the fixed 15-class mapping. The top probability is classification
+   confidence. A confidence below 0.50 is rejected as
+   `unknown_product_category` before feature-bank loading.
+5. The router computes nearest-global-reference distance for an informational
+   distance flag. Current rejection uses confidence only; global distance does
+   not reject a category. For an accepted prediction, router metadata must
+   match the selected category bank and encoder contract.
+6. `infer_image()` loads the selected category's patch bank and computes exact
+   Euclidean kNN scores (`k=1` by default) with chunked distance evaluation.
+   The image score is the maximum patch score. The continuous patch scores are
+   upsampled into a 256×256 anomaly map.
+7. The category's image-level threshold yields `DEFECT` when `score >=
+   threshold`, otherwise `GOOD`. The backend uses the stored image thresholds.
+   Pixel thresholds are included in the candidate for pixel-level mask use,
+   but the current detection response does not return a binary mask.
+8. The adapter creates a heatmap and 45%-alpha overlay from the anomaly map.
+   Local storage persists `input.png`, `heatmap.png`, `overlay.png`, and
+   `result.json` under `<PREDICTIONS_DIR>/<prediction_id>/`.
+9. Only after inference and artifact generation succeed does the repository
+   insert detection metadata into MongoDB. If persistence fails, the
+   prediction artifact directory is removed and the API reports an error.
+
+### Initialization, caching, and concurrency
+
+The backend initializes one `MVTECPipelineService` at application startup.
+It validates candidate classifier/mapping/calibration/reference artifacts,
+checks all category bank metadata, and requires the pinned Torch Hub repository
+and checkpoint to exist locally. It does not rebuild artifacts. The classifier,
+reference embeddings, calibration, image thresholds, and shared encoder are
+held by the service. A bank tensor is loaded on demand and the service retains
+at most one category bank in its cache. A re-entrant lock serializes shared
+model and cache access.
+
+Readiness is advisory: healthy `/api/health` reports API service, database
+status, and AI `ready`/message/category fields. HTTP 200 requires connected
+MongoDB and ready AI. HTTP 503 means degraded readiness; inspect the returned
+database and AI fields. A successful health request is not a measurement of
+classification or anomaly quality.
+
+## MongoDB and filesystem storage
+
+MongoDB stores detection metadata, UTC creation time, score, decision,
+confidence, and artifact URL/path references in the configured collection.
+Images are not stored in MongoDB/GridFS. `FileStorage` writes local PNGs and a
+`result.json` into a per-prediction directory. Back up MongoDB metadata and the
+corresponding prediction directory tree together if records and images must
+remain correlated. Retention/deletion policy is an operator responsibility.
+
+`DELETE /api/detections/{prediction_id}` deletes the database record and its
+local artifact directory. It is destructive. No authentication is configured
+in the current API; do not expose the service to an untrusted network without
+separate security review.
+
+## API reference
+
+OpenAPI is exposed at `/openapi.json` and Swagger UI at `/docs` while the
+backend runs. These are the current routes in source:
+
+| Method and path | Request | Successful response |
+|---|---|---|
+| `GET /api/health` | None | `status`, `service`, `database`, `ai` (`status`, `ready`, `message`, `categories`); HTTP 200 or 503 |
+| `GET /api/categories` | None | `categories` array of the 15 names |
+| `POST /api/detect` | Multipart `file`; optional legacy `category` | Completed fields: `status`, `prediction_id`, `category`, `classification_confidence`, `decision`, `threshold`, `anomaly_score`, `processing_time_ms`, `result` links |
+| `POST /api/detect` (UNKNOWN) | Same upload | `status=unknown_product_category`, `predicted_category`, confidence, reason, processing time; no prediction ID; HTTP 200 |
+| `GET /api/detections` | `page` (1-based, default 1), `page_size` (1–100, default 20), optional `category`, `min_score`, `max_score`, `sort_order` (`asc`/`desc`, default `desc`) | `items`, `total`, `page`, `page_size` |
+| `GET /api/detections/{prediction_id}` | Prediction ID | One public history record, including ISO-8601 `created_at` and result links |
+| `DELETE /api/detections/{prediction_id}` | Prediction ID | `message`, `prediction_id`; deletes metadata and files |
+| `GET /api/detections/{prediction_id}/input` | Prediction ID | Stored PNG input |
+| `GET /api/detections/{prediction_id}/heatmap` | Prediction ID | Stored PNG heatmap |
+| `GET /api/detections/{prediction_id}/overlay` | Prediction ID | Stored PNG overlay |
+
+History and detail responses do not expose MongoDB `_id` or filesystem paths.
+Legacy records may have null confidence/decision/threshold fields.
+
+Relevant error responses are: 400 invalid/unsupported upload or legacy hint;
+413 upload too large; 422 missing required multipart file; 404 unknown
+prediction/artifact; 503 unavailable AI pipeline, persistence, or history; 500
+inference failure. History query validation rejects invalid category, score
+range, and sort order with 400.
+
+## Related source and evidence
+
+- Backend routes/schemas: `backend/api/`, `backend/schemas/`
+- Runtime adapter/storage: `backend/services/mvtec_pipeline_service.py`, `backend/services/detection_service.py`, `backend/storage/file_storage.py`
+- AI implementation: `src/mvtec_system/core/dinov2.py`, `classification/`, `anomaly/`
+- [Product classification methodology](product-classification.md)
+- [Environment and startup](environment.md)
+- [Evaluation evidence](evaluation-results.md)

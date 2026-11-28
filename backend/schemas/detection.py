@@ -1,10 +1,11 @@
-"""Detection response schemas.
+"""Public schemas for automatic classification and anomaly detection.
 
-The API returns a continuous ``anomaly_score`` only. There is deliberately
-no ``is_anomaly`` / label field: the project has no calibrated threshold
-(see ``model/inference``). Internal MongoDB ``_id`` and filesystem paths are
-never exposed; only public URLs are returned.
+New-pipeline detections include the calibrated decision and classifier
+confidence. Legacy history records remain readable with those fields absent.
+Internal MongoDB IDs and filesystem paths are never exposed.
 """
+
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -16,8 +17,12 @@ class DetectionLinks(BaseModel):
 
 
 class DetectionResponse(BaseModel):
+    status: Literal["completed"] = "completed"
     prediction_id: str = Field(description="Unique ID of this detection.")
-    category: str = Field(description="Requested MVTec category.")
+    category: str = Field(description="Category identified by the classifier.")
+    classification_confidence: float | None = None
+    decision: Literal["GOOD", "DEFECT"] | None = None
+    threshold: float | None = None
     anomaly_score: float = Field(
         description="Continuous anomaly score (max patch distance). Higher = more anomalous."
     )
@@ -25,11 +30,23 @@ class DetectionResponse(BaseModel):
     result: DetectionLinks
 
 
+class UnknownDetectionResponse(BaseModel):
+    status: Literal["unknown_product_category"]
+    prediction_id: None = None
+    predicted_category: str | None = None
+    classification_confidence: float | None = None
+    reason: str
+    processing_time_ms: int
+
+
 class DetectionSummary(BaseModel):
     prediction_id: str
     category: str
     anomaly_score: float
     processing_time_ms: int
+    classification_confidence: float | None = None
+    decision: Literal["GOOD", "DEFECT"] | None = None
+    threshold: float | None = None
     created_at: str = Field(description="ISO-8601 creation timestamp (UTC).")
     result: DetectionLinks
 

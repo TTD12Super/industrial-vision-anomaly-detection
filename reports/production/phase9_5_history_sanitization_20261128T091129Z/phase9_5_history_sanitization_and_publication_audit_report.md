@@ -57,7 +57,7 @@ The two pre-existing untracked evidence reports remain local-only and unchanged:
 - Phase 7 manual E2 report SHA-256: `cb4dabb028b9dfad0b86b6b118b12654a2523b1ce7a81bfb36f5d2fe04ebd113`
 - Phase 9.3 documentation report SHA-256: `c0309117471869b3cc035a1de9260feee0f7c45ef2cb94c015a93b9d4f420f7a`
 
-Committed documentation is self-contained; 48 internal Markdown links across the ten handover documents resolve against the committed tree. No additional documentation edits were needed. These two untracked reports are not staged or committed.
+The committed documentation had source-report references absent from the publication tree. A minimal correction to `docs/evaluation-results.md` replaced those references with explicit local-only notes while retaining the self-contained historical summaries and the tracked Phase 7.1 report reference. All 48 internal Markdown links across the ten handover documents resolve against the committed tree. The two pre-existing untracked reports remain local-only and are not staged or committed.
 
 ## Frozen candidate and startup checks
 

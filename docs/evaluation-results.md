@@ -120,7 +120,7 @@ failed, 0 skipped. Candidate integrity was 43/43. These are historical
 integration runs in named isolated environments, not current live-service
 verification. No conclusion about production database state follows.
 
-Sources: `reports/production/phase6_backend_integration_20261126T173645Z_bb0072c6/integration_report.md` and `reports/production/phase6_1_backend_verification_20261126T175828Z_3d247d4e/phase6_1_report.md`.
+These paragraphs are self-contained summaries of the historical Phase 6 and Phase 6.1 reports. Those source reports are local-only and are not included in this repository snapshot; this summary does not establish current live-service status.
 
 ## Phase 7 and Phase 7.1 — Frontend E2E evidence
 
@@ -137,10 +137,10 @@ Keep the separate evidence statuses distinct:
   passes.
 
 Do not describe the full browser E2E or manual-session database verification
-as independently passed. See
-`reports/production/phase7_manual_e2e_20261127T073147Z_8c2df4a1/phase7_manual_e2e_report.md`,
-`reports/production/phase7_frontend_e2e_20261126T181555Z_29f19851/phase7_report.md`,
-and `reports/production/phase7_1_evidence_reconciliation_20261127T074017Z_a0943d72/phase7_1_evidence_reconciliation_report.md`.
+as independently passed. The Phase 7 manual report and blocked browser-automation
+report are local-only and are not included in this repository snapshot. The
+tracked Phase 7.1 reconciliation report is
+`reports/production/phase7_1_evidence_reconciliation_20261127T074017Z_a0943d72/phase7_1_evidence_reconciliation_report.md`.
 
 ## Phase 9.2 — Startup/configuration verification
 
@@ -150,7 +150,9 @@ and candidate integrity 43/43. POSIX execution was blocked by the sandbox;
 live backend, MongoDB, and inference were not run. The full test suite results
 were generated before this documentation phase and are not rerun here.
 
-Evidence: `reports/production/phase9_2_production_configuration_20261127T100120Z_91c2/phase9_2_production_configuration_report.md`.
+This paragraph is a self-contained summary of the local-only Phase 9.2 report,
+which is not included in this repository snapshot. It records historical checks,
+not a current live regression status.
 
 ## Separate offline research results added on `develop`
 

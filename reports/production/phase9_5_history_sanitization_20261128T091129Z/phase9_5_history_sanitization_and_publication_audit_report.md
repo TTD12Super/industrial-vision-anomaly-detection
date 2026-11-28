@@ -1,6 +1,6 @@
 # Phase 9.5 — Targeted Unpublished History Sanitization and Publication Audit
 
-**Run:** `20261128T091129Z`  
+**Run:** `20261128T091129Z`
 **Result:** Sanitization of the authorized notebook finding completed. Publication readiness is **BLOCKED** by a separate, out-of-scope home-directory path finding in an outgoing evaluation protocol blob.
 
 ## Scope and preservation

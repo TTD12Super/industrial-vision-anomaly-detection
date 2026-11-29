@@ -119,12 +119,12 @@ There were no exact SHA-256 duplicates within or across these splits. This does 
 - [Raw PatchCore report](../goal_15_category_postpatch_raw/mvtec_ad/20261126T062935Z/final_report.md)
 - [Raw per-category localization metrics](../goal_15_category_postpatch_raw/mvtec_ad/20261126T062935Z/localization_metrics.csv)
 - [Raw classification confusion matrix](../goal_15_category_postpatch_raw/mvtec_ad/20261126T062935Z/confusion_matrix.png)
-- [Raw category heatmap gallery](../goal_15_category_postpatch_raw/mvtec_ad/20261126T062935Z/heatmaps/)
+- Raw category heatmap gallery: generated files are not included in this Git history.
 - [DINO-affinity report](../goal_15_category_postpatch_affinity_320/mvtec_ad/20261126T065220Z/final_report.md)
 - [DINO-affinity per-category localization metrics](../goal_15_category_postpatch_affinity_320/mvtec_ad/20261126T065220Z/localization_metrics.csv)
-- [DINO-affinity category heatmap gallery](../goal_15_category_postpatch_affinity_320/mvtec_ad/20261126T065220Z/heatmaps/)
+- DINO-affinity category heatmap gallery: generated files are not included in this Git history.
 - [GOOD/DEFECT subgroup metrics and rejected-route audit](../goal_15_category_postpatch_qa/mvtec_ad/20261126T072127Z/localization_metrics.csv)
-- [QA rerun report and 15-category heatmap gallery](../goal_15_category_postpatch_qa/mvtec_ad/20261126T072127Z/)
+- [QA rerun report](../goal_15_category_postpatch_qa/mvtec_ad/20261126T072127Z/final_report.md); its generated heatmap gallery is not included in this Git history.
 
 ## Status and remaining acceptance work
 

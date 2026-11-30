@@ -1,10 +1,10 @@
 # Inspectra Team Handover Checklist
 
-This checklist is for an incoming developer after the owning team has reviewed,
-committed, and pushed the intended project changes. At Phase 9.3, this
-repository still contains substantial staged, unstaged, and untracked changes;
-do not assume the current working tree has been published or that every change
-belongs to the documentation author.
+This checklist is for an incoming developer after the owning team has reviewed
+and published the approved Upgrade 1 source and documentation. The current
+handover snapshot may contain uncommitted changes and local evidence; do not
+assume those files are part of the published branch. Use the explicit staging
+inventory from the final Task 1.6 handover report.
 
 ## New team member sequence
 
@@ -123,3 +123,92 @@ Git-finalization work.
   reconciliation remains PARTIAL.
 - No authentication, public deployment, or service-level hardening is
   established by these docs.
+
+## Upgrade 1 — Raw PatchCore localization handover
+
+The production decision path remains the existing classifier, confidence
+router, and Exact-kNN image decision. Raw PatchCore is an optional DEFECT-only
+pixel-localization path. It is disabled by default and cannot change category,
+confidence, routing, Exact-kNN score/threshold, or GOOD/DEFECT decision. The
+decision path independently preprocesses the original image at 256px; the
+localizer independently preprocesses the original image at 320px. The frozen
+DINOv2 ViT-B/14 backbone is shared. PatchCore uses category-specific coresets
+with bounded one-category caching.
+
+### Obtain and verify runtime artifacts
+
+The repository does not contain datasets, model weights, classifier banks,
+PatchCore coresets, or the DINOv2 cache. Obtain them only through the team's
+authorized transfer process. Do not substitute the earlier PatchCore bundle
+with stale category-status metadata. Expected manifest identities:
+
+- Exact-kNN candidate: SHA-256
+  `3ad11213e92beaef35ab7d384dc2edb9cea4eb18732ce9b9a9255bd907f5218d`, 43
+  files, 2,828,849,670 bytes.
+- Raw PatchCore localization: SHA-256
+  `a943425d5b6cdeea2228f8a2f6dfe04544b0be337680050dc1c241992e8042f3`, 52
+  files, 1,239,486,082 bytes, schema
+  `inspectra-raw-patchcore-localization-v1`.
+- Pinned DINOv2 repository revision:
+  `7764ea0f912e53c92e82eb78a2a1631e92725fc8`; its checkpoint must already be
+  in the local Torch Hub cache. Startup never downloads weights.
+
+After authorized artifacts are placed in portable local directories, copy
+`.env.example` to ignored `.env` and set:
+
+```text
+MVTEC_PIPELINE_ARTIFACT_DIR=<path-to-exact-knn-candidate>
+PATCHCORE_LOCALIZATION_ARTIFACT_DIR=<path-to-raw-patchcore-bundle>
+INSPECTRA_LOCALIZATION_METHOD=raw_patchcore
+PREDICTIONS_DIR=<dedicated-local-prediction-directory>
+MONGODB_URI=<approved-local-or-team-test-uri>
+MONGODB_DATABASE=inspectra_dev
+```
+
+Use a dedicated database and prediction directory for this installation; do
+not point test or smoke-check traffic at production history. Environment
+variables already present in the wrapper process take precedence over `.env`.
+All paths above are examples/placeholders, not historical execution locations.
+
+### Safe readiness, smoke checks, and rollback
+
+From the repository root in PowerShell, verify without starting services:
+
+```powershell
+./scripts/start_backend.ps1 -CheckOnly -FullVerify
+./scripts/start_frontend.ps1 -CheckOnly
+```
+
+Then start the backend and frontend in separate terminals with
+`./scripts/start_backend.ps1` and `./scripts/start_frontend.ps1`. Verify
+`GET /api/health` and `GET /api/categories`; localization readiness is
+reported separately from core AI readiness. Only use approved images and a
+disposable development database for POST `/api/detect`, which creates stored
+prediction artifacts and history. A GOOD result has localization status
+`not_run`; DEFECT may have `success`, `unavailable`, or `failed` localization.
+UNKNOWN is rejected before localization. Inspect the returned decision method
+and localization method/status independently, then verify the corresponding
+history detail and artifacts.
+
+Rollback localization to the legacy display mode by setting
+`INSPECTRA_LOCALIZATION_METHOD=disabled` (or removing it to use the default),
+then restarting the backend. This does not change the frozen Exact-kNN
+candidate or remove stored history. Restart the frontend only if its endpoint
+configuration changed. Stop only the terminals started for this check with
+Ctrl+C.
+
+### Regression and benchmark evidence
+
+Use Python 3.13+ with the team's approved CPU PyTorch and package sources. The
+verified reference was Python 3.13.15 on Windows; no claim of POSIX runtime
+verification is made. Run `node --test frontend/tests/*.test.mjs`, then the
+safe Python unit/backend tests listed in the Task 1.6 report. The Mongo
+integration and real-inference tests are guarded and must not be pointed at a
+shared database.
+
+The compact publication evidence is in
+[`reports/production/upgrade1_benchmark_summary/`](../reports/production/upgrade1_benchmark_summary/).
+It includes per-category classification/localization metrics and provenance
+fingerprints, but excludes maps, masks, datasets, model artifacts, and raw
+prediction records. Results use a historically exposed official test split;
+see [evaluation limitations](evaluation-results.md) before interpreting them.

@@ -50,6 +50,42 @@ PatchCore, PaDiM, refiner, Dinomaly, and AnomalyCLIP experiments have separate
 inputs and outputs; their artifacts are not automatically loaded by the API
 and are not a reason to alter this candidate.
 
+## Raw PatchCore localization bundle
+
+The optional production localizer consumes a distinct versioned bundle:
+
+```text
+artifacts/production/patchcore_localization/
+```
+
+Expected manifest SHA-256:
+`a943425d5b6cdeea2228f8a2f6dfe04544b0be337680050dc1c241992e8042f3`.
+It declares schema `inspectra-raw-patchcore-localization-v1`, 15 category
+coresets and pixel thresholds, 52 files, and 1,239,486,082 bytes. Obtain this
+bundle separately through the authorized transfer process. Do not use the
+earlier bundle with stale category-status metadata. Configure its portable
+path with `PATCHCORE_LOCALIZATION_ARTIFACT_DIR`, independently from
+`MVTEC_PIPELINE_ARTIFACT_DIR` for the Exact-kNN candidate.
+
+The verifier checks manifest identity and file hashes without modifying the
+bundle. Example:
+
+```powershell
+python -B scripts/verify_patchcore_localization_artifacts.py --artifact-dir <patchcore-bundle>
+```
+
+The builder `scripts/build_patchcore_localization_artifacts.py` is for the
+approved artifact-production workflow; startup never runs it. Preserve
+manifests and checksums. Runtime validates category membership and
+manifest-relative path containment, verifies a category artifact before use,
+and keeps a bounded one-category coreset cache. Missing or incompatible
+PatchCore files degrade localization readiness only; Exact-kNN remains the
+decision authority.
+
+Successful predictions may store the float32 continuous 320×320 score map as
+`localization_map.npy` with pickle disabled. It is a prediction output, not a
+model bundle file, and is not serialized into ordinary JSON or MongoDB.
+
 ## DINOv2 offline cache
 
 The serving pipeline uses `dinov2_vitb14`, revision

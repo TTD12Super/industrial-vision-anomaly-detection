@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import shutil
+import os
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -76,7 +78,44 @@ class FileStorage:
         output = self.prediction_dir(prediction_id)
         output.mkdir(parents=True, exist_ok=True)
         destination = output / _ALLOWED_KINDS[kind]
-        Image.fromarray(pixels.astype("uint8"), "RGB").save(destination, "PNG")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=output, prefix=f".{kind}-", suffix=".tmp", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+            Image.fromarray(pixels.astype("uint8"), "RGB").save(temporary, "PNG")
+            os.replace(temporary, destination)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return destination
+
+    def save_localization_map(self, prediction_id: str, anomaly_map) -> Path:
+        """Atomically save a validated continuous 320px PatchCore map, without pickle."""
+        import numpy as np
+
+        values = np.asarray(anomaly_map)
+        if values.dtype != np.float32 or values.shape != (320, 320):
+            raise ValueError("Expected a float32 320x320 Raw PatchCore map.")
+        if not np.isfinite(values).all():
+            raise ValueError("Localization map contains non-finite values.")
+        directory = self.prediction_dir(prediction_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        destination = directory / "localization_map.npy"
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=directory, prefix=".localization-map-", suffix=".tmp", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                np.save(handle, values, allow_pickle=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, destination)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         return destination
 
     def save_metadata(self, prediction_id: str, metadata: dict) -> Path:

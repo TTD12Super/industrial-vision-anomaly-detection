@@ -95,3 +95,19 @@ test("accepts structured degraded health and explicit unknown-category results",
   assert.equal(result.status, "unknown_product_category");
   assert.equal(result.prediction_id, undefined);
 });
+
+test("accepts null localization URLs and validates additive PatchCore metadata", async () => {
+  mockStorage();
+  const response = {
+    ...detection,
+    result: { input_url: links.input_url, heatmap_url: null, overlay_url: null },
+    decision_method: "exact_knn",
+    localization: { method: "raw_patchcore", status: "not_run", pixel_threshold: null, image_size: 320, duration_ms: null, artifact_bundle_id: null },
+  };
+  globalThis.fetch = async () => reply(response);
+  const accepted = await analyzeImage(new File(["image"], "good.png", { type: "image/png" }));
+  assert.equal(accepted.localization.status, "not_run");
+  assert.equal(accepted.result.heatmap_url, null);
+  globalThis.fetch = async () => reply({ ...response, localization: { method: "raw_patchcore", status: "success", pixel_threshold: "0.2" } });
+  await assert.rejects(analyzeImage(new File(["image"], "bad.png", { type: "image/png" })), /unexpected response/);
+});

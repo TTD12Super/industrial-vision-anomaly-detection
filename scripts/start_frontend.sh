@@ -14,7 +14,7 @@ load_safe_env() {
         trimmed=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); case "$trimmed" in ''|'#'*) continue ;; esac
         case "$trimmed" in *=*) name=${trimmed%%=*}; value=${trimmed#*=} ;; *) fail ".env line $line_number is invalid; use KEY=value (shell commands are not supported)" ;; esac
         name=$(printf '%s' "$name" | sed 's/[[:space:]]*$//')
-        case "$name" in APP_HOST|APP_PORT|CORS_ORIGINS|MAX_UPLOAD_SIZE_MB|MVTEC_PIPELINE_ARTIFACT_DIR|PREDICTIONS_DIR|MONGODB_URI|MONGODB_DATABASE|MONGODB_COLLECTION|MONGODB_TIMEOUT_MS|INSPECTRA_PYTHON|INSPECTRA_FRONTEND_HOST|INSPECTRA_FRONTEND_PORT) ;; *) fail ".env line $line_number uses unsupported key '$name'" ;; esac
+        case "$name" in APP_HOST|APP_PORT|CORS_ORIGINS|MAX_UPLOAD_SIZE_MB|MVTEC_PIPELINE_ARTIFACT_DIR|INSPECTRA_LOCALIZATION_METHOD|PATCHCORE_LOCALIZATION_ARTIFACT_DIR|PREDICTIONS_DIR|MONGODB_URI|MONGODB_DATABASE|MONGODB_COLLECTION|MONGODB_TIMEOUT_MS|INSPECTRA_PYTHON|INSPECTRA_FRONTEND_HOST|INSPECTRA_FRONTEND_PORT) ;; *) fail ".env line $line_number uses unsupported key '$name'" ;; esac
         if env_is_set "$name"; then continue; fi
         value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); first=$(printf '%s' "$value" | cut -c1); last=$(printf '%s' "$value" | rev | cut -c1)
         if [ "$first" = '"' ] && [ "$last" = '"' ] && [ "${#value}" -ge 2 ]; then value=${value#\"}; value=${value%\"}

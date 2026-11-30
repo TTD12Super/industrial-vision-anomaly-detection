@@ -190,9 +190,48 @@ class SharedDINOv2:
             patch_embeddings = F.normalize(patch_embeddings, dim=-1)
         return DINOv2Features(global_embedding, patch_embeddings, layer_patch_embeddings)
 
+    @torch.inference_mode()
+    def forward_intermediate_at_size(
+        self,
+        images: torch.Tensor,
+        feature_layers: tuple[int, ...],
+    ) -> DINOv2Features:
+        """Extract selected layers at another geometry without changing encoder config.
+
+        This is used by the opt-in 320px localizer while the existing encoder
+        remains configured for its 256px classifier/Exact-kNN path.
+        """
+
+        if not isinstance(images, torch.Tensor):
+            raise TypeError("images must be a torch.Tensor")
+        if images.ndim != 4 or images.shape[1] != 3:
+            raise ValueError(f"Expected [batch, 3, height, width], got {tuple(images.shape)}")
+        requested = tuple(int(layer) for layer in feature_layers)
+        if not requested or tuple(sorted(set(requested))) != requested or requested[0] < 1:
+            raise ValueError("feature_layers must be sorted, unique, positive block numbers")
+        if not torch.isfinite(images).all().item():
+            raise ValueError("Input images contain non-finite values.")
+
+        height, width = (int(value) for value in images.shape[-2:])
+        patch_h, patch_w = self.patch_size
+        pad_bottom, pad_right = (-height) % patch_h, (-width) % patch_w
+        padded = F.pad(
+            images.to(self.device), (0, pad_right, 0, pad_bottom), mode="replicate"
+        )
+        patch_count = ((height + pad_bottom) // patch_h) * ((width + pad_right) // patch_w)
+        layers, global_embedding = self._intermediate_features(
+            padded, requested=requested, patch_count=patch_count
+        )
+        final_patches = layers[requested[-1]]
+        if final_patches.shape[0] != images.shape[0]:
+            raise ValueError("DINOv2 returned an unexpected intermediate batch size")
+        return DINOv2Features(global_embedding, final_patches, layers)
+
     def _intermediate_features(
         self,
         padded_images: torch.Tensor,
+        requested: tuple[int, ...] | None = None,
+        patch_count: int | None = None,
     ) -> tuple[dict[int, torch.Tensor], torch.Tensor]:
         """Read selected transformer blocks in one frozen backbone call."""
 
@@ -202,7 +241,8 @@ class SharedDINOv2:
                 "The selected backbone does not expose get_intermediate_layers; "
                 "multi-layer detectors require a DINOv2 backbone with this API."
             )
-        requested = tuple(int(layer) for layer in self.config.feature_layers)
+        requested = requested or tuple(int(layer) for layer in self.config.feature_layers)
+        patch_count = self.patch_count if patch_count is None else patch_count
         if any(layer < 1 for layer in requested) or tuple(sorted(set(requested))) != requested:
             raise ValueError("feature_layers must be sorted, unique, positive block numbers")
         outputs = method(
@@ -226,9 +266,9 @@ class SharedDINOv2:
                 patches = output
             if not isinstance(patches, torch.Tensor):
                 raise TypeError("Intermediate layer output must contain a tensor.")
-            if patches.ndim == 3 and patches.shape[1] == self.patch_count + 1:
+            if patches.ndim == 3 and patches.shape[1] == patch_count + 1:
                 patches = patches[:, 1:]
-            if patches.ndim != 3 or patches.shape[1] != self.patch_count:
+            if patches.ndim != 3 or patches.shape[1] != patch_count:
                 raise ValueError(
                     f"Unexpected intermediate patch shape for layer {layer}: {tuple(patches.shape)}"
                 )

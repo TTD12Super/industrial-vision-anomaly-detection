@@ -26,6 +26,10 @@ class Settings:
     mvtec_pipeline_artifact_dir: Path = field(
         default_factory=lambda: _project_root() / "artifacts" / "production" / "mvtec_ad"
     )
+    localization_method: str = "disabled"
+    patchcore_localization_artifact_dir: Path = field(
+        default_factory=lambda: _project_root() / "artifacts" / "production" / "patchcore_localization"
+    )
     predictions_dir: Path = field(default_factory=lambda: _project_root() / "artifacts" / "predictions")
     mongodb_uri: str = "mongodb://localhost:27017"
     mongodb_database: str = "industrial_anomaly_detection"
@@ -63,6 +67,13 @@ def get_settings() -> Settings:
             os.environ.get(
                 "MVTEC_PIPELINE_ARTIFACT_DIR",
                 str(root / "artifacts" / "production" / "mvtec_ad"),
+            )
+        ),
+        localization_method=os.environ.get("INSPECTRA_LOCALIZATION_METHOD", "disabled").strip().lower(),
+        patchcore_localization_artifact_dir=Path(
+            os.environ.get(
+                "PATCHCORE_LOCALIZATION_ARTIFACT_DIR",
+                str(root / "artifacts" / "production" / "patchcore_localization"),
             )
         ),
         predictions_dir=Path(

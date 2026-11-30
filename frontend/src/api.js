@@ -1,5 +1,6 @@
-/** @typedef {{ input_url: string, heatmap_url: string, overlay_url: string }} DetectionLinks */
-/** @typedef {{ status: 'completed', prediction_id: string, category: string, classification_confidence: number, decision: 'GOOD'|'DEFECT', threshold: number, anomaly_score: number, processing_time_ms: number, result: DetectionLinks }} DetectionResponse */
+/** @typedef {{ input_url: string, heatmap_url: string|null, overlay_url: string|null }} DetectionLinks */
+/** @typedef {{ method: 'raw_patchcore', status: 'not_run'|'success'|'unavailable'|'failed', pixel_threshold: number|null, image_size: number|null, duration_ms: number|null, artifact_bundle_id: string|null, failure_code?: string }} LocalizationMetadata */
+/** @typedef {{ status: 'completed', prediction_id: string, category: string, classification_confidence: number, decision: 'GOOD'|'DEFECT', decision_method?: string|null, threshold: number, anomaly_score: number, processing_time_ms: number, result: DetectionLinks, localization?: LocalizationMetadata|null }} DetectionResponse */
 /** @typedef {{ status: 'unknown_product_category', prediction_id: null, predicted_category: string|null, classification_confidence: number, reason: string, processing_time_ms: number }} UnknownDetectionResponse */
 /** @typedef {{ prediction_id: string, category: string, anomaly_score: number, processing_time_ms: number, classification_confidence?: number|null, decision?: string|null, threshold?: number|null, created_at: string, result: DetectionLinks }} DetectionSummary */
 /** @typedef {{ items: DetectionSummary[], total: number, page: number, page_size: number }} DetectionListResponse */
@@ -84,7 +85,15 @@ function requireNumber(value) { if (typeof value !== "number" || !Number.isFinit
 function requireInteger(value) { if (!Number.isInteger(value)) throw unexpectedResponse(); }
 function requireLinks(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw unexpectedResponse();
-  requireString(value.input_url); requireString(value.heatmap_url); requireString(value.overlay_url);
+  requireString(value.input_url);
+  for (const key of ["heatmap_url", "overlay_url"]) if (value[key] != null) requireString(value[key]);
+}
+function requireLocalization(value) {
+  if (value == null) return;
+  if (!value || typeof value !== "object" || Array.isArray(value) || value.method !== "raw_patchcore" || !["not_run", "success", "unavailable", "failed"].includes(value.status)) throw unexpectedResponse();
+  for (const key of ["pixel_threshold", "duration_ms"]) if (value[key] != null) requireNumber(value[key]);
+  if (value.image_size != null) requireInteger(value.image_size);
+  for (const key of ["artifact_bundle_id", "failure_code"]) if (value[key] != null) requireString(value[key]);
 }
 function requireDetection(value, isSummary = false) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw unexpectedResponse();
@@ -97,7 +106,9 @@ function requireDetection(value, isSummary = false) {
   requireString(value.prediction_id); requireString(value.category); requireNumber(value.anomaly_score); requireNumber(value.processing_time_ms);
   if (value.classification_confidence != null) requireNumber(value.classification_confidence);
   if (value.threshold != null) requireNumber(value.threshold);
+  if (value.decision_method != null) requireString(value.decision_method);
   if (value.decision != null && !["GOOD", "DEFECT"].includes(value.decision)) throw unexpectedResponse();
+  requireLocalization(value.localization);
   if (isSummary) requireString(value.created_at);
   requireLinks(value.result);
   return value;
@@ -115,6 +126,12 @@ export async function getHealth() {
   if (!data.ai || typeof data.ai !== "object" || typeof data.ai.ready !== "boolean") throw unexpectedResponse();
   requireString(data.ai.status); requireString(data.ai.message);
   if (!Array.isArray(data.ai.categories) || data.ai.categories.some(category => typeof category !== "string")) throw unexpectedResponse();
+  if (data.ai.localization != null) {
+    const localization = data.ai.localization;
+    if (!localization || typeof localization !== "object" || !["legacy_exact_knn", "raw_patchcore"].includes(localization.method) || !["legacy", "disabled", "ready", "not_ready"].includes(localization.status) || typeof localization.ready !== "boolean") throw unexpectedResponse();
+    if (localization.artifact_bundle_id != null) requireString(localization.artifact_bundle_id);
+    if (localization.degradation_reason != null) requireString(localization.degradation_reason);
+  }
   return data;
 }
 /** @returns {Promise<{categories: string[]}>} */

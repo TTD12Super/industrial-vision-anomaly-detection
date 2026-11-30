@@ -100,10 +100,20 @@ models. The API does not train a model, rebuild a bank, or create a threshold.
    threshold`, otherwise `GOOD`. The backend uses the stored image thresholds.
    Pixel thresholds are included in the candidate for pixel-level mask use,
    but the current detection response does not return a binary mask.
-8. The adapter creates a heatmap and 45%-alpha overlay from the anomaly map.
-   Local storage persists `input.png`, `heatmap.png`, `overlay.png`, and
-   `result.json` under `<PREDICTIONS_DIR>/<prediction_id>/`.
-9. Only after inference and artifact generation succeed does the repository
+8. With `INSPECTRA_LOCALIZATION_METHOD=disabled` (default), the adapter keeps
+   the existing Exact-kNN heatmap and 45%-alpha overlay. With
+   `raw_patchcore`, GOOD results skip localization; DEFECT results run Raw
+   PatchCore on the original stored RGB input at 320×320. The continuous map is
+   rendered using per-map min/max display normalization, Matplotlib `inferno`,
+   Lanczos-resized aligned input, and 45%-alpha overlay. Colors are not
+   calibrated probabilities. The original float32 map is stored separately as
+   `localization_map.npy` without pickle; no morphology or alternate detector
+   is applied. Failed/unavailable localization produces no map images and
+   does not change the Exact-kNN decision.
+9. Local storage persists the input, any available visualization, and
+   `result.json` under `<PREDICTIONS_DIR>/<prediction_id>/`. MongoDB contains
+   only decision/localization metadata, URLs, and artifact references.
+10. Only after inference and available artifact generation succeed does the repository
    insert detection metadata into MongoDB. If persistence fails, the
    prediction artifact directory is removed and the API reports an error.
 
@@ -167,10 +177,10 @@ backend runs. These are the current routes in source:
 
 | Method and path | Request | Successful response |
 |---|---|---|
-| `GET /api/health` | None | `status`, `service`, `database`, `ai` (`status`, `ready`, `message`, `categories`); HTTP 200 or 503 |
+| `GET /api/health` | None | `status`, `service`, `database`, `ai` (`status`, core `ready`, `message`, `categories`, optional localization readiness); HTTP 503 only for unavailable database/core pipeline; optional localization degradation is HTTP 200 with `status=degraded` |
 | `GET /api/categories` | None | `categories` array of the 15 names |
-| `POST /api/detect` | Multipart `file`; optional legacy `category` | Completed fields: `status`, `prediction_id`, `category`, `classification_confidence`, `decision`, `threshold`, `anomaly_score`, `processing_time_ms`, `result` links |
-| `POST /api/detect` (UNKNOWN) | Same upload | `status=unknown_product_category`, `predicted_category`, confidence, reason, processing time; no prediction ID; HTTP 200 |
+| `POST /api/detect` | Multipart `file`; optional legacy `category` | Completed fields include `status`, `prediction_id`, `category`, `classification_confidence`, `decision`, `decision_method`, Exact-kNN image `threshold` and `anomaly_score`, `processing_time_ms`, and `result` links. Heatmap/overlay links may be null. Opt-in mode adds nested `localization` metadata; the NumPy map is never JSON-serialized. |
+| `POST /api/detect` (UNKNOWN) | Same upload | `status=unknown_product_category`, `predicted_category`, confidence, reason, processing time; no prediction ID/history; configured localization is `not_run`; HTTP 200 |
 | `GET /api/detections` | `page` (1-based, default 1), `page_size` (1–100, default 20), optional `category`, `min_score`, `max_score`, `sort_order` (`asc`/`desc`, default `desc`) | `items`, `total`, `page`, `page_size` |
 | `GET /api/detections/{prediction_id}` | Prediction ID | One public history record, including ISO-8601 `created_at` and result links |
 | `DELETE /api/detections/{prediction_id}` | Prediction ID | `message`, `prediction_id`; deletes metadata and files |
@@ -179,7 +189,12 @@ backend runs. These are the current routes in source:
 | `GET /api/detections/{prediction_id}/overlay` | Prediction ID | Stored PNG overlay |
 
 History and detail responses do not expose MongoDB `_id` or filesystem paths.
-Legacy records may have null confidence/decision/threshold fields.
+Older records remain readable with absent/null localization metadata; their
+visualizations are not retroactively labeled Raw PatchCore. `localization`
+contains `method`, `status`, `pixel_threshold`, `image_size`, `duration_ms`,
+`artifact_bundle_id`, and optional safe `failure_code`. The PatchCore pixel
+threshold is separate from the Exact-kNN image threshold. In legacy-disabled
+mode, the historical response shape and Exact-kNN visualization path remain.
 
 Relevant error responses are: 400 invalid/unsupported upload or legacy hint;
 413 upload too large; 422 missing required multipart file; 404 unknown

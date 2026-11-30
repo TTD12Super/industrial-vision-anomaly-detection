@@ -54,6 +54,14 @@ Unknown-category results return explicitly without creating a successful
 inspection history record. Older records remain readable and may not contain
 classifier confidence or a calibrated decision.
 
+When the backend reports Raw PatchCore localization, the UI labels the
+Exact-kNN decision separately from the localization method and pixel
+threshold. GOOD results show the original image and state that localization
+was not run. Failed or unavailable localization leaves the valid decision
+visible without empty/broken map panels. A response without PatchCore metadata
+uses explicitly legacy visualization labels; historical records are never
+retroactively identified as Raw PatchCore.
+
 ## Detailed references
 
 - [System architecture, API paths, and response fields](../docs/architecture.md)

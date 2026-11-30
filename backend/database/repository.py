@@ -29,7 +29,9 @@ PUBLIC_FIELDS = (
     "processing_time_ms",
     "classification_confidence",
     "decision",
+    "decision_method",
     "threshold",
+    "localization",
     "created_at",
     "result",
 )
@@ -51,6 +53,18 @@ def serialize_detection(document: dict[str, Any] | None) -> dict[str, Any] | Non
         created_at = created.isoformat().replace("+00:00", "Z")
     else:
         created_at = str(created)
+    localization = document.get("localization")
+    if isinstance(localization, dict):
+        localization = {
+            key: localization[key]
+            for key in (
+                "method", "status", "pixel_threshold", "image_size",
+                "duration_ms", "artifact_bundle_id", "failure_code",
+            )
+            if key in localization
+        }
+    else:
+        localization = None
     return {
         "prediction_id": document.get("prediction_id"),
         "category": document.get("category"),
@@ -58,7 +72,9 @@ def serialize_detection(document: dict[str, Any] | None) -> dict[str, Any] | Non
         "processing_time_ms": document.get("processing_time_ms"),
         "classification_confidence": document.get("classification_confidence"),
         "decision": document.get("decision"),
+        "decision_method": document.get("decision_method"),
         "threshold": document.get("threshold"),
+        "localization": localization,
         "created_at": created_at,
         "result": document.get("result") or {},
     }

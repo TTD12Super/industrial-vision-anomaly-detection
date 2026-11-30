@@ -40,11 +40,13 @@ class MVTECPipelineService:
         device: str | None = None,
         encoder_factory=None,
         inference_fn=None,
+        localization_service=None,
     ) -> None:
         self.artifact_dir = Path(artifact_dir)
         self.device = device
         self.encoder_factory = encoder_factory or SharedDINOv2
         self.inference_fn = inference_fn or infer_image
+        self.localization_service = localization_service
         self._lock = threading.RLock()
         self._initialized = False
         self._ready = False
@@ -93,6 +95,7 @@ class MVTECPipelineService:
                     artifact_root=self.artifact_dir,
                     device=self.device,
                     torch_hub_dir=hub_dir,
+                    offline=True,
                 )
                 if self._encoder.metadata().get("model_revision") != revision:
                     raise ValueError("Loaded DINOv2 revision does not match the pinned revision.")
@@ -106,12 +109,27 @@ class MVTECPipelineService:
                         raise ValueError(f"{category} feature bank is {bank.status}: {bank.reason}.")
                 self._ready = True
                 self._error = None
+                if self.localization_service is not None:
+                    # Localization readiness is independent; it must never gate Exact-kNN.
+                    self.localization_service.initialize()
                 logger.info("New MVTec inference pipeline initialized (%d categories).", len(self._mapping))
             except Exception as exc:
                 self._ready = False
                 self._error = f"{type(exc).__name__}: {exc}"
                 logger.error("New MVTec inference pipeline is not ready: %s", self._error)
             return self._ready
+
+    def localization_status(self) -> dict[str, Any]:
+        """Internal readiness view reserved for the Task 1.4 API migration."""
+
+        if self.localization_service is None:
+            return {"enabled": False, "status": "disabled", "ready": False}
+        return {"enabled": True, **self.localization_service.status()}
+
+    def close(self) -> None:
+        """Release optional localization memory resources during app shutdown."""
+        if self.localization_service is not None:
+            self.localization_service.close()
 
     def _load_artifacts(self) -> None:
         classifier_dir = self.artifact_dir / "classifier"
@@ -236,13 +254,18 @@ class MVTECPipelineService:
                 except Exception as exc:
                     raise PipelineInferenceError("Unified MVTec inference failed.") from exc
             if inference.get("rejected"):
-                return {
+                rejected = {
                     "status": "unknown_product_category",
                     "predicted_category": inference.get("predicted_category"),
                     "classification_confidence": inference.get("confidence"),
                     "reason": inference.get("reason"),
                     "processing_time_ms": 0,
                 }
+                if self.localization_service is not None:
+                    rejected["localization"] = self._localization_record(
+                        None, inference, "not_run"
+                    )
+                return rejected
             if inference.get("anomaly_score") is None or inference.get("label") not in {"GOOD", "DEFECT"}:
                 raise PipelineNotReadyError(
                     inference.get("reason") or "Pipeline did not produce a score and calibrated decision."
@@ -250,22 +273,76 @@ class MVTECPipelineService:
             anomaly_map = np.asarray(inference.get("anomaly_map"), dtype=np.float32)
             if anomaly_map.ndim != 2 or anomaly_map.size == 0 or not np.isfinite(anomaly_map).all():
                 raise RuntimeError("Pipeline returned an invalid anomaly map.")
-            with Image.open(image_path) as source_image:
-                source_image.load()
-                original = source_image.convert("RGB").resize((256, 256), Image.Resampling.LANCZOS)
-            low, high = float(anomaly_map.min()), float(anomaly_map.max())
-            normalized = np.zeros_like(anomaly_map) if high <= low else (anomaly_map - low) / (high - low)
-            import matplotlib
-
-            heatmap = (matplotlib.colormaps["inferno"](normalized)[..., :3] * 255).astype(np.uint8)
-            overlay = Image.blend(original, Image.fromarray(heatmap, "RGB"), alpha=0.45)
-            return {
+            result = {
                 "status": "completed",
                 "category": inference["category"],
                 "classification_confidence": float(inference["confidence"]),
                 "decision": inference["label"],
+                "decision_method": inference.get("anomaly_decision_source") or "exact_knn",
                 "anomaly_score": float(inference["anomaly_score"]),
                 "threshold": float(inference["threshold"]),
-                "heatmap": heatmap,
-                "overlay": np.asarray(overlay, dtype=np.uint8),
             }
+            if self.localization_service is not None:
+                localization = None
+                if inference["label"] == "DEFECT":
+                    try:
+                        localization = self.localization_service.localize(
+                            image_path, inference["category"], self._encoder
+                        )
+                        localization_status = localization.status
+                    except Exception as exc:
+                        # The calibrated Exact-kNN result is already valid. A
+                        # localization failure must never replace that decision.
+                        from .patchcore_localization_service import LocalizationResult
+
+                        localization = LocalizationResult(
+                            method="raw_patchcore",
+                            status="failed",
+                            error_type=type(exc).__name__,
+                        )
+                        localization_status = "failed"
+                else:
+                    localization_status = "not_run"
+                result["localization"] = self._localization_record(
+                    localization, inference, localization_status
+                )
+            else:
+                # Keep the legacy visualization path byte-for-byte equivalent
+                # when the opt-in Raw PatchCore adapter is disabled.
+                with Image.open(image_path) as source_image:
+                    source_image.load()
+                    original = source_image.convert("RGB").resize((256, 256), Image.Resampling.LANCZOS)
+                low, high = float(anomaly_map.min()), float(anomaly_map.max())
+                normalized = np.zeros_like(anomaly_map) if high <= low else (anomaly_map - low) / (high - low)
+                import matplotlib
+
+                heatmap = (matplotlib.colormaps["inferno"](normalized)[..., :3] * 255).astype(np.uint8)
+                overlay = Image.blend(original, Image.fromarray(heatmap, "RGB"), alpha=0.45)
+                result["heatmap"] = heatmap
+                result["overlay"] = np.asarray(overlay, dtype=np.uint8)
+            return result
+
+    @staticmethod
+    def _localization_record(localization, inference: dict[str, Any], status: str) -> dict[str, Any]:
+        record = localization.as_dict() if localization is not None else {
+            "method": "raw_patchcore",
+            "status": status,
+            "anomaly_map": None,
+            "pixel_threshold": None,
+            "image_size": 320,
+            "duration_ms": None,
+            "artifact_manifest_sha256": None,
+            "error_type": None,
+        }
+        record.update(
+            {
+                "category": inference.get("category") or inference.get("predicted_category"),
+                "classification_confidence": inference.get("confidence"),
+                "routing_outcome": "rejected" if inference.get("rejected") else "accepted",
+                "decision_method": inference.get("anomaly_decision_source") or "exact_knn",
+                "exact_knn_score": inference.get("anomaly_score"),
+                "exact_knn_threshold": inference.get("threshold"),
+                "decision": inference.get("label"),
+            }
+        )
+        return record

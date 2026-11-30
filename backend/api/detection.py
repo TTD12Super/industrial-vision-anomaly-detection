@@ -55,8 +55,11 @@ _MEDIA_TYPES = {"input": "image/png", "heatmap": "image/png", "overlay": "image/
     summary="Detect anomalies in an uploaded image",
     description=(
         "Multipart upload with `file` (JPEG/PNG/WEBP). The classifier identifies "
-        "the category and the unified pipeline returns a calibrated GOOD/DEFECT "
-        "decision, score, and artifact URLs. `category` is optional for legacy clients."
+        "the category and Exact-kNN returns the calibrated GOOD/DEFECT decision, "
+        "image score, and image threshold. Optional Raw PatchCore localization "
+        "metadata and visualization URLs are present only when configured; "
+        "localization never changes the Exact-kNN decision. `category` is optional "
+        "for legacy clients."
     ),
 )
 async def detect_anomaly(
@@ -79,12 +82,21 @@ async def detect_anomaly(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (BankNotAvailableError, ModelNotAvailableError, PersistenceError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        # Keep the long-standing safe availability wording without returning
+        # exception details that may include machine-specific paths.
+        message = (
+            "Detection could not be saved; please retry."
+            if isinstance(exc, PersistenceError)
+            else "Feature bank or model not available."
+        )
+        raise HTTPException(status_code=503, detail=message) from exc
     except PipelineNotReadyError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503, detail="production artifacts missing or incompatible."
+        ) from exc
     except RuntimeError as exc:
         logger.exception("Detection failed (category=%s).", category)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Inference failed.") from exc
     if result.get("status") == "unknown_product_category":
         return UnknownDetectionResponse(**result)
     return DetectionResponse(**result)

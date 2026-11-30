@@ -53,12 +53,50 @@ def get_detection_service() -> DetectionService:
 @lru_cache(maxsize=1)
 def get_mvtec_pipeline_service():
     from .services.mvtec_pipeline_service import MVTECPipelineService
+    settings = get_settings()
+    if settings.localization_method not in {"disabled", "raw_patchcore"}:
+        raise ValueError(
+            "INSPECTRA_LOCALIZATION_METHOD must be 'disabled' or 'raw_patchcore'."
+        )
+    localizer = None
+    if settings.localization_method == "raw_patchcore":
+        from .services.patchcore_localization_service import PatchCoreLocalizationService
 
-    return MVTECPipelineService(get_settings().mvtec_pipeline_artifact_dir)
+        localizer = PatchCoreLocalizationService(settings.patchcore_localization_artifact_dir)
+    return MVTECPipelineService(
+        settings.mvtec_pipeline_artifact_dir,
+        localization_service=localizer,
+    )
 
 
 def get_ai_status() -> dict[str, object]:
-    return get_mvtec_pipeline_service().status()
+    pipeline = get_mvtec_pipeline_service()
+    status = pipeline.status()
+    method = get_settings().localization_method
+    if method == "disabled":
+        localization = {
+            "method": "legacy_exact_knn",
+            "status": "legacy",
+            "ready": True,
+        }
+    else:
+        internal = pipeline.localization_status()
+        ready = internal.get("ready") is True
+        localization = {
+            "method": "raw_patchcore",
+            "status": "ready" if ready else "not_ready",
+            "ready": ready,
+            "artifact_bundle_id": internal.get("artifact_manifest_sha256") if ready else None,
+            "degradation_reason": None if ready else "patchcore_artifacts_unavailable",
+        }
+    return {
+        **status,
+        # Keep local filesystem paths and private exceptions out of health JSON.
+        "message": "Core inference pipeline is ready."
+        if status.get("ready") is True
+        else "Core inference pipeline is not ready.",
+        "localization": localization,
+    }
 
 
 def get_app_settings() -> Settings:

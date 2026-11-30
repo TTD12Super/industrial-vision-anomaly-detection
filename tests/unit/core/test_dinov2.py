@@ -29,7 +29,11 @@ class FakeBackbone(torch.nn.Module):
     def forward_features(self, images: torch.Tensor) -> dict[str, torch.Tensor]:
         self.forward_calls += 1
         batch_size = images.shape[0]
-        patch_count = 360 if self.wrong_patch_count else 361
+        patch_count = (
+            360
+            if self.wrong_patch_count
+            else (images.shape[-2] // 14) * (images.shape[-1] // 14)
+        )
         patch_values = torch.arange(
             patch_count * self.embed_dim,
             dtype=torch.float32,
@@ -93,6 +97,31 @@ class SharedDINOv2ContractTests(unittest.TestCase):
         self.assertEqual(sorted(features.layer_patch_embeddings), [1, 2, 3])
         self.assertEqual(tuple(features.layer_patch_embeddings[1].shape), (1, 361, 768))
         self.assertEqual(backbone.forward_calls, 1)
+
+    def test_intermediate_forward_supports_320px_without_mutating_256px_config(self):
+        encoder, backbone = self.make_encoder()
+        original_config = encoder.config
+        before = encoder.forward(self.make_batch(1))
+        feature = encoder.forward_intermediate_at_size(
+            torch.zeros(1, 3, 320, 320), (5, 8, 11)
+        )
+        after = encoder.forward(self.make_batch(1))
+
+        self.assertIs(encoder.config, original_config)
+        self.assertEqual(encoder.config.image_size, (256, 256))
+        self.assertEqual(encoder.config.feature_layers, ())
+        self.assertEqual(tuple(feature.patch_embeddings.shape), (1, 529, 768))
+        self.assertEqual(sorted(feature.layer_patch_embeddings), [5, 8, 11])
+        self.assertEqual(tuple(feature.global_embedding.shape), (1, 768))
+        self.assertTrue(torch.equal(before.patch_embeddings, after.patch_embeddings))
+        self.assertEqual(backbone.forward_calls, 3)
+
+    def test_intermediate_forward_rejects_unsorted_or_duplicate_layers(self):
+        encoder, _ = self.make_encoder()
+        with self.assertRaisesRegex(ValueError, "feature_layers"):
+            encoder.forward_intermediate_at_size(
+                torch.zeros(1, 3, 320, 320), (8, 5, 11)
+            )
 
     def test_patch_features_are_l2_normalized(self):
         encoder, _ = self.make_encoder()

@@ -1,6 +1,16 @@
 """Common (non-detection) response schemas."""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+
+class LocalizationHealth(BaseModel):
+    method: Literal["legacy_exact_knn", "raw_patchcore"]
+    status: Literal["legacy", "disabled", "ready", "not_ready"]
+    ready: bool
+    artifact_bundle_id: str | None = None
+    degradation_reason: str | None = None
 
 
 class AIHealth(BaseModel):
@@ -8,6 +18,7 @@ class AIHealth(BaseModel):
     ready: bool
     message: str
     categories: list[str] = Field(default_factory=list)
+    localization: LocalizationHealth | None = None
 
 
 class HealthResponse(BaseModel):

@@ -39,6 +39,8 @@ Adds over Phase 1: `fastapi`, `uvicorn`, `python-multipart`, `pymongo`.
 | `MAX_UPLOAD_SIZE_MB` | `10` | Upload limit |
 | `BANK_DIR` | `artifacts/dinov2_knn/banks` | Legacy per-category banks |
 | `MVTEC_PIPELINE_ARTIFACT_DIR` | `artifacts/production/mvtec_ad` | New classifier, routing, calibration, banks, and thresholds |
+| `INSPECTRA_LOCALIZATION_METHOD` | `disabled` | `disabled` keeps the Exact-kNN display map; `raw_patchcore` localizes DEFECT results without changing decisions |
+| `PATCHCORE_LOCALIZATION_ARTIFACT_DIR` | `artifacts/production/patchcore_localization` | Optional Raw PatchCore artifact bundle; unavailability degrades localization only |
 | `PREDICTIONS_DIR` | `artifacts/predictions` | Stored detection artifacts |
 | `MONGODB_URI` | `mongodb://localhost:27017` | MongoDB connection string |
 | `MONGODB_DATABASE` | `industrial_anomaly_detection` | Database name |
@@ -122,8 +124,13 @@ Swagger: `http://localhost:8000/docs` · OpenAPI: `http://localhost:8000/openapi
 | GET | `/api/detections/{id}/overlay` | Heatmap overlay (PNG) |
 
 Completed pipeline responses include identified category, classifier
-confidence, GOOD/DEFECT decision, anomaly score, calibrated threshold,
-processing time, prediction ID, and artifact URLs. Low-confidence category
+confidence, GOOD/DEFECT decision, Exact-kNN image score and threshold,
+decision method, processing time, prediction ID, and optional artifact URLs.
+When Raw PatchCore is enabled, responses include localization method/status,
+pixel threshold, 320px geometry, duration, and bundle identity. The raw
+float32 map is kept as a local `.npy` file, not in MongoDB or JSON. GOOD skips
+localization; unavailable/failed localization preserves the Exact-kNN result
+and returns no map URLs. Low-confidence category
 results are explicit unknown responses and are not saved as completed history.
 Legacy history records remain readable; fields they do not contain are null.
 

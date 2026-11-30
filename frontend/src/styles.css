@@ -590,6 +590,10 @@ tbody tr:hover { background: #f4f6f7; }
 .result-meta b { overflow-wrap: anywhere; color: #34434c; font-size: 14px; font-weight: 600; }
 .mono { overflow-wrap: anywhere; font: 13px Consolas, "Courier New", monospace !important; }
 .result-images { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 16px 0; }
+.localization-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin: 14px 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; color: var(--muted); background: #f7f9fa; }
+.localization-note b { color: var(--ink); }
+.localization-note small { width: 100%; color: var(--muted); }
+.localization-warning { border-color: #ead9b2; color: #695326; background: #f5f1e8; }
 .result-images figure, .modal-artifacts figure { min-width: 0; margin: 0; }
 .result-image-wrap {
   display: grid;

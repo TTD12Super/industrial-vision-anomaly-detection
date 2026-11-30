@@ -10,7 +10,8 @@ $srcPath = Join-Path $repoRoot 'src'
 $candidateDefault = Join-Path $repoRoot 'artifacts/production/mvtec_ad_candidate_20261126T153603Z'
 $allowedEnvKeys = @(
     'APP_HOST', 'APP_PORT', 'CORS_ORIGINS', 'MAX_UPLOAD_SIZE_MB',
-    'MVTEC_PIPELINE_ARTIFACT_DIR', 'PREDICTIONS_DIR', 'MONGODB_URI',
+    'MVTEC_PIPELINE_ARTIFACT_DIR', 'INSPECTRA_LOCALIZATION_METHOD',
+    'PATCHCORE_LOCALIZATION_ARTIFACT_DIR', 'PREDICTIONS_DIR', 'MONGODB_URI',
     'MONGODB_DATABASE', 'MONGODB_COLLECTION', 'MONGODB_TIMEOUT_MS',
     'INSPECTRA_PYTHON', 'INSPECTRA_FRONTEND_HOST', 'INSPECTRA_FRONTEND_PORT'
 )
@@ -112,6 +113,28 @@ try {
     $artifactSetting = [IO.Path]::GetFullPath($artifactSetting)
     $env:MVTEC_PIPELINE_ARTIFACT_DIR = $artifactSetting
 
+    $localizationMethod = [Environment]::GetEnvironmentVariable('INSPECTRA_LOCALIZATION_METHOD', 'Process')
+    if ($configuredEnvironment.Contains('INSPECTRA_LOCALIZATION_METHOD') -and -not $localizationMethod) {
+        throw 'INSPECTRA_LOCALIZATION_METHOD is set but empty.'
+    }
+    if (-not $localizationMethod) { $localizationMethod = 'disabled' }
+    $localizationMethod = $localizationMethod.Trim().ToLowerInvariant()
+    if ($localizationMethod -notin @('disabled', 'raw_patchcore')) {
+        throw "INSPECTRA_LOCALIZATION_METHOD must be 'disabled' or 'raw_patchcore'."
+    }
+    $env:INSPECTRA_LOCALIZATION_METHOD = $localizationMethod
+
+    $patchcoreSetting = [Environment]::GetEnvironmentVariable('PATCHCORE_LOCALIZATION_ARTIFACT_DIR', 'Process')
+    if ($configuredEnvironment.Contains('PATCHCORE_LOCALIZATION_ARTIFACT_DIR') -and -not $patchcoreSetting) {
+        throw 'PATCHCORE_LOCALIZATION_ARTIFACT_DIR is set but empty.'
+    }
+    if ($patchcoreSetting -and -not [IO.Path]::IsPathRooted($patchcoreSetting)) {
+        $patchcoreSetting = Join-Path $repoRoot $patchcoreSetting
+    }
+    if ($patchcoreSetting) { $patchcoreSetting = [IO.Path]::GetFullPath($patchcoreSetting) }
+    if (-not $patchcoreSetting) { $patchcoreSetting = Join-Path $repoRoot 'artifacts/production/patchcore_localization' }
+    $env:PATCHCORE_LOCALIZATION_ARTIFACT_DIR = $patchcoreSetting
+
     $verifier = Join-Path $repoRoot 'scripts/verify_production_artifacts.py'
     $verifyArgs = @($verifier, '--artifact-dir', $artifactSetting, '--preflight', '--check-dinov2-cache')
     if ($FullVerify) { $verifyArgs = @($verifier, '--artifact-dir', $artifactSetting, '--full', '--check-dinov2-cache') }
@@ -122,7 +145,8 @@ try {
         $invokeArgs += $verifyArgs
         & $python.Executable @invokeArgs
         if ($LASTEXITCODE -ne 0) { throw 'Artifact/model-cache preflight failed. Review the verifier output; no fallback was attempted.' }
-        Write-Output "Backend startup configuration: Python $($python.Version); host=$env:APP_HOST; port=$port; artifact directory=$artifactSetting"
+        Write-Output "Backend startup configuration: Python $($python.Version); host=$env:APP_HOST; port=$port; Exact-kNN artifact directory=$artifactSetting; localization=$localizationMethod"
+        if ($localizationMethod -eq 'raw_patchcore') { Write-Output 'Raw PatchCore readiness is independent from core readiness; an absent or invalid bundle leaves Exact-kNN usable and localization degraded.' }
         if (-not $FullVerify) { Write-Output 'Artifact preflight checked manifest structure, listed file sizes and local model-cache presence; it did not hash the 2.63 GiB payload.' }
         if ($CheckOnly) { exit 0 }
         $serverArgs = @()

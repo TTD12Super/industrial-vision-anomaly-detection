@@ -97,6 +97,30 @@ can produce a 404 unrelated to the inspection workflow. Check the page, API
 health, and browser console for actual application errors separately; do not
 interpret only the favicon request as a backend failure.
 
+## Raw PatchCore localization unavailable or degraded
+
+The Exact-kNN AI service can be ready while optional localization is degraded.
+Check `ai.localization` readiness in `GET /api/health`, confirm
+`INSPECTRA_LOCALIZATION_METHOD=raw_patchcore`, and verify that
+`PATCHCORE_LOCALIZATION_ARTIFACT_DIR` names the intended bundle. Run
+`scripts/verify_patchcore_localization_artifacts.py --artifact-dir <bundle>`
+to check manifest and files. Startup does not build or download this bundle.
+Unavailable or failed localization should return no PatchCore map while
+preserving a valid Exact-kNN decision. Do not interpret an absent map as GOOD,
+or label the legacy Exact-kNN visualization as Raw PatchCore. Setting the
+method to `disabled` and restarting the backend restores the legacy display
+path.
+
+## Windows TestClient or asyncio socket-pair stall
+
+On some Windows setups, Starlette TestClient can block during AnyIO portal
+creation (`socket.socketpair`). Do not repeatedly retry an identical hanging
+request. The historical equivalent regression used the unchanged test
+methods/assertions with HTTPX AsyncClient and ASGITransport against the actual
+FastAPI application. See the versioned Task 1.4.1 and Task 1.6 local evidence
+for the specific execution result. Do not describe this as an original
+TestClient pass.
+
 ## Port conflict
 
 The defaults are backend `localhost:8000` and frontend `localhost:5173`. Check

@@ -11,8 +11,10 @@ static browser interface.
 
 - Identifies a supported product category from an uploaded image; users do not
   need to select the category in the UI.
-- Returns classifier confidence, a category-specific anomaly score, a
-  calibrated GOOD/DEFECT decision, and input/heatmap/overlay links.
+- Returns classifier confidence, an Exact-kNN anomaly score and calibrated
+  GOOD/DEFECT decision, plus optional localization metadata and image links.
+- Raw PatchCore localization is explicitly configurable for DEFECT results; it
+  never changes classification, routing, or the Exact-kNN decision.
 - Returns an explicit `unknown_product_category` result when classifier
   confidence falls below the configured 0.50 gate.
 - Provides inspection history and category/score filtering.
@@ -33,18 +35,26 @@ scope and evidence qualifiers.
 ```mermaid
 flowchart LR
   U[Browser upload] --> API[FastAPI]
-  API --> PRE[Validate and preprocess]
+  API --> PRE[Preserve source; 256px decision path]
   PRE --> ENC[Shared frozen DINOv2]
-  ENC --> CLS[Linear classifier and confidence router]
+  ENC --> CLS[Logistic Regression and confidence router]
   CLS -->|accepted category| BANK[Category feature bank]
-  BANK --> KNN[Exact patch kNN and image threshold]
-  KNN --> STORE[PNG artifacts and result metadata]
+  BANK --> KNN[Exact patch kNN; sole image decision]
+  KNN -->|DEFECT and opt-in| PC[Independent 320px Raw PatchCore]
+  KNN -->|GOOD, disabled, or UNKNOWN| STORE[Decision and available artifacts]
+  PC --> STORE
   STORE --> DB[MongoDB history metadata]
   STORE --> UI[Browser result and history]
 ```
 
 See [architecture](docs/architecture.md) for request order, storage behavior,
 readiness, and error handling.
+
+Raw PatchCore is disabled by default. Set `INSPECTRA_LOCALIZATION_METHOD` to
+`raw_patchcore` to enable optional DEFECT localization; missing or failing
+localization does not change a valid Exact-kNN decision. See
+[environment](docs/environment.md), [artifact management](docs/artifact-management.md),
+and the [consolidated evaluation](docs/evaluation-results.md).
 
 ## Repository map
 

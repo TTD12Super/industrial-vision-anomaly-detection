@@ -48,6 +48,10 @@ async def lifespan(app: FastAPI):
         close_client()
     except Exception:  # shutdown must not fail
         logger.exception("Error closing MongoDB client.")
+    try:
+        get_mvtec_pipeline_service().close()
+    except Exception:  # shutdown must not fail
+        logger.exception("Error releasing inference resources.")
 
 
 app = FastAPI(
@@ -72,7 +76,7 @@ app.add_middleware(
 
 @app.exception_handler(DatabaseUnavailableError)
 async def database_unavailable_handler(request: Request, exc: DatabaseUnavailableError):
-    return JSONResponse(status_code=503, content={"detail": str(exc)})
+    return JSONResponse(status_code=503, content={"detail": "Database is unavailable."})
 
 
 app.include_router(health.router)

@@ -14,6 +14,8 @@ On insert failure the artifact directory is cleaned up so no orphan files
 from __future__ import annotations
 
 import logging
+import math
+import re
 import shutil
 import tempfile
 import time
@@ -21,11 +23,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from model.inference.config import validate_category
 
 from .detector_service import BankNotAvailableError, DetectorService
 from .mvtec_pipeline_service import PipelineNotReadyError
 from ..storage.file_storage import FileStorage, new_prediction_id
+from .localization_visualization import render_patchcore_visualizations
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +46,10 @@ class PersistenceError(RuntimeError):
     """Detection metadata could not be persisted (-> HTTP 503)."""
 
 
+class InvalidLocalizationMapError(ValueError):
+    """Optional localization output violated the declared map contract."""
+
+
 def validate_upload(filename: str | None, content_type: str | None, size_bytes: int, max_bytes: int) -> str:
     """Validate an upload, returning the normalized extension (``.png`` ...)."""
     if size_bytes <= 0:
@@ -52,10 +61,10 @@ def validate_upload(filename: str | None, content_type: str | None, size_bytes: 
     suffix = Path(filename or "").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
         raise ValueError(
-            f"Unsupported file type: {filename!r}. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}."
+            f"Unsupported file type. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}."
         )
     if content_type and content_type.split(";")[0].strip().lower() not in ALLOWED_CONTENT_TYPES:
-        raise ValueError(f"Unsupported content type: {content_type!r}.")
+        raise ValueError("Unsupported content type.")
     return suffix
 
 
@@ -101,16 +110,19 @@ class DetectionService:
             try:
                 input_path = self.storage.save_upload(prediction_id, tmp_path)
             except (OSError, ValueError) as exc:
-                raise ValueError(f"Invalid image: {exc}.") from exc
+                raise ValueError("Invalid image data.") from exc
 
             try:
                 if self.pipeline is not None:
                     inference = self.pipeline.predict(input_path)
                     if inference.get("status") == "unknown_product_category":
-                        return {
+                        unknown = {
                             **inference,
                             "processing_time_ms": int((time.perf_counter() - started) * 1000),
                         }
+                        if isinstance(inference.get("localization"), dict):
+                            unknown["localization"] = self._public_localization(inference["localization"])
+                        return unknown
                     resolved_category = str(inference["category"])
                     if category and category != resolved_category:
                         raise ValueError(
@@ -123,21 +135,79 @@ class DetectionService:
             except (BankNotAvailableError, PipelineNotReadyError):
                 raise
             except (ValueError, FileNotFoundError) as exc:
-                raise ValueError(f"Invalid image: {exc}.") from exc
+                raise ValueError("Invalid image data.") from exc
             except (ImportError, RuntimeError) as exc:
                 raise RuntimeError(f"Inference failed: {exc}.") from exc
             except Exception as exc:  # never leak tracebacks to clients
                 logger.exception("Inference failed for prediction %s.", prediction_id)
                 raise RuntimeError("Inference failed.") from exc
 
-            self.storage.save_rgb_array(prediction_id, "heatmap", inference["heatmap"])
-            self.storage.save_rgb_array(prediction_id, "overlay", inference["overlay"])
+            localization_public = None
+            localization_map = None
+            localization = inference.get("localization")
+            if isinstance(localization, dict):
+                localization_public = self._public_localization(localization)
+                if localization_public["status"] == "success":
+                    failure_code = "invalid_map"
+                    try:
+                        localization_map = np.asarray(localization.get("anomaly_map"))
+                        if (
+                            localization_public["method"] != "raw_patchcore"
+                            or localization_map.dtype != np.float32
+                            or localization_map.shape != (320, 320)
+                            or not localization_map.size
+                            or not np.isfinite(localization_map).all()
+                            or localization_public["pixel_threshold"] is None
+                            or not re.fullmatch(
+                                r"[0-9a-f]{64}",
+                                localization_public["artifact_bundle_id"] or "",
+                            )
+                        ):
+                            raise InvalidLocalizationMapError("invalid localization contract")
+                        failure_code = "visualization_failed"
+                        heatmap, overlay = render_patchcore_visualizations(
+                            localization_map, input_path
+                        )
+                        self.storage.save_localization_map(prediction_id, localization_map)
+                        self.storage.save_rgb_array(prediction_id, "heatmap", heatmap)
+                        self.storage.save_rgb_array(prediction_id, "overlay", overlay)
+                    except Exception as exc:
+                        # Only this request's optional localization products are
+                        # discarded; its already valid Exact-kNN decision remains.
+                        prediction_dir = self.storage.prediction_dir(prediction_id)
+                        for name in ("localization_map.npy", "heatmap.png", "overlay.png"):
+                            (prediction_dir / name).unlink(missing_ok=True)
+                        localization_map = None
+                        localization_public = self._failed_localization(
+                            localization_public,
+                            "invalid_map" if isinstance(exc, InvalidLocalizationMapError) else failure_code,
+                        )
+                        logger.warning(
+                            "Localization visualization failed for %s (%s).",
+                            prediction_id,
+                            type(exc).__name__,
+                        )
+            elif "heatmap" in inference and "overlay" in inference:
+                # Legacy-disabled mode retains the existing Exact-kNN map.
+                self.storage.save_rgb_array(prediction_id, "heatmap", inference["heatmap"])
+                self.storage.save_rgb_array(prediction_id, "overlay", inference["overlay"])
             processing_ms = int((time.perf_counter() - started) * 1000)
             result_urls = {
                 "input_url": f"/api/detections/{prediction_id}/input",
-                "heatmap_url": f"/api/detections/{prediction_id}/heatmap",
-                "overlay_url": f"/api/detections/{prediction_id}/overlay",
+                "heatmap_url": (
+                    f"/api/detections/{prediction_id}/heatmap"
+                    if localization_public is None or localization_public["status"] == "success"
+                    else None
+                ),
+                "overlay_url": (
+                    f"/api/detections/{prediction_id}/overlay"
+                    if localization_public is None or localization_public["status"] == "success"
+                    else None
+                ),
             }
+            pipeline_metadata = self._pipeline_metadata(inference)
+            if localization_public is not None:
+                pipeline_metadata["localization"] = localization_public
             self.storage.save_metadata(
                 prediction_id,
                 {
@@ -145,7 +215,7 @@ class DetectionService:
                     "category": resolved_category,
                     "anomaly_score": float(inference["anomaly_score"]),
                     "processing_time_ms": processing_ms,
-                    **self._pipeline_metadata(inference),
+                    **pipeline_metadata,
                 },
             )
             self._persist_metadata(
@@ -155,7 +225,7 @@ class DetectionService:
                 processing_ms=processing_ms,
                 result_urls=result_urls,
                 input_path=input_path,
-                extra_fields=self._pipeline_metadata(inference),
+                extra_fields=pipeline_metadata,
             )
             logger.info(
                 "Detection %s category=%s score=%.4f took=%dms.",
@@ -170,7 +240,7 @@ class DetectionService:
                 "anomaly_score": float(inference["anomaly_score"]),
                 "processing_time_ms": processing_ms,
                 "result": result_urls,
-                **self._pipeline_metadata(inference),
+                **pipeline_metadata,
             }
             if self.pipeline is not None:
                 response["status"] = "completed"
@@ -184,8 +254,65 @@ class DetectionService:
 
     @staticmethod
     def _pipeline_metadata(inference: dict[str, Any]) -> dict[str, Any]:
-        fields = ("classification_confidence", "decision", "threshold")
+        fields = ("classification_confidence", "decision", "threshold", "decision_method")
         return {field: inference[field] for field in fields if field in inference}
+
+    @staticmethod
+    def _public_localization(value: dict[str, Any]) -> dict[str, Any]:
+        """Remove the internal NumPy map and constrain public diagnostics."""
+        method = value.get("method")
+        status = value.get("status")
+        if method != "raw_patchcore" or status not in {
+            "not_run", "success", "unavailable", "failed"
+        }:
+            return {
+                "method": "raw_patchcore",
+                "status": "failed",
+                "failure_code": "invalid_localization_contract",
+                "image_size": 320,
+            }
+        threshold = value.get("pixel_threshold")
+        if not isinstance(threshold, (int, float)) or not math.isfinite(float(threshold)):
+            threshold = None
+        duration = value.get("duration_ms")
+        if not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or duration < 0:
+            duration = None
+        bundle_id = value.get("artifact_manifest_sha256")
+        if not isinstance(bundle_id, str) or not re.fullmatch(r"[0-9a-f]{64}", bundle_id):
+            bundle_id = None
+        output = {
+            "method": "raw_patchcore",
+            "status": status,
+            "pixel_threshold": float(threshold) if threshold is not None else None,
+            "image_size": 320,
+            "duration_ms": float(duration) if duration is not None else None,
+            "artifact_bundle_id": bundle_id,
+        }
+        error_type = value.get("error_type")
+        if status in {"failed", "unavailable"}:
+            output["failure_code"] = (
+                "artifact_unavailable" if status == "unavailable" else
+                "localization_failed"
+            )
+            if isinstance(error_type, str) and error_type in {
+                "FileNotFoundError", "ValueError", "KeyError", "RuntimeError", "ImportError"
+            }:
+                output["failure_code"] = (
+                    "artifact_unavailable" if status == "unavailable" else "inference_failed"
+                )
+        return output
+
+    @staticmethod
+    def _failed_localization(value: dict[str, Any], failure_code: str) -> dict[str, Any]:
+        return {
+            "method": "raw_patchcore",
+            "status": "failed",
+            "pixel_threshold": None,
+            "image_size": 320,
+            "duration_ms": value.get("duration_ms"),
+            "artifact_bundle_id": value.get("artifact_bundle_id"),
+            "failure_code": failure_code,
+        }
 
     def _persist_metadata(
         self,

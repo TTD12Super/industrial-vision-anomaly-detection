@@ -33,7 +33,7 @@ load_safe_env() {
         case "$trimmed" in *=*) name=${trimmed%%=*}; value=${trimmed#*=} ;; *) fail ".env line $line_number is invalid; use KEY=value (shell commands are not supported)" ;; esac
         name=$(printf '%s' "$name" | sed 's/[[:space:]]*$//')
         case "$name" in
-            APP_HOST|APP_PORT|CORS_ORIGINS|MAX_UPLOAD_SIZE_MB|MVTEC_PIPELINE_ARTIFACT_DIR|PREDICTIONS_DIR|MONGODB_URI|MONGODB_DATABASE|MONGODB_COLLECTION|MONGODB_TIMEOUT_MS|INSPECTRA_PYTHON|INSPECTRA_FRONTEND_HOST|INSPECTRA_FRONTEND_PORT) ;;
+            APP_HOST|APP_PORT|CORS_ORIGINS|MAX_UPLOAD_SIZE_MB|MVTEC_PIPELINE_ARTIFACT_DIR|INSPECTRA_LOCALIZATION_METHOD|PATCHCORE_LOCALIZATION_ARTIFACT_DIR|PREDICTIONS_DIR|MONGODB_URI|MONGODB_DATABASE|MONGODB_COLLECTION|MONGODB_TIMEOUT_MS|INSPECTRA_PYTHON|INSPECTRA_FRONTEND_HOST|INSPECTRA_FRONTEND_PORT) ;;
             *) fail ".env line $line_number uses unsupported key '$name'" ;;
         esac
         if env_is_set "$name"; then continue; fi
@@ -100,6 +100,21 @@ artifact_dir=$(CDPATH= cd "$artifact_dir" 2>/dev/null && pwd) || fail "Configure
 MVTEC_PIPELINE_ARTIFACT_DIR=$artifact_dir
 export MVTEC_PIPELINE_ARTIFACT_DIR
 
+if [ "${INSPECTRA_LOCALIZATION_METHOD+x}" = x ]; then
+    [ -n "$INSPECTRA_LOCALIZATION_METHOD" ] || fail 'INSPECTRA_LOCALIZATION_METHOD is set but empty.'
+    case "$INSPECTRA_LOCALIZATION_METHOD" in disabled|raw_patchcore) ;; *) fail 'INSPECTRA_LOCALIZATION_METHOD must be disabled or raw_patchcore.' ;; esac
+else
+    INSPECTRA_LOCALIZATION_METHOD=disabled
+fi
+export INSPECTRA_LOCALIZATION_METHOD
+if [ "${PATCHCORE_LOCALIZATION_ARTIFACT_DIR+x}" = x ]; then
+    [ -n "$PATCHCORE_LOCALIZATION_ARTIFACT_DIR" ] || fail 'PATCHCORE_LOCALIZATION_ARTIFACT_DIR is set but empty.'
+else
+    PATCHCORE_LOCALIZATION_ARTIFACT_DIR="$REPO_ROOT/artifacts/production/patchcore_localization"
+fi
+case "$PATCHCORE_LOCALIZATION_ARTIFACT_DIR" in /*) ;; *) PATCHCORE_LOCALIZATION_ARTIFACT_DIR="$REPO_ROOT/$PATCHCORE_LOCALIZATION_ARTIFACT_DIR" ;; esac
+export PATCHCORE_LOCALIZATION_ARTIFACT_DIR
+
 if [ "$FULL_VERIFY" -eq 1 ]; then mode=--full; else mode=--preflight; fi
 cd "$REPO_ROOT"
 set +e
@@ -108,7 +123,8 @@ verify_code=$?
 set -e
 [ "$verify_code" -eq 0 ] || fail 'artifact/model-cache preflight failed; no fallback was attempted.'
 python_version=$("$python_bin" -c 'import platform; print(platform.python_version())')
-printf 'Backend startup configuration: Python %s; host=%s; port=%s; artifact directory=%s\n' "$python_version" "$APP_HOST" "$APP_PORT" "$artifact_dir"
+printf 'Backend startup configuration: Python %s; host=%s; port=%s; Exact-kNN artifact directory=%s; localization=%s\n' "$python_version" "$APP_HOST" "$APP_PORT" "$artifact_dir" "$INSPECTRA_LOCALIZATION_METHOD"
+if [ "$INSPECTRA_LOCALIZATION_METHOD" = raw_patchcore ]; then printf '%s\n' 'Raw PatchCore readiness is independent from core readiness; an absent or invalid bundle leaves Exact-kNN usable and localization degraded.'; fi
 if [ "$FULL_VERIFY" -eq 0 ]; then printf '%s\n' 'Artifact preflight checked manifest structure, listed file sizes and local model-cache presence; it did not hash the 2.63 GiB payload.'; fi
 [ "$CHECK_ONLY" -eq 0 ] || exit 0
 exec "$python_bin" -m uvicorn backend.main:app --host "$APP_HOST" --port "$APP_PORT"

@@ -87,7 +87,9 @@ overwriting explicit environment values.
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated origins; must include the actual browser origin. |
 | `MAX_UPLOAD_SIZE_MB` | `10` | Backend limit is this value × 1,048,576 bytes. |
 | `MVTEC_PIPELINE_ARTIFACT_DIR` | `<repo>/artifacts/production/mvtec_ad` | Wrapper defaults to the frozen versioned candidate; explicit value wins, missing path fails. |
-| `PREDICTIONS_DIR` | `<repo>/artifacts/predictions` | Local per-prediction PNG/JSON directories. |
+| `INSPECTRA_LOCALIZATION_METHOD` | `disabled` | `disabled` preserves the existing Exact-kNN visualization path; `raw_patchcore` enables optional PatchCore maps for DEFECT results. It never affects image decisions. |
+| `PATCHCORE_LOCALIZATION_ARTIFACT_DIR` | `<repo>/artifacts/production/patchcore_localization` | Raw PatchCore bundle directory. Missing/incompatible bundle degrades localization only; Exact-kNN remains available. |
+| `PREDICTIONS_DIR` | `<repo>/artifacts/predictions` | Local per-prediction files; Raw PatchCore successes retain a float32 score map. |
 | `MONGODB_URI` | `mongodb://localhost:27017` | Never put shared/production credentials in committed files. |
 | `MONGODB_DATABASE` | `industrial_anomaly_detection` | Direct backend default. `.env.example` uses `industrial_anomaly_detection_dev`. |
 | `MONGODB_COLLECTION` | `detections` | Detection history collection. |
@@ -139,9 +141,21 @@ The backend connects with `MONGODB_URI`, `MONGODB_DATABASE`, and
 `MONGODB_COLLECTION`; default database is `industrial_anomaly_detection`,
 while `.env.example` proposes a separate local development database named
 `industrial_anomaly_detection_dev`. `PREDICTIONS_DIR` stores one directory per
-prediction containing `input.png`, `heatmap.png`, `overlay.png`, and
-`result.json`. MongoDB contains metadata/URLs/path references, not image
-binaries. There is no GridFS integration.
+prediction. Legacy inspections may contain `input.png`, an Exact-kNN
+`heatmap.png`, `overlay.png`, and `result.json`. In Raw PatchCore mode, GOOD
+and unsuccessful-localization records contain no heatmap/overlay placeholders;
+successful DEFECT results also retain the unnormalized float32 320×320 map as
+`localization_map.npy` (`allow_pickle=False`) for quantitative use. MongoDB
+stores only scalar localization metadata and artifact URLs/path references,
+never image binaries or anomaly arrays. There is no GridFS integration.
+
+The Raw PatchCore PNG uses per-map min/max normalization with the Matplotlib
+`inferno` colormap for display only, Lanczos resizing of the stored RGB input
+to 320×320, and 45% heatmap opacity. Display colors are not probabilities; the
+raw float map is kept separately. PatchCore pixel threshold is distinct from
+the Exact-kNN image threshold. With localization disabled, the existing
+Exact-kNN heatmap remains the legacy visualization and is never labeled
+PatchCore.
 
 Back up the database and corresponding prediction directories together if
 history must retain its images. No application-managed backup or migration is

@@ -5,6 +5,72 @@ evaluation and does not upgrade any evidence status. Classification,
 anomaly-detection quality, backend integration, and browser E2E are separate
 claims.
 
+## Upgrade 1 frozen-artifact evaluation (Task 1.5 / 1.5.1)
+
+The authoritative consolidated results are included in the compact
+[`Upgrade 1 benchmark summary`](../reports/production/upgrade1_benchmark_summary/README.md).
+The original machine-readable evidence remains in the team's local Task 1.5
+and Task 1.5.1 report directories and is not copied into this repository.
+Task 1.5's historical report status remains PARTIAL; its exit gate was later
+accepted after Task 1.5.1 completed the exact pooled metrics. Historical
+reports were not rewritten.
+
+The frozen evaluation scored 1,725 images from 15 MVTec AD categories: 467
+GOOD, 1,258 DEFECT, and 1,258 masks. Product classification was 1,725/1,725
+correct (top-1 accuracy, macro precision/recall/F1, and weighted F1 all
+1.000; ECE 0.0023605484); routing accepted 1,725 and returned UNKNOWN for
+zero. This is closed-set product classification, not defect-detection
+accuracy.
+
+| Localization method (full inventory) | Macro Pixel AP | Micro Pixel AP | Macro Pixel AUROC | Micro Pixel AUROC | Map coverage |
+|---|---:|---:|---:|---:|---:|
+| Exact-kNN baseline | 0.5132286668 | 0.3997490868 | 0.9604352788 | 0.9411644926 | 1725/1725 |
+| Standalone Raw PatchCore | 0.6127922674 | 0.5537590152 | 0.9758541193 | 0.9626459763 | 1725/1725 |
+| Production Exact-first Raw PatchCore | 0.5682556443 | 0.5175336012 | 0.9002815791 | 0.8914538050 | 1047/1725 |
+
+Each pooled micro result contains 176,640,000 pixels (5,652,702 positive;
+170,987,298 negative). Production Exact-first retains all 678 images without
+a localization map in the denominator using a metric-only score sentinel of
+-1.0; these comprise 453 GOOD and 225 missed DEFECT images. The sentinel is
+not a generated map. Exact-kNN's image decision confusion matrix was TN 453,
+FP 14, FN 225, TP 1,033 (accuracy 0.8614492754, balanced accuracy
+0.8955830437, precision 0.9866284623, recall 0.8211446741, F1 0.8963123644;
+specificity 0.9700214133). Pooled image AUROC/AP were 0.9567564163 /
+0.9848928943; macro image AUROC/AP were 0.9792859270 / 0.9864855839.
+The disabled and enabled paths matched category, routing, and decisions for
+all 1,725 images; maximum observed Exact-kNN score difference was zero.
+
+| Pixel operating metric | Exact-kNN | Standalone Raw PatchCore | Production Exact-first |
+|---|---:|---:|---:|
+| Precision | 0.1896 | 0.2011 | 0.1981 |
+| Recall | 0.8979 | 0.9533 | 0.8672 |
+| Dice | 0.3130 | 0.3321 | 0.3225 |
+| IoU | 0.1856 | 0.1991 | 0.1922 |
+
+The per-category appendix in the compact summary includes the weak Screw
+results; do not select a method by category using this exposed test set.
+
+### Mandatory interpretation limits
+
+- The official MVTec test split was historically exposed during earlier
+  research and is not a fresh independent production holdout.
+- Historical full-raw and mask byte identity remains unverified under the
+  owner-approved, specifically scoped preservation exception. No incompatible
+  current dataset difference was established.
+- Perceptual and acquisition-session duplicates have not been ruled out.
+- Exact-kNN uses 256px maps and Raw PatchCore uses 320px maps; this comparison
+  does not isolate only the localization algorithm's causal effect.
+- Standalone and production protocols differ. Conditional-success metrics do
+  not replace full-inventory production metrics.
+- Exact-kNN missed 225 true DEFECT images. Pixel precision is low, and Screw is
+  weak for both detection and localization.
+- Raw PatchCore heatmap colors are display-scaled scores, not calibrated defect
+  probabilities. Direct AI-service latency is not HTTP application latency.
+- The 256 MiB metric workspace limit describes the algorithm's workspace, not
+  total process RSS.
+- No claim of 100% defect-detection accuracy follows from perfect product
+  classification. PatchCore does not improve every reported metric.
+
 ## Phase 5 — Product classification and routing
 
 Primary evidence:

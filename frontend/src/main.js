@@ -1,8 +1,8 @@
 import { absoluteUrl, analyzeImage, deleteDetection, getApiBase, getCategories, getDetection, getDetections, getHealth, saveApiBase } from "./api.js";
 import { addBatchFiles, processBatch, removeBatchItem } from "./batch.mjs";
 import { renderLocalizationNote, renderResultArtifacts } from "./localization.js";
-
-const FALLBACK_CATEGORIES = ["bottle", "cable", "capsule", "carpet", "grid", "hazelnut", "leather", "metal_nut", "pill", "screw", "tile", "toothbrush", "transistor", "wood", "zipper"];
+import { createCategoryInventory } from "./category-inventory.mjs";
+import { confidenceLabel, modeLabel, renderProvenance, safeMetadata } from "./presentation.mjs";
 const NAV = [
   ["dashboard", "Dashboard", "grid"], ["inspect", "Inspect Product", "scan"],
   ["history", "Inspection History", "clock"], ["categories", "Product Categories", "boxes"], ["status", "System Status", "pulse"],
@@ -32,12 +32,13 @@ const ICONS = {
 };
 
 const state = {
-  route: location.hash.replace(/^#\/?/, "") || "dashboard", categories: FALLBACK_CATEGORIES, categorySource: "fallback",
-  file: null, previewUrl: "", selectedFiles: [], rejectedFiles: [], batchRunId: 0, selectedCategory: "", analysis: null, submitting: false,
-  historyPage: 1, history: null, historyError: "", filterCategory: "", minScore: "", maxScore: "", sortOrder: "desc",
+  route: location.hash.replace(/^#\/?/, "") || "dashboard", categories: [], categoryStatus: "loading", categoryModelId: null,
+  file: null, previewUrl: "", selectedFiles: [], rejectedFiles: [], batchRunId: 0, analysis: null, submitting: false,
+  historyPage: 1, history: null, historyError: "", filterCategory: "", filterDatasetId: "", filterModelId: "", minScore: "", maxScore: "", sortOrder: "desc",
   health: null, healthLoading: false, modal: null, modalOpener: null, mobileMenuOpen: false, desktopSidebarCollapsed: false, apiNotice: "",
 };
 const app = document.querySelector("#app");
+const categoryInventory = createCategoryInventory({ getCategories, getHealth });
 
 function icon(name, size = 20) { return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.grid}</svg>`; }
 function esc(value) { return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
@@ -86,9 +87,6 @@ function setDesktopSidebarCollapsed(collapsed) {
   syncNavigationToggle();
 }
 
-function categoryOptions(selected = "", includeAll = false) {
-  return `${includeAll ? '<option value="">All categories</option>' : '<option value="">Select a category</option>'}${state.categories.map(c => `<option value="${esc(c)}" ${c === selected ? "selected" : ""}>${esc(titleCase(c))}</option>`).join("")}`;
-}
 function errorPanel(message, retry = "") { return `<div class="inline-alert error-alert" role="alert">${icon("warning", 18)}<span>${esc(message)}</span>${retry ? `<button class="text-button" data-action="${retry}">Try again</button>` : ""}</div>`; }
 function loadingBlock(label = "Loading live data…") { return `<div class="loading-block"><span class="spinner"></span><span>${esc(label)}</span></div>`; }
 function emptyBlock(title, text, action = "") { return `<div class="empty-state"><span class="empty-icon">${icon("image", 22)}</span><b>${esc(title)}</b><p>${esc(text)}</p>${action}</div>`; }
@@ -116,15 +114,37 @@ async function readHealth() {
   }
 }
 async function readCategories() {
-  try { const data = await getCategories(); state.categories = Array.isArray(data?.categories) ? data.categories : FALLBACK_CATEGORIES; state.categorySource = Array.isArray(data?.categories) ? "api" : "fallback"; }
-  catch { state.categories = FALLBACK_CATEGORIES; state.categorySource = "fallback"; }
+  const result = await categoryInventory.refresh();
+  state.categories = result.status === "ready" ? result.categories : [];
+  state.categoryStatus = result.status;
+  state.categoryModelId = result.modelId || null;
+  return result;
 }
+
+function categoryInventoryState() {
+  if (state.categoryStatus === "loading") return "Loading active categories…";
+  if (state.categoryStatus === "ready") return `${state.categories.length} active categories${safeMetadata(state.categoryModelId) ? ` · model ${state.categoryModelId.slice(0, 12)}${state.categoryModelId.length > 12 ? "…" : ""}` : ""}`;
+  if (state.categoryStatus === "empty") return "No active categories";
+  return "Category inventory unavailable";
+}
+
+function renderCategoryPageState() {
+  const grid = document.querySelector("#category-grid");
+  if (!grid) return;
+  const count = document.querySelector("#category-count");
+  if (count) count.textContent = categoryInventoryState();
+  if (state.categoryStatus === "loading") { grid.innerHTML = loadingBlock("Loading active categories from backend…"); return; }
+  if (state.categoryStatus === "empty") { grid.innerHTML = emptyBlock("No active categories", "The backend confirmed that the active runtime has no categories."); return; }
+  if (state.categoryStatus === "unavailable") { grid.innerHTML = errorPanel("The active category inventory is unavailable. Retry after checking the backend and model readiness.", "categories-retry"); return; }
+  grid.innerHTML = state.categories.map(category => `<article class="category-card"><div class="category-card-body"><h3>${esc(titleCase(category))}</h3><a href="#/inspect" class="category-link">Inspect product ${icon("arrow", 14)}</a></div></article>`).join("");
+}
+
 
 function detectionRows(items, compact = false, showFullIdentifier = true) {
   if (!items?.length) return emptyBlock("No inspections yet", "Your saved inspection records will appear here after the first analysis.", '<a class="button button-primary button-small" href="#/inspect">Inspect a product</a>');
   return `<div class="table-wrap"><table><thead><tr><th>INSPECTION</th><th>PRODUCT CATEGORY</th><th>DECISION</th><th>ANOMALY SCORE</th><th>PROCESS TIME</th><th>DATE</th><th></th></tr></thead><tbody>${items.map(item => `<tr>
     <td><div class="inspection-id"><span class="id-mark">${icon("scan", 15)}</span><span><b>${esc(item.prediction_id.slice(0, 8).toUpperCase())}</b>${showFullIdentifier ? `<small>${esc(item.prediction_id)}</small>` : ""}</span></div></td>
-    <td><span class="category-chip">${esc(titleCase(item.category))}</span></td><td>${item.decision ? `<span class="badge ${item.decision === "DEFECT" ? "badge-danger" : "badge-success"}">${esc(item.decision)}</span>` : '<span class="muted">Legacy record</span>'}</td><td><span class="score-number">${score(item.anomaly_score)}</span></td><td>${Number(item.processing_time_ms || 0).toLocaleString()} <span class="muted">ms</span></td><td>${esc(dateTime(item.created_at))}</td>
+    <td><span class="category-chip">${esc(titleCase(item.category))}</span><small class="record-provenance">${safeMetadata(item.model_id) ? `Model ${esc(item.model_id)}` : "Model identity unavailable"}${safeMetadata(item.dataset_id) ? ` · Dataset ${esc(item.dataset_id)}` : ""}</small></td><td>${item.decision ? `<span class="badge ${item.decision === "DEFECT" ? "badge-danger" : "badge-success"}">${esc(item.decision)}</span>` : '<span class="muted">Legacy record</span>'}</td><td><span class="score-number">${score(item.anomaly_score)}</span></td><td>${Number(item.processing_time_ms || 0).toLocaleString()} <span class="muted">ms</span></td><td>${esc(dateTime(item.created_at))}</td>
     <td><button class="row-action" data-action="view-detection" data-id="${esc(item.prediction_id)}" aria-label="${showFullIdentifier ? "View inspection details" : `View inspection ${esc(item.prediction_id.slice(0, 8))} details`}">${icon("chevron", 17)}</button></td>
   </tr>`).join("")}</tbody></table></div>`;
 }
@@ -133,14 +153,15 @@ async function renderDashboard(container) {
   container.innerHTML = `<section class="welcome-row"><div><div class="eyebrow"><span class="eyebrow-line"></span>INSPECTION OVERVIEW</div><h1>Inspection activity</h1><p>Review saved inspection results or begin a new product inspection.</p></div><a class="button button-primary" href="#/inspect">${icon("scan", 17)} Inspect a product ${icon("arrow", 16)}</a></section>
     <section class="stats-grid" id="dashboard-stats">${loadingBlock("Fetching live metrics…")}</section>
     <section class="panel recent-panel"><div class="panel-heading"><div><span class="eyebrow">LATEST ACTIVITY</span><h2>Recent inspections</h2></div><a class="text-link" href="#/history">View all inspections ${icon("arrow", 15)}</a></div><div id="dashboard-history">${loadingBlock()}</div></section>
-    <section class="dashboard-bottom"><article class="engine-card"><div class="engine-copy"><span class="eyebrow">SCORING ENGINE</span><h3>DINOv2 classifier + exact kNN</h3><p>The classifier routes each image to a category feature bank. Patch-level distances are aggregated into a continuous score and compared with that category's calibrated threshold.</p><small>Readiness is reported by the System Status health check.</small></div></article><article class="quick-card"><span class="quick-icon">${icon("upload", 20)}</span><b>Ready for an inspection?</b><p>Upload a product image to receive its score and visual anomaly map.</p><a href="#/inspect" class="text-link">Start inspection ${icon("arrow", 15)}</a></article></section>`;
-  const [healthResult, categoriesResult, historyResult] = await Promise.allSettled([readHealth(), getCategories(), getDetections({ page: 1, pageSize: 5 })]);
+    <section class="dashboard-bottom"><article class="engine-card"><div class="engine-copy"><span class="eyebrow">SCORING ENGINE</span><h3>Active classifier + decision runtime</h3><p>The backend-reported runtime identifies or assigns a category, then applies its configured anomaly decision method. Optional localization is reported separately.</p><small>Readiness is reported by the System Status health check.</small></div></article><article class="quick-card"><span class="quick-icon">${icon("upload", 20)}</span><b>Ready for an inspection?</b><p>Upload an image for automatic category routing and anomaly scoring.</p><a href="#/inspect" class="text-link">Start inspection ${icon("arrow", 15)}</a></article></section>`;
+  const [healthResult, categoriesResult, historyResult] = await Promise.allSettled([readHealth(), readCategories(), getDetections({ page: 1, pageSize: 5 })]);
   if (healthResult.status === "fulfilled") {} else state.health = { online: false, error: "Health request failed." };
-  if (categoriesResult.status === "fulfilled" && Array.isArray(categoriesResult.value?.categories)) { state.categories = categoriesResult.value.categories; state.categorySource = "api"; }
+  if (categoriesResult.status === "rejected") { state.categories = []; state.categoryStatus = "unavailable"; }
   const stats = document.querySelector("#dashboard-stats");
   if (stats) {
     const history = historyResult.status === "fulfilled" ? historyResult.value : null;
-    stats.innerHTML = `<div class="stat-grid-inner">${statCard("TOTAL INSPECTIONS", history ? Number(history.total).toLocaleString() : "—", history ? "Saved inspection records" : "History unavailable", "scan")}${statCard("PRODUCT CATEGORIES", state.categories.length, state.categorySource === "api" ? "Returned by categories API" : "Fallback catalog · API unavailable", "boxes")}${statCard("RECENT ACTIVITY", history ? history.items.length : "—", history ? "Records on this page" : "History unavailable", "clock")}${statCard("BACKEND STATUS", state.health?.online ? state.health.data?.status || "Reachable" : state.health?.errorType === "configuration" ? "Invalid API URL" : state.health?.errorType === "http" ? "API error" : "Connection issue", state.health?.data?.database ? `MongoDB ${state.health.data.database}` : "Health detail unavailable", "pulse", healthBadge(state.health))}</div>`;
+    const categoryCount = state.categoryStatus === "ready" ? String(state.categories.length) : state.categoryStatus === "empty" ? "0" : state.categoryStatus === "loading" ? "…" : "Unavailable";
+    stats.innerHTML = `<div class="stat-grid-inner">${statCard("TOTAL INSPECTIONS", history ? Number(history.total).toLocaleString() : "—", history ? "Saved inspection records" : "History unavailable", "scan")}${statCard("PRODUCT CATEGORIES", categoryCount, categoryInventoryState(), "boxes")}${statCard("RECENT ACTIVITY", history ? history.items.length : "—", history ? "Records on this page" : "History unavailable", "clock")}${statCard("BACKEND STATUS", state.health?.online ? state.health.data?.status || "Reachable" : state.health?.errorType === "configuration" ? "Invalid API URL" : state.health?.errorType === "http" ? "API error" : "Connection issue", state.health?.data?.database ? `MongoDB ${state.health.data.database}` : "Health detail unavailable", "pulse", healthBadge(state.health))}</div>`;
   }
   const recent = document.querySelector("#dashboard-history");
   if (recent) recent.innerHTML = historyResult.status === "fulfilled" ? detectionRows(historyResult.value.items, true) : errorPanel(historyResult.reason.message || "Inspection history is unavailable.");
@@ -214,7 +235,8 @@ function displayAnalysis(result) {
   const target = document.querySelector("#analysis-result");
   if (!target) return;
   if (result.status === "unknown_product_category") {
-    target.innerHTML = `<section class="panel result-panel"><div class="panel-heading"><div><span class="eyebrow">IDENTIFICATION INCOMPLETE</span><h2>Product category is unknown</h2></div><span class="badge badge-warning">Not routed</span></div><p>The classifier did not meet its configured confidence requirement, so anomaly scoring was not run and no history record was created.</p><div class="result-meta"><div><span>Suggested category</span><b>${esc(result.predicted_category ? titleCase(result.predicted_category) : "Unavailable")}</b></div><div><span>Classifier confidence</span><b>${result.classification_confidence == null ? "Unavailable" : `${(result.classification_confidence * 100).toFixed(1)}%`}</b></div><div><span>Processing time</span><b>${Number(result.processing_time_ms || 0).toLocaleString()} ms</b></div></div><div class="inline-alert warning-alert" role="status">${esc(result.reason)}</div><div class="result-actions"><button class="button button-secondary button-small" data-action="new-analysis">Try another image</button></div></section>`;
+    const unknownConfidence = Number.isFinite(result.classification_confidence) ? `${(result.classification_confidence * 100).toFixed(1)}%` : result.classifier_mode === "single_category" || result.assigned_category ? "Not applicable" : "Unavailable";
+    target.innerHTML = `<section class="panel result-panel"><div class="panel-heading"><div><span class="eyebrow">IDENTIFICATION INCOMPLETE</span><h2>Product category is unknown</h2></div><span class="badge badge-warning">Not routed</span></div><p>The classifier did not meet its configured confidence requirement, so anomaly scoring was not run and no history record was created.</p><div class="result-meta"><div><span>Classifier prediction</span><b>${esc(result.predicted_category ? titleCase(result.predicted_category) : "Unavailable")}</b></div><div><span>Assigned category</span><b>${esc(result.assigned_category ? titleCase(result.assigned_category) : "Unavailable")}</b></div><div><span>Classifier confidence</span><b>${esc(unknownConfidence)}</b></div><div><span>Processing time</span><b>${Number(result.processing_time_ms || 0).toLocaleString()} ms</b></div></div>${renderProvenance(result)}<div class="inline-alert warning-alert" role="status">${esc(result.reason)}</div><div class="result-actions"><button class="button button-secondary button-small" data-action="new-analysis">Try another image</button></div></section>`;
     target.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
@@ -222,14 +244,14 @@ function displayAnalysis(result) {
   const isDefect = result.decision === "DEFECT";
   const scoreLabel = result.decision_method === "exact_knn" ? "Exact-kNN anomaly score" : "Image anomaly score";
   const thresholdLabel = result.decision_method === "exact_knn" ? "Exact-kNN image threshold" : "Image-level threshold";
-  target.innerHTML = `<section class="panel result-panel"><div class="panel-heading"><div><span class="eyebrow">ANALYSIS COMPLETE</span><h2>Inspection result</h2></div><span class="badge ${isDefect ? "badge-danger" : "badge-success"}">${esc(result.decision)}</span></div><div class="result-summary"><div class="result-score"><span class="eyebrow">${scoreLabel}</span><b>${score(result.anomaly_score)}</b><small>${thresholdLabel} ${score(result.threshold)}</small></div><div class="result-meta"><div><span>Identified category</span><b>${esc(titleCase(result.category))}</b></div><div><span>Product confidence</span><b>${result.classification_confidence == null ? "Unavailable" : `${(result.classification_confidence * 100).toFixed(1)}%`}</b></div><div><span>Decision</span><b>${esc(result.decision)}</b></div>${result.decision_method ? `<div><span>Decision method</span><b>${esc(titleCase(result.decision_method))}</b></div>` : ""}<div><span>Processing time</span><b>${Number(result.processing_time_ms).toLocaleString()} ms</b></div><div><span>Inspection ID</span><b class="mono">${esc(result.prediction_id)}</b></div></div></div><div class="result-images">${renderResultArtifacts(result)}</div>${renderLocalizationNote(result)}<div class="result-actions"><a href="#/history" class="text-link">View inspection history ${icon("arrow", 15)}</a><button class="button button-secondary button-small" data-action="new-analysis">New analysis</button></div></section>`;
+  target.innerHTML = `<section class="panel result-panel"><div class="panel-heading"><div><span class="eyebrow">ANALYSIS COMPLETE</span><h2>Inspection result</h2></div><span class="badge ${isDefect ? "badge-danger" : "badge-success"}">${esc(result.decision)}</span></div><div class="result-summary"><div class="result-score"><span class="eyebrow">${scoreLabel}</span><b>${score(result.anomaly_score)}</b><small>${thresholdLabel} ${score(result.threshold)}</small></div><div class="result-meta"><div><span>Decision</span><b>${esc(result.decision)}</b></div>${result.decision_method ? `<div><span>Decision method</span><b>${esc(titleCase(result.decision_method))}</b></div>` : ""}<div><span>Processing time</span><b>${Number(result.processing_time_ms).toLocaleString()} ms</b></div><div><span>Inspection ID</span><b class="mono">${esc(result.prediction_id)}</b></div></div></div>${renderProvenance(result)}<div class="result-images">${renderResultArtifacts(result)}</div>${renderLocalizationNote(result)}<div class="result-actions"><a href="#/history" class="text-link">View inspection history ${icon("arrow", 15)}</a><button class="button button-secondary button-small" data-action="new-analysis">New analysis</button></div></section>`;
   bindImageFallbacks(target);
   target.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 async function renderHistory(container) {
   container.innerHTML = `<section class="page-intro"><div><div class="eyebrow"><span class="eyebrow-line"></span>RECORDS</div><h1>Inspection history</h1><p>Browse saved analyses and open their original backend results.</p></div><a class="button button-primary" href="#/inspect">${icon("scan", 17)} New inspection</a></section>
-    <section class="panel history-panel"><form class="filter-bar" id="history-filters"><div class="filter-control"><label for="filter-category">Category</label><select class="form-control" id="filter-category">${categoryOptions(state.filterCategory, true)}</select></div><div class="filter-control short"><label for="min-score">Min score</label><input class="form-control" id="min-score" type="number" step="any" min="0" value="${esc(state.minScore)}" placeholder="Any" /></div><div class="filter-control short"><label for="max-score">Max score</label><input class="form-control" id="max-score" type="number" step="any" min="0" value="${esc(state.maxScore)}" placeholder="Any" /></div><div class="filter-control"><label for="sort-order">Sort by time</label><select class="form-control" id="sort-order"><option value="desc" ${state.sortOrder === "desc" ? "selected" : ""}>Newest first</option><option value="asc" ${state.sortOrder === "asc" ? "selected" : ""}>Oldest first</option></select></div><button class="button button-secondary filter-button" type="submit">${icon("search", 16)} Apply filters</button></form><div id="history-content">${loadingBlock("Loading inspection records…")}</div><div id="history-pagination"></div></section>`;
+    <section class="panel history-panel"><form class="filter-bar" id="history-filters"><div class="filter-control"><label for="filter-category">Category</label><input class="form-control" id="filter-category" type="text" maxlength="256" value="${esc(state.filterCategory)}" placeholder="Any recorded category" /></div><div class="filter-control"><label for="filter-dataset">Dataset ID</label><input class="form-control" id="filter-dataset" type="text" maxlength="256" value="${esc(state.filterDatasetId)}" placeholder="Any dataset" /></div><div class="filter-control"><label for="filter-model">Model ID</label><input class="form-control" id="filter-model" type="text" maxlength="256" value="${esc(state.filterModelId)}" placeholder="Any model" /></div><div class="filter-control short"><label for="min-score">Min score</label><input class="form-control" id="min-score" type="number" step="any" min="0" value="${esc(state.minScore)}" placeholder="Any" /></div><div class="filter-control short"><label for="max-score">Max score</label><input class="form-control" id="max-score" type="number" step="any" min="0" value="${esc(state.maxScore)}" placeholder="Any" /></div><div class="filter-control"><label for="sort-order">Sort by time</label><select class="form-control" id="sort-order"><option value="desc" ${state.sortOrder === "desc" ? "selected" : ""}>Newest first</option><option value="asc" ${state.sortOrder === "asc" ? "selected" : ""}>Oldest first</option></select></div><div class="filter-actions"><button class="button button-secondary filter-button" type="submit">${icon("search", 16)} Apply filters</button><button class="button button-secondary filter-button" type="button" data-action="clear-history-filters">Clear filters</button></div></form><div id="history-content">${loadingBlock("Loading inspection records…")}</div><div id="history-pagination"></div></section>`;
   await loadHistory();
 }
 
@@ -237,7 +259,7 @@ async function loadHistory() {
   const body = document.querySelector("#history-content"); if (!body) return;
   body.innerHTML = loadingBlock("Loading inspection records…");
   try {
-    const data = await getDetections({ page: state.historyPage, pageSize: 10, category: state.filterCategory, minScore: state.minScore, maxScore: state.maxScore, sortOrder: state.sortOrder });
+    const data = await getDetections({ page: state.historyPage, pageSize: 10, category: state.filterCategory, datasetId: state.filterDatasetId, modelId: state.filterModelId, minScore: state.minScore, maxScore: state.maxScore, sortOrder: state.sortOrder });
     state.history = data; state.historyError = ""; body.innerHTML = detectionRows(data.items, false, false);
     const pager = document.querySelector("#history-pagination");
     if (pager) pager.innerHTML = `<div class="pagination"><span>Showing ${data.total ? (data.page - 1) * data.page_size + 1 : 0}–${Math.min(data.page * data.page_size, data.total)} of ${data.total.toLocaleString()} records</span><div><button class="button button-secondary button-small" data-action="history-prev" ${data.page <= 1 ? "disabled" : ""}>Previous</button><span class="page-number">Page ${data.page} / ${Math.max(1, Math.ceil(data.total / data.page_size))}</span><button class="button button-secondary button-small" data-action="history-next" ${data.page * data.page_size >= data.total ? "disabled" : ""}>Next</button></div></div>`;
@@ -249,12 +271,12 @@ async function loadHistory() {
 }
 
 async function renderCategories(container) {
-  container.innerHTML = `<section class="page-intro"><div><div class="eyebrow"><span class="eyebrow-line"></span>PRODUCT CATALOG</div><h1>Product categories</h1><p>Inspection classes supported by the MVTec AD feature-bank pipeline.</p></div><a class="button button-secondary" href="#/inspect">${icon("scan", 17)} Inspect product</a></section><div id="category-source-note"></div><section class="category-grid" id="category-grid">${loadingBlock("Loading categories from backend…")}</section>`;
-  try { const data = await getCategories(); if (Array.isArray(data?.categories)) { state.categories = data.categories; state.categorySource = "api"; } else throw new Error("Category response did not include a category list."); }
-  catch { state.categories = FALLBACK_CATEGORIES; state.categorySource = "fallback"; }
-  const note = document.querySelector("#category-source-note"); if (note && state.categorySource === "fallback") note.innerHTML = `<div class="inline-alert warning-alert">${icon("warning", 17)} Backend category list is unavailable. Showing the built-in MVTec AD fallback list; availability of individual banks is not exposed here.</div>`;
-  const grid = document.querySelector("#category-grid");
-  if (grid) grid.innerHTML = state.categories.map(category => `<article class="category-card"><div class="category-card-body"><h3>${esc(titleCase(category))}</h3><a href="#/inspect" data-category="${esc(category)}" class="category-link">Start inspection ${icon("arrow", 14)}</a></div></article>`).join("");
+  container.innerHTML = `<section class="page-intro"><div><div class="eyebrow"><span class="eyebrow-line"></span>ACTIVE MODEL INVENTORY</div><h1>Product categories</h1><p>Categories currently reported by the active backend runtime.</p></div><button class="button button-secondary" data-action="categories-retry">${icon("refresh", 16)} Refresh categories</button></section><div class="category-count" id="category-count" role="status" aria-live="polite"></div><section class="category-grid" id="category-grid"></section>`;
+  renderCategoryPageState();
+  await readCategories();
+  renderCategoryPageState();
+  const count = document.querySelector("#category-count");
+  if (count) count.textContent = categoryInventoryState();
 }
 
 async function renderStatus(container) {
@@ -277,9 +299,11 @@ async function refreshStatusContent() {
     const dbOk = data.database === "connected";
     const aiReady = data.ai?.ready === true;
     const localization = data.ai?.localization;
+    const localizationDisabled = localization?.method === "raw_patchcore" && (localization?.configured === false || localization?.status === "disabled");
     const localizationReady = localization?.method === "legacy_exact_knn" || localization?.ready === true;
-    const httpStatus = health.error?.match(/HTTP (\d+)/)?.[1] || (dbOk && aiReady ? "200" : "503");
-    el.innerHTML = `<article class="health-row ${apiOk ? "health-good" : "health-degraded"}"><div><span class="eyebrow">BACKEND API</span><h3>${apiOk ? "Service is online" : "Service is reachable"}</h3><p>Health response received from ${esc(data.service || "backend service")}.</p><small>HTTP ${httpStatus} · ${esc(getApiBase())}/api/health</small></div>${healthBadge(health)}</article><article class="health-row ${dbOk ? "health-good" : "health-degraded"}"><div><span class="eyebrow">MONGODB</span><h3>${dbOk ? "Database connected" : "Degraded mode"}</h3><p>${dbOk ? "History persistence is available according to the health endpoint." : "The API reports database disconnected; history and persistence may be unavailable."}</p><small>Health response value: ${esc(data.database || "not supplied")}</small></div><span class="badge ${dbOk ? "badge-success" : "badge-warning"}">${dbOk ? "Connected" : "Disconnected"}</span></article><article class="health-row ${aiReady ? "health-good" : "health-degraded"}"><div><span class="eyebrow">CORE AI PIPELINE</span><h3>${aiReady ? "Pipeline ready · classifier and Exact-kNN" : "Pipeline not ready · core decision unavailable"}</h3><p>${esc(data.ai?.message || "AI readiness was not reported by the backend.")}</p><small>${data.ai?.categories?.length ? `${data.ai.categories.length} product categories configured` : "No categories available"}</small></div><span class="badge ${aiReady ? "badge-success" : "badge-warning"}">${aiReady ? "Ready" : "Unavailable"}</span></article><article class="health-row ${localizationReady ? "health-good" : "health-degraded"}"><div><span class="eyebrow">DEFECT LOCALIZATION</span><h3>${localization?.method === "raw_patchcore" ? localizationReady ? "Raw PatchCore available" : "Core decisions available · localization degraded" : "Legacy Exact-kNN visualization"}</h3><p>${localization?.method === "raw_patchcore" ? localizationReady ? "Raw PatchCore heatmaps are available for DEFECT results; GOOD results skip localization." : "Exact-kNN decisions remain available. Raw PatchCore localization is unavailable." : "Localization uses the existing Exact-kNN visualization path; this is not a Raw PatchCore map."}</p><small>${localization?.method === "raw_patchcore" ? localization?.artifact_bundle_id ? `Bundle ${esc(localization.artifact_bundle_id.slice(0, 12))}…` : esc(localization?.degradation_reason || "Configured readiness reported by API") : "No separate PatchCore localization is configured"}</small></div><span class="badge ${localizationReady ? "badge-success" : "badge-warning"}">${localizationReady ? localization?.method === "raw_patchcore" ? "Ready" : "Legacy" : "Unavailable"}</span></article>`;
+    const httpStatus = data.status === "ok" ? "200" : health.error?.match(/HTTP (\d+)/)?.[1] || "503";
+    const modelId = safeMetadata(data.ai?.model_id);
+    el.innerHTML = `<article class="health-row ${apiOk ? "health-good" : "health-degraded"}"><div><span class="eyebrow">BACKEND API</span><h3>${apiOk ? "Service is online" : "Service is reachable"}</h3><p>Health response received from ${esc(data.service || "backend service")}.</p><small>HTTP ${httpStatus} · ${esc(getApiBase())}/api/health</small></div>${healthBadge(health)}</article><article class="health-row ${dbOk ? "health-good" : "health-degraded"}"><div><span class="eyebrow">MONGODB</span><h3>${dbOk ? "Database connected" : "Degraded mode"}</h3><p>${dbOk ? "History persistence is available according to the health endpoint." : "The API reports database disconnected; history and persistence may be unavailable."}</p><small>Health response value: ${esc(data.database || "not supplied")}</small></div><span class="badge ${dbOk ? "badge-success" : "badge-warning"}">${dbOk ? "Connected" : "Disconnected"}</span></article><article class="health-row ${aiReady ? "health-good" : "health-degraded"}"><div><span class="eyebrow">CORE AI PIPELINE</span><h3>${aiReady ? "Decision runtime ready" : "Decision runtime unavailable"}</h3><p>${esc(data.ai?.message || "AI readiness was not reported by the backend.")}</p><small>${data.ai?.categories?.length ? `${data.ai.categories.length} active categories` : "No active categories reported"}${data.ai?.category_count != null ? ` · count ${data.ai.category_count}` : ""} · ${esc(modeLabel(data.ai?.classifier_mode))}${modelId ? ` · model ${esc(modelId.slice(0, 12))}…` : " · model identity unavailable"}${safeMetadata(data.ai?.dataset_id) ? ` · dataset ${esc(data.ai.dataset_id)}` : ""}${data.ai?.deployment_authorized === false ? " · deployment not authorized" : ""}</small></div><span class="badge ${aiReady ? "badge-success" : "badge-warning"}">${aiReady ? "Ready" : "Unavailable"}</span></article><article class="health-row ${localizationReady ? "health-good" : "health-degraded"}"><div><span class="eyebrow">DEFECT LOCALIZATION</span><h3>${localization?.method === "raw_patchcore" ? localizationDisabled ? "Raw PatchCore disabled" : localizationReady ? "Raw PatchCore available" : "Core decisions available · localization degraded" : "Legacy Exact-kNN visualization"}</h3><p>${localization?.method === "raw_patchcore" ? localizationDisabled ? "Localization is disabled; core decisions remain available." : localizationReady ? "Raw PatchCore heatmaps are available for DEFECT results; GOOD results skip localization." : "Exact-kNN decisions remain available. Raw PatchCore localization is unavailable." : "Localization uses the existing Exact-kNN visualization path; this is not a Raw PatchCore map."}</p><small>${localization?.method === "raw_patchcore" ? localization?.artifact_bundle_id ? `Bundle ${esc(localization.artifact_bundle_id.slice(0, 12))}…` : esc(localization?.degradation_reason || "Configured readiness reported by API") : "No separate PatchCore localization is configured"}</small></div><span class="badge ${localizationReady ? "badge-success" : "badge-warning"}">${localizationReady ? localization?.method === "raw_patchcore" ? "Ready" : "Legacy" : localizationDisabled ? "Disabled" : "Unavailable"}</span></article>`;
   }
   renderShellStatus();
 }
@@ -291,7 +315,7 @@ function renderModal(record) {
   if (record.loading) { mount.innerHTML = `<div class="modal-backdrop"><section class="detail-modal" role="dialog" aria-modal="true" aria-label="Loading inspection details" tabindex="-1">${loadingBlock("Loading inspection details…")}</section></div>`; return; }
   const thresholdLabel = record.decision_method === "exact_knn" ? "Exact-kNN image threshold" : "Stored image threshold";
   const decisionContext = record.threshold == null ? "Legacy record · no image threshold stored" : `${thresholdLabel} ${score(record.threshold)}`;
-  mount.innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="detail-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-header"><div><span class="eyebrow">INSPECTION RECORD</span><h2 id="modal-title">${esc(titleCase(record.category))}</h2></div><button class="icon-button" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button></div><div class="modal-score"><span>EXACT-KNN ANOMALY SCORE</span><b>${score(record.anomaly_score)}</b><small>${decisionContext}</small></div><div class="modal-detail-grid"><div><span>Inspection ID</span><b class="mono">${esc(record.prediction_id)}</b></div><div><span>Created</span><b>${esc(dateTime(record.created_at))}</b></div><div><span>Processing time</span><b>${Number(record.processing_time_ms || 0).toLocaleString()} ms</b></div>${record.classification_confidence == null ? "" : `<div><span>Product confidence</span><b>${(record.classification_confidence * 100).toFixed(1)}%</b></div>`}${record.decision ? `<div><span>Decision</span><b>${esc(record.decision)}</b></div>` : ""}${record.decision_method ? `<div><span>Decision method</span><b>${esc(titleCase(record.decision_method))}</b></div>` : ""}</div><div class="modal-artifacts">${renderResultArtifacts(record)}</div>${renderLocalizationNote(record)}<div id="delete-message"></div><div class="modal-actions"><button class="button button-danger button-small" data-action="delete-detection" data-id="${esc(record.prediction_id)}">${icon("trash", 15)} Delete record</button><button class="button button-secondary button-small" data-action="close-modal">Close</button></div></section></div>`;
+  mount.innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="detail-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-header"><div><span class="eyebrow">INSPECTION RECORD</span><h2 id="modal-title">${esc(titleCase(record.category))}</h2></div><button class="icon-button" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button></div><div class="modal-score"><span>EXACT-KNN ANOMALY SCORE</span><b>${score(record.anomaly_score)}</b><small>${decisionContext}</small></div><div class="modal-detail-grid"><div><span>Inspection ID</span><b class="mono">${esc(record.prediction_id)}</b></div><div><span>Created</span><b>${esc(dateTime(record.created_at))}</b></div><div><span>Processing time</span><b>${Number(record.processing_time_ms || 0).toLocaleString()} ms</b></div>${record.decision ? `<div><span>Decision</span><b>${esc(record.decision)}</b></div>` : ""}${record.decision_method ? `<div><span>Decision method</span><b>${esc(titleCase(record.decision_method))}</b></div>` : ""}</div>${renderProvenance(record)}<div class="modal-artifacts">${renderResultArtifacts(record)}</div>${renderLocalizationNote(record)}<div id="delete-message"></div><div class="modal-actions"><button class="button button-danger button-small" data-action="delete-detection" data-id="${esc(record.prediction_id)}">${icon("trash", 15)} Delete record</button><button class="button button-secondary button-small" data-action="close-modal">Close</button></div></section></div>`;
   bindImageFallbacks(mount);
 }
 
@@ -332,7 +356,6 @@ function showToast(message, kind = "success") {
 
 document.addEventListener("click", async event => {
   const anchor = event.target.closest("a[href^='#/']");
-  if (anchor?.dataset.category) { state.selectedCategory = anchor.dataset.category; }
   if (event.target.closest(".primary-nav a") && state.mobileMenuOpen) setMobileMenu(false, false);
   const button = event.target.closest("[data-action]"); if (!button) return;
   const action = button.dataset.action;
@@ -344,6 +367,18 @@ document.addEventListener("click", async event => {
   if (action === "history-prev" && state.historyPage > 1) { state.historyPage--; await loadHistory(); }
   if (action === "history-next" && state.history && state.historyPage * state.history.page_size < state.history.total) { state.historyPage++; await loadHistory(); }
   if (action === "history-retry") await loadHistory();
+  if (action === "categories-retry") {
+    button.disabled = true;
+    state.categoryStatus = "loading"; state.categories = []; renderCategoryPageState();
+    await readCategories(); renderCategoryPageState(); button.disabled = false;
+  }
+  if (action === "clear-history-filters") {
+    state.filterCategory = ""; state.filterDatasetId = ""; state.filterModelId = "";
+    state.minScore = ""; state.maxScore = ""; state.sortOrder = "desc"; state.historyPage = 1;
+    for (const id of ["filter-category", "filter-dataset", "filter-model", "min-score", "max-score"]) { const input = document.querySelector(`#${id}`); if (input) input.value = ""; }
+    const order = document.querySelector("#sort-order"); if (order) order.value = "desc";
+    await loadHistory();
+  }
   if (action === "view-detection") await openDetection(button.dataset.id, button);
   if (action === "close-modal") { if (event.target === button || button === event.target.closest("button")) closeModal(); else if (event.target.classList.contains("modal-backdrop")) closeModal(); }
   if (action === "delete-detection") {
@@ -361,12 +396,11 @@ document.addEventListener("click", async event => {
 });
 
 document.addEventListener("change", event => {
-  if (event.target.id === "category-select") { state.selectedCategory = event.target.value; renderSelectedFiles(); }
   if (event.target.id === "file-input") { addSelectedFiles(Array.from(event.target.files || [])); event.target.value = ""; renderSelectedFiles(); }
 });
 document.addEventListener("submit", async event => {
   if (event.target.id === "history-filters") {
-    event.preventDefault(); state.filterCategory = document.querySelector("#filter-category").value; state.minScore = document.querySelector("#min-score").value; state.maxScore = document.querySelector("#max-score").value; state.sortOrder = document.querySelector("#sort-order").value; state.historyPage = 1; await loadHistory();
+    event.preventDefault(); state.filterCategory = document.querySelector("#filter-category").value; state.filterDatasetId = document.querySelector("#filter-dataset").value; state.filterModelId = document.querySelector("#filter-model").value; state.minScore = document.querySelector("#min-score").value; state.maxScore = document.querySelector("#max-score").value; state.sortOrder = document.querySelector("#sort-order").value; state.historyPage = 1; await loadHistory();
   }
   if (event.target.id === "api-config-form") {
     event.preventDefault(); const target = document.querySelector("#api-config-message");
@@ -423,7 +457,7 @@ function renderBatchResults() {
   target.innerHTML = `<section class="batch-results"><div class="panel-heading"><div><span class="eyebrow">BATCH INSPECTION</span><h2>${done} / ${state.selectedFiles.length} processed</h2></div><button class="button button-secondary button-small" data-action="new-analysis" ${state.submitting ? "disabled" : ""}>New batch</button></div><div class="batch-result-grid">${state.selectedFiles.map(item => {
     const result = item.result;
     const completed = item.status === "completed" && result?.status === "completed";
-    return `<article class="panel batch-result-card"><div class="batch-result-heading"><b>${esc(item.file.name)}</b><span class="badge ${item.status === "completed" ? "badge-success" : item.status === "failed" ? "badge-danger" : item.status === "unknown" || item.status === "processing" ? "badge-warning" : "badge-neutral"}">${item.status === "waiting" ? "Waiting" : item.status === "processing" ? "Identifying and scoring" : item.status === "completed" ? result?.decision || "Completed" : item.status === "unknown" ? "Unknown product" : "Failed"}</span></div>${item.status === "processing" ? loadingBlock("Identifying product and running anomaly analysis…") : ""}${item.status === "failed" ? errorPanel(item.error) : ""}${item.status === "unknown" ? `<div class="inline-alert warning-alert" role="status">${esc(result?.reason || "Product category could not be identified with sufficient confidence.")}</div>` : ""}${completed ? `<div class="batch-score"><span>Exact-kNN image anomaly score</span><b>${score(result.anomaly_score)}</b></div><div class="batch-result-meta"><span>${esc(titleCase(result.category))} · product confidence ${result.classification_confidence == null ? "unavailable" : `${(result.classification_confidence * 100).toFixed(1)}%`}</span>${result.decision_method ? `<span>Decision method: ${esc(titleCase(result.decision_method))}</span>` : ""}${result.processing_time_ms != null ? `<span>Processing time: ${Number(result.processing_time_ms).toLocaleString()} ms</span>` : ""}${result.prediction_id ? `<a class="text-link" href="#/history" title="${esc(result.prediction_id)}">Inspection ${esc(result.prediction_id.slice(0, 8).toUpperCase())} · History</a>` : ""}</div><div class="batch-artifacts">${renderResultArtifacts(result, { fallbackInputUrl: item.url })}</div>${renderLocalizationNote(result)}` : ""}</article>`;
+    return `<article class="panel batch-result-card"><div class="batch-result-heading"><b>${esc(item.file.name)}</b><span class="badge ${item.status === "completed" ? "badge-success" : item.status === "failed" ? "badge-danger" : item.status === "unknown" || item.status === "processing" ? "badge-warning" : "badge-neutral"}">${item.status === "waiting" ? "Waiting" : item.status === "processing" ? "Identifying and scoring" : item.status === "completed" ? result?.decision || "Completed" : item.status === "unknown" ? "Unknown product" : "Failed"}</span></div>${item.status === "processing" ? loadingBlock("Identifying product and running anomaly analysis…") : ""}${item.status === "failed" ? errorPanel(item.error) : ""}${item.status === "unknown" ? `<div class="inline-alert warning-alert" role="status">${esc(result?.reason || "Product category could not be identified with sufficient confidence.")}</div>${renderProvenance(result || {})}` : ""}${completed ? `<div class="batch-score"><span>Exact-kNN image anomaly score</span><b>${score(result.anomaly_score)}</b></div><div class="batch-result-meta"><span>${esc(titleCase(result.category))} · product confidence ${result.classification_confidence == null ? "unavailable" : `${(result.classification_confidence * 100).toFixed(1)}%`}</span>${result.decision_method ? `<span>Decision method: ${esc(titleCase(result.decision_method))}</span>` : ""}${result.processing_time_ms != null ? `<span>Processing time: ${Number(result.processing_time_ms).toLocaleString()} ms</span>` : ""}${result.prediction_id ? `<a class="text-link" href="#/history" title="${esc(result.prediction_id)}">Inspection ${esc(result.prediction_id.slice(0, 8).toUpperCase())} · History</a>` : ""}</div>${renderProvenance(result)}<div class="batch-artifacts">${renderResultArtifacts(result, { fallbackInputUrl: item.url })}</div>${renderLocalizationNote(result)}` : ""}</article>`;
   }).join("")}</div></section>`;
   bindImageFallbacks(target);
 }

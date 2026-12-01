@@ -66,6 +66,10 @@ from ..data.preprocessing import (
     prepare_mvtec_dataset,
     validate_raw_dataset,
 )
+from ..data.dataset_spec import (
+    mapping_from_category_inventory as _shared_mapping_from_category_inventory,
+    validate_category_mapping as _shared_validate_category_mapping,
+)
 from ..evaluation.visualization import plot_dataset_distribution, save_figure
 from ..evaluation.performance import synchronize
 from ..evaluation.evaluation import evaluate_product_classifier, select_linear_classifier
@@ -114,6 +118,31 @@ class ProductionConfig:
     artifact_output_dir: Path | None = None
     torch_hub_dir: Path | None = None
     force: bool = False
+
+
+def _validate_category_mapping(mapping: Any) -> list[str]:
+    """Compatibility wrapper for the shared dataset category-mapping contract."""
+
+    return _shared_validate_category_mapping(mapping)
+
+
+def _mapping_from_category_inventory(category_inventory: Any) -> dict[str, int]:
+    """Compatibility wrapper for deterministic shared mapping construction."""
+
+    return _shared_mapping_from_category_inventory(category_inventory)
+
+
+def _validate_production_classifier_categories(mapping: Any) -> list[str]:
+    """Reject classifier modes unsupported by the current production artifact contract."""
+
+    categories = _validate_category_mapping(mapping)
+    if len(categories) < 3:
+        raise ValueError(
+            f"The current ready-artifact production profile requires at least three categories; found {len(categories)}. "
+            "Binary training preparation is available through mvtec_system.training, but binary/single-category "
+            "artifact readiness and runtime deployment remain unsupported pending Tasks 2.5 and 2.6."
+        )
+    return categories
 
 
 HEATMAP_REFINERS = (
@@ -652,6 +681,10 @@ def _run_artifacts_only(config: ProductionConfig) -> dict[str, Any]:
     ).resolve()
     if not processed_root.is_dir():
         raise FileNotFoundError(f"Processed dataset is missing: {processed_root}")
+    discovered_categories = category_directories(processed_root)
+    _validate_production_classifier_categories(
+        _mapping_from_category_inventory([path.name for path in discovered_categories])
+    )
 
     artifact_dir = (
         Path(config.artifact_output_dir).resolve()
@@ -679,9 +712,10 @@ def _run_artifacts_only(config: ProductionConfig) -> dict[str, Any]:
         )
         rows = read_classification_manifest(manifest_info["manifest_path"], processed_root)
         mapping = category_mapping(rows)
-        categories = [category for category, _ in sorted(mapping.items(), key=lambda item: item[1])]
-        if len(categories) != 15:
-            raise ValueError(f"Expected 15 categories; found {len(categories)}.")
+        categories = _validate_production_classifier_categories(mapping)
+        inventory_mapping = _mapping_from_category_inventory(manifest_info["categories"])
+        if mapping != inventory_mapping:
+            raise ValueError("Classification manifest categories do not match the discovered inventory.")
 
         category_sets = {
             split: {
@@ -912,9 +946,7 @@ def _finalize_artifacts_only(config: ProductionConfig) -> dict[str, Any]:
     manifest_csv = artifact_dir / "classification_split.csv"
     rows = read_classification_manifest(manifest_csv, processed_root)
     mapping = category_mapping(rows)
-    categories = [name for name, _ in sorted(mapping.items(), key=lambda item: item[1])]
-    if len(categories) != 15:
-        raise ValueError(f"Expected 15 categories; found {len(categories)}.")
+    categories = _validate_production_classifier_categories(mapping)
     train_paths_by_category = {
         category: [
             row["image_path"] for row in rows
@@ -1930,6 +1962,10 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
     if config.artifacts_only:
         return _run_artifacts_only(config)
     raw_root = discover_dataset_root(config.datasets_root, config.dataset_root)
+    discovered_categories = category_directories(raw_root)
+    _validate_production_classifier_categories(
+        _mapping_from_category_inventory([path.name for path in discovered_categories])
+    )
     processed_root = (config.processed_root or raw_root.parent / f"{raw_root.name}_processed").resolve()
     run_name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report_dir = (config.report_root / raw_root.name / run_name).resolve()
@@ -1955,7 +1991,10 @@ def run_production(config: ProductionConfig | None = None) -> dict[str, Any]:
     )
     rows = read_classification_manifest(manifest_info["manifest_path"], processed_root)
     mapping = category_mapping(rows)
-    categories = [category for category, _ in sorted(mapping.items(), key=lambda item: item[1])]
+    categories = _validate_production_classifier_categories(mapping)
+    inventory_mapping = _mapping_from_category_inventory(manifest_info["categories"])
+    if mapping != inventory_mapping:
+        raise ValueError("Classification manifest categories do not match the discovered inventory.")
     exact_first = config.orchestration == "exact_first"
     if exact_first:
         exact_encoder = SharedDINOv2(

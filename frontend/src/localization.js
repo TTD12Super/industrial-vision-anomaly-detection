@@ -2,7 +2,9 @@ import { absoluteUrl } from "./api.js";
 
 function figure(url, label, alt) {
   if (typeof url !== "string" || !url.trim()) return "";
-  return `<figure><div class="result-image-wrap"><img src="${escapeHtml(absoluteUrl(url))}" alt="${escapeHtml(alt)}" data-image-fallback="${escapeHtml(label)} unavailable" /></div><figcaption><b>${escapeHtml(label)}</b></figcaption></figure>`;
+  const safeUrl = absoluteUrl(url);
+  if (!safeUrl) return "";
+  return `<figure><div class="result-image-wrap"><img src="${escapeHtml(safeUrl)}" alt="${escapeHtml(alt)}" data-image-fallback="${escapeHtml(label)} unavailable" /></div><figcaption><b>${escapeHtml(label)}</b></figcaption></figure>`;
 }
 
 function escapeHtml(value) {

@@ -10,6 +10,22 @@ from .preprocessing import (
     validate_processed_dataset,
     validate_raw_dataset,
 )
+from .dataset_spec import (
+    DATASET_SPEC_SCHEMA,
+    DatasetCategory,
+    DatasetFile,
+    DatasetSpec,
+    DatasetValidationResult,
+    MaskAssociation,
+    ValidationIssue,
+    discover_category_directories,
+    discover_image_files,
+    mapping_from_category_inventory,
+    resolve_dataset_root,
+    validate_category_mapping,
+    validate_category_name,
+    validate_dataset,
+)
 
 __all__ = [
     "IMAGE_SIZE",
@@ -20,6 +36,20 @@ __all__ = [
     "preprocess_dataset",
     "validate_processed_dataset",
     "validate_raw_dataset",
+    "DATASET_SPEC_SCHEMA",
+    "DatasetCategory",
+    "DatasetFile",
+    "DatasetSpec",
+    "DatasetValidationResult",
+    "MaskAssociation",
+    "ValidationIssue",
+    "discover_category_directories",
+    "discover_image_files",
+    "mapping_from_category_inventory",
+    "resolve_dataset_root",
+    "validate_category_mapping",
+    "validate_category_name",
+    "validate_dataset",
 ]
 from .preprocessing import (
     create_classification_manifest,

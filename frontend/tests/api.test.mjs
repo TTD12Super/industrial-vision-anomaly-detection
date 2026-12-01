@@ -27,6 +27,8 @@ test("preserves URL path prefixes for API requests and artifact URLs", async () 
   assert.equal(getApiBase(), "https://example.test/service");
   assert.equal(requested, "https://example.test/service/api/categories");
   assert.equal(absoluteUrl(links.input_url), "https://example.test/service/api/detections/id/input");
+  assert.equal(absoluteUrl("javascript:alert(1)"), "");
+  assert.equal(absoluteUrl("data:image/png;base64,AAAA"), "");
 });
 
 test("uses the default API URL if localStorage cannot be read", () => {
@@ -64,6 +66,46 @@ test("validates the actual health, categories, history, and detail response shap
   assert.deepEqual(await getCategories(), categories);
   assert.equal((await getDetections()).items[0].prediction_id, "id");
   assert.equal((await getDetection("id")).category, "wood");
+});
+
+test("accepts empty and dynamic category inventories but rejects duplicate or malformed entries", async () => {
+  mockStorage();
+  for (const categoriesValue of [[], ["widget", "gear", "widget-2"], Array.from({ length: 16 }, (_, i) => `custom-${i}`)]) {
+    globalThis.fetch = async () => reply({ categories: categoriesValue });
+    assert.deepEqual((await getCategories()).categories, categoriesValue);
+  }
+  for (const categoriesValue of [["same", "same"], [""], ["ok", null], "not-list"]) {
+    globalThis.fetch = async () => reply({ categories: categoriesValue });
+    await assert.rejects(getCategories(), /unexpected response/);
+  }
+});
+
+test("encodes exact category, dataset, and model history filters", async () => {
+  mockStorage();
+  let requested = "";
+  globalThis.fetch = async url => {
+    requested = String(url);
+    return reply({ items: [], total: 0, page: 1, page_size: 10 });
+  };
+  await getDetections({ category: "odd & <category>", datasetId: "dataset / one", modelId: "model?rev=2" });
+  const query = new URL(requested).searchParams;
+  assert.equal(query.get("category"), "odd & <category>");
+  assert.equal(query.get("dataset_id"), "dataset / one");
+  assert.equal(query.get("model_id"), "model?rev=2");
+});
+
+test("accepts nullable confidence and additive provenance while validating malformed metadata", async () => {
+  mockStorage();
+  const response = {
+    ...detection, classification_confidence: null, assigned_category: "custom_part", predicted_category: null,
+    category_source: "trusted_context", classifier_mode: "single_category", dataset_id: "dataset-1",
+    dataset_fingerprint: "a".repeat(64), dataset_fingerprint_scope: "train_images",
+    model_id: "bundle-1", decision_manifest_sha256: "b".repeat(64), localization_pair_compatible: true,
+  };
+  globalThis.fetch = async () => reply(response);
+  assert.equal((await getDetection("id")).classification_confidence, null);
+  globalThis.fetch = async () => reply({ ...response, localization_pair_compatible: "yes" });
+  await assert.rejects(getDetection("id"), /unexpected response/);
 });
 
 test("preserves HTTP failure details and validates successful detection and deletion bodies", async () => {

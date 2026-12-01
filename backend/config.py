@@ -1,19 +1,206 @@
-"""Environment-based backend configuration (stdlib only, no extra dependency)."""
+"""Typed, redacted deployment configuration for the Inspectra API.
+
+Precedence is process environment, selected literal KEY=value file, then safe
+defaults. This module never executes or expands environment-file values.
+"""
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import os
+import re
+import sys
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+class ConfigurationError(ValueError):
+    """Invalid or conflicting deployment configuration."""
+
+
+ENV_KEYS = frozenset({
+    "APP_HOST", "APP_PORT", "CORS_ORIGINS", "MAX_UPLOAD_SIZE_MB", "BANK_DIR",
+    "INSPECTRA_EXACT_KNN_ARTIFACT_DIR", "MVTEC_PIPELINE_ARTIFACT_DIR",
+    "INSPECTRA_LOCALIZATION_METHOD", "PATCHCORE_LOCALIZATION_ARTIFACT_DIR",
+    "PREDICTIONS_DIR", "MONGODB_URI", "MONGODB_DATABASE", "MONGODB_COLLECTION",
+    "MONGODB_TIMEOUT_MS", "INSPECTRA_PYTHON", "INSPECTRA_FRONTEND_HOST",
+    "INSPECTRA_FRONTEND_PORT",
+})
+ALIASES = {"INSPECTRA_EXACT_KNN_ARTIFACT_DIR": "MVTEC_PIPELINE_ARTIFACT_DIR"}
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse the repository's deliberately small, non-executable env format."""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ConfigurationError("Selected environment file is missing, unreadable, or not UTF-8.") from exc
+    values: dict[str, str] = {}
+    for line_no, line in enumerate(lines, 1):
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)", item)
+        if not match:
+            raise ConfigurationError(f"Environment file line {line_no} is invalid; use KEY=value.")
+        key, raw = match.groups()
+        if key not in ENV_KEYS:
+            raise ConfigurationError(f"Environment file line {line_no} uses unsupported key {key}.")
+        if key in values:
+            raise ConfigurationError(f"Environment file declares {key} more than once.")
+        value = raw.strip()
+        if value.startswith(("'", '"')) or value.endswith(("'", '"')):
+            if len(value) < 2 or value[0] not in "'\"" or value[-1] != value[0]:
+                raise ConfigurationError(f"Environment file line {line_no} has unbalanced quotes.")
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def _effective_values(
+    environ: dict[str, str], project_root: Path, env_file: Path | None = None
+) -> tuple[dict[str, str], dict[str, str], Path | None]:
+    selector = environ.get("INSPECTRA_ENV_FILE")
+    selected: Path | None
+    explicit = selector is not None
+    if explicit:
+        if not selector.strip():
+            raise ConfigurationError("INSPECTRA_ENV_FILE is explicitly set but empty.")
+        selected = Path(selector).expanduser()
+        if not selected.is_absolute():
+            selected = project_root / selected
+        selected = selected.resolve(strict=False)
+        if not selected.is_file():
+            raise ConfigurationError("The explicitly selected environment file is missing or unreadable.")
+    elif env_file is not None:
+        selected = env_file.expanduser()
+        if not selected.is_absolute():
+            selected = project_root / selected
+        selected = selected.resolve(strict=False)
+        if not selected.is_file():
+            raise ConfigurationError("The explicitly selected environment file is missing or unreadable.")
+    else:
+        selected = (project_root / ".env").resolve(strict=False)
+        if not selected.exists():
+            selected = None
+
+    file_values = parse_env_file(selected) if selected is not None else {}
+    process_values = {key: value for key, value in environ.items() if key in ENV_KEYS}
+    values = dict(file_values)
+    sources = {key: f"env_file:{selected.name}" for key in file_values}
+    # A process-level canonical/legacy artifact setting overrides the file as
+    # one setting, while conflicting names at the same precedence fail closed.
+    for canonical, legacy in ALIASES.items():
+        proc = {key: process_values[key] for key in (canonical, legacy) if key in process_values}
+        if len(set(proc.values())) > 1:
+            raise ConfigurationError(f"Conflicting process values for {canonical} and its legacy alias.")
+        file_pair = {key: file_values[key] for key in (canonical, legacy) if key in file_values}
+        if len(set(file_pair.values())) > 1:
+            raise ConfigurationError(f"Conflicting environment-file values for {canonical} and its legacy alias.")
+        if proc:
+            for key in (canonical, legacy):
+                values.pop(key, None)
+                sources.pop(key, None)
+            values[canonical] = next(iter(proc.values()))
+            sources[canonical] = "process_environment"
+        elif file_pair:
+            values[canonical] = next(iter(file_pair.values()))
+            sources[canonical] = f"env_file:{selected.name}" if selected else "safe_default"
+            values.pop(legacy, None)
+            sources.pop(legacy, None)
+    for key, value in process_values.items():
+        if key in ALIASES.values() or key in ALIASES:
+            continue
+        values[key] = value
+        sources[key] = "process_environment"
+    return values, sources, selected
+
+
+def _resolve_path(value: str, root: Path, setting: str) -> Path:
+    if not value.strip():
+        raise ConfigurationError(f"{setting} is explicitly empty.")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = root / path
+    # Resolve existing redirections without requiring an artifact to exist.
+    resolved = path.resolve(strict=False)
+    probe = path
+    while probe != probe.parent:
+        try:
+            attributes = getattr(probe.lstat(), "st_file_attributes", 0)
+        except FileNotFoundError:
+            attributes = 0
+        except OSError as exc:
+            raise ConfigurationError(f"{setting} path cannot be inspected safely.") from exc
+        if probe.is_symlink() or attributes & 0x400:
+            raise ConfigurationError(f"{setting} traverses a symbolic link or filesystem redirection.")
+        probe = probe.parent
+    if resolved.exists() and not resolved.is_dir():
+        raise ConfigurationError(f"{setting} is a file, not a directory.")
+    return resolved
+
+
+def _positive_int(raw: str, name: str, maximum: int | None = None) -> int:
+    try:
+        value = int(raw, 10)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"{name} must be a base-10 integer.") from exc
+    if value < 1 or (maximum is not None and value > maximum):
+        bound = f"1 through {maximum}" if maximum is not None else "a positive integer"
+        raise ConfigurationError(f"{name} must be {bound}.")
+    return value
+
+
+def _validate_host(value: str, name: str) -> str:
+    host = value.strip()
+    if not host or host != value or any(ch in host for ch in "/\\?#@ "):
+        raise ConfigurationError(f"{name} must be a hostname or IP address.")
+    if host in {"0.0.0.0", "::", "localhost"}:
+        return host
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        if len(host) > 253 or not re.fullmatch(r"(?i)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host):
+            raise ConfigurationError(f"{name} must be a hostname or IP address.")
+        if any(not part or len(part) > 63 or part.startswith("-") or part.endswith("-") for part in host.split(".")):
+            raise ConfigurationError(f"{name} must be a hostname or IP address.")
+        return host
+
+
+def _validate_mongo_uri(value: str) -> str:
+    if not value or any(ch in value for ch in "\r\n\x00"):
+        raise ConfigurationError("MONGODB_URI must be a nonempty MongoDB connection URI.")
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"mongodb", "mongodb+srv"} or not parsed.hostname:
+            raise ValueError
+        _ = parsed.port
+    except ValueError as exc:
+        raise ConfigurationError("MONGODB_URI must use mongodb:// or mongodb+srv:// with a valid host/port.") from exc
+    return value
+
+
 def _cors_origins(raw: str) -> list[str]:
-    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    origins = [item.strip() for item in raw.split(",") if item.strip()]
+    for origin in origins:
+        if origin == "*":
+            continue
+        try:
+            parsed = urlsplit(origin)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+                raise ValueError
+            _ = parsed.port
+        except ValueError as exc:
+            raise ConfigurationError("CORS_ORIGINS must be comma-separated HTTP(S) origins.") from exc
+    return origins
 
 
 @dataclass(frozen=True)
@@ -23,64 +210,142 @@ class Settings:
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:5173"])
     max_upload_size_mb: int = 10
     bank_dir: Path = field(default_factory=lambda: _project_root() / "artifacts" / "dinov2_knn" / "banks")
-    mvtec_pipeline_artifact_dir: Path = field(
-        default_factory=lambda: _project_root() / "artifacts" / "production" / "mvtec_ad"
-    )
+    exact_knn_artifact_dir: Path = field(default_factory=lambda: _project_root() / "artifacts" / "production" / "mvtec_ad_candidate_20261126T153603Z")
     localization_method: str = "disabled"
-    patchcore_localization_artifact_dir: Path = field(
-        default_factory=lambda: _project_root() / "artifacts" / "production" / "patchcore_localization"
-    )
+    patchcore_localization_artifact_dir: Path = field(default_factory=lambda: _project_root() / "artifacts" / "production" / "patchcore_localization")
     predictions_dir: Path = field(default_factory=lambda: _project_root() / "artifacts" / "predictions")
-    mongodb_uri: str = "mongodb://localhost:27017"
+    mongodb_uri: str = field(default="mongodb://localhost:27017", repr=False)
     mongodb_database: str = "industrial_anomaly_detection"
     mongodb_collection: str = "detections"
     mongodb_timeout_ms: int = 2000
+    frontend_host: str = "localhost"
+    frontend_port: int = 5173
+    python_executable: str | None = None
+    env_file: Path | None = None
+    sources: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_size_mb * 1024 * 1024
 
+    @property
+    def mvtec_pipeline_artifact_dir(self) -> Path:
+        """Compatibility property; new consumers should use the generic name."""
+        return self.exact_knn_artifact_dir
+
+
+def build_settings(
+    environ: dict[str, str] | None = None,
+    *,
+    project_root: Path | None = None,
+    env_file: Path | None = None,
+) -> Settings:
+    """Build and validate settings, with injectable sources for tests."""
+    env = dict(os.environ if environ is None else environ)
+    root = (project_root or _project_root()).resolve()
+    values, sources, selected_file = _effective_values(env, root, env_file)
+
+    def text(name: str, default: str) -> str:
+        if name not in values:
+            sources.setdefault(name, "safe_default")
+            return default
+        return values[name]
+
+    host = _validate_host(text("APP_HOST", "0.0.0.0"), "APP_HOST")
+    front_host = _validate_host(text("INSPECTRA_FRONTEND_HOST", "localhost"), "INSPECTRA_FRONTEND_HOST")
+    port = _positive_int(text("APP_PORT", "8000"), "APP_PORT", 65535)
+    front_port = _positive_int(text("INSPECTRA_FRONTEND_PORT", "5173"), "INSPECTRA_FRONTEND_PORT", 65535)
+    max_upload = _positive_int(text("MAX_UPLOAD_SIZE_MB", "10"), "MAX_UPLOAD_SIZE_MB")
+    mongo_timeout = _positive_int(text("MONGODB_TIMEOUT_MS", "2000"), "MONGODB_TIMEOUT_MS")
+    cors = _cors_origins(text("CORS_ORIGINS", "http://localhost:5173"))
+    localization = text("INSPECTRA_LOCALIZATION_METHOD", "disabled").strip().lower()
+    if localization not in {"disabled", "raw_patchcore"}:
+        raise ConfigurationError("INSPECTRA_LOCALIZATION_METHOD must be 'disabled' or 'raw_patchcore'.")
+    exact_value = text("INSPECTRA_EXACT_KNN_ARTIFACT_DIR", "artifacts/production/mvtec_ad_candidate_20261126T153603Z")
+    exact_path = _resolve_path(exact_value, root, "INSPECTRA_EXACT_KNN_ARTIFACT_DIR")
+    patch_path = _resolve_path(text("PATCHCORE_LOCALIZATION_ARTIFACT_DIR", "artifacts/production/patchcore_localization"), root, "PATCHCORE_LOCALIZATION_ARTIFACT_DIR")
+    bank_path = _resolve_path(text("BANK_DIR", "artifacts/dinov2_knn/banks"), root, "BANK_DIR")
+    predictions_path = _resolve_path(text("PREDICTIONS_DIR", "artifacts/predictions"), root, "PREDICTIONS_DIR")
+    for output in (predictions_path,):
+        for protected in (exact_path, patch_path, bank_path):
+            if output == protected or output.is_relative_to(protected) or protected.is_relative_to(output):
+                raise ConfigurationError("PREDICTIONS_DIR must be separate from model artifact directories.")
+    mongo_uri = _validate_mongo_uri(text("MONGODB_URI", "mongodb://localhost:27017"))
+    db = text("MONGODB_DATABASE", "industrial_anomaly_detection")
+    collection = text("MONGODB_COLLECTION", "detections")
+    forbidden_db = set("./\\$*<>:|?\"\x00")
+    if not db or any(ch in forbidden_db for ch in db):
+        raise ConfigurationError("MONGODB_DATABASE is empty or contains unsupported characters.")
+    if not collection or any(ch in forbidden_db for ch in collection):
+        raise ConfigurationError("MONGODB_COLLECTION is empty or contains unsupported characters.")
+    python = values.get("INSPECTRA_PYTHON")
+    if python is not None and not python.strip():
+        raise ConfigurationError("INSPECTRA_PYTHON is explicitly empty.")
+    if python is not None:
+        sources.setdefault("INSPECTRA_PYTHON", "process_environment" if "INSPECTRA_PYTHON" in env else f"env_file:{selected_file.name if selected_file else '.env'}")
+    for name in ALIASES:
+        if name in values:
+            sources.setdefault(name, sources.get(name, "safe_default"))
+    return Settings(
+        app_host=host, app_port=port, cors_origins=cors, max_upload_size_mb=max_upload,
+        bank_dir=bank_path, exact_knn_artifact_dir=exact_path,
+        localization_method=localization, patchcore_localization_artifact_dir=patch_path,
+        predictions_dir=predictions_path, mongodb_uri=mongo_uri, mongodb_database=db,
+        mongodb_collection=collection, mongodb_timeout_ms=mongo_timeout,
+        frontend_host=front_host, frontend_port=front_port, python_executable=python,
+        env_file=selected_file, sources=sources,
+    )
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Build settings from environment variables (safe defaults for development)."""
+    """Return validated settings for the active process."""
+    return build_settings()
+
+
+def configuration_diagnostics(settings: Settings | None = None) -> dict[str, object]:
+    """Return local-safe effective settings; never return connection secrets."""
+    cfg = settings or get_settings()
+    return {
+        "valid": True,
+        "precedence": ["process_environment", "selected_environment_file", "safe_defaults"],
+        "environment_file": cfg.env_file.name if cfg.env_file else None,
+        "settings": {
+            "APP_HOST": {"value": cfg.app_host, "source": cfg.sources.get("APP_HOST", "safe_default")},
+            "APP_PORT": {"value": cfg.app_port, "source": cfg.sources.get("APP_PORT", "safe_default")},
+            "CORS_ORIGINS": {"value": cfg.cors_origins, "source": cfg.sources.get("CORS_ORIGINS", "safe_default")},
+            "MAX_UPLOAD_SIZE_MB": {"value": cfg.max_upload_size_mb, "source": cfg.sources.get("MAX_UPLOAD_SIZE_MB", "safe_default")},
+            "BANK_DIR": {"value": str(cfg.bank_dir), "source": cfg.sources.get("BANK_DIR", "safe_default")},
+            "INSPECTRA_EXACT_KNN_ARTIFACT_DIR": {"value": str(cfg.exact_knn_artifact_dir), "source": cfg.sources.get("INSPECTRA_EXACT_KNN_ARTIFACT_DIR", "safe_default")},
+            "INSPECTRA_LOCALIZATION_METHOD": {"value": cfg.localization_method, "source": cfg.sources.get("INSPECTRA_LOCALIZATION_METHOD", "safe_default")},
+            "PATCHCORE_LOCALIZATION_ARTIFACT_DIR": {"value": str(cfg.patchcore_localization_artifact_dir), "source": cfg.sources.get("PATCHCORE_LOCALIZATION_ARTIFACT_DIR", "safe_default")},
+            "PREDICTIONS_DIR": {"value": str(cfg.predictions_dir), "source": cfg.sources.get("PREDICTIONS_DIR", "safe_default")},
+            "MONGODB_URI": {"value": "configured; credentials redacted", "source": cfg.sources.get("MONGODB_URI", "safe_default")},
+            "MONGODB_DATABASE": {"value": cfg.mongodb_database, "source": cfg.sources.get("MONGODB_DATABASE", "safe_default")},
+            "MONGODB_COLLECTION": {"value": cfg.mongodb_collection, "source": cfg.sources.get("MONGODB_COLLECTION", "safe_default")},
+            "MONGODB_TIMEOUT_MS": {"value": cfg.mongodb_timeout_ms, "source": cfg.sources.get("MONGODB_TIMEOUT_MS", "safe_default")},
+            "INSPECTRA_FRONTEND_HOST": {"value": cfg.frontend_host, "source": cfg.sources.get("INSPECTRA_FRONTEND_HOST", "safe_default")},
+            "INSPECTRA_FRONTEND_PORT": {"value": cfg.frontend_port, "source": cfg.sources.get("INSPECTRA_FRONTEND_PORT", "safe_default")},
+            "INSPECTRA_PYTHON": {"value": "configured" if cfg.python_executable else None, "source": cfg.sources.get("INSPECTRA_PYTHON", "safe_default")},
+        },
+        "readiness": {
+            "exact_knn_path_exists": cfg.exact_knn_artifact_dir.is_dir(),
+            "patchcore_path_exists": cfg.patchcore_localization_artifact_dir.is_dir(),
+            "localization_enabled": cfg.localization_method == "raw_patchcore",
+            "artifacts_are_verified_or_authorized": False,
+        },
+        "note": "This configuration-only diagnostic does not verify manifests, initialize models, connect to MongoDB, or authorize artifacts.",
+    }
+
+
+def _main() -> int:
     try:
-        port = int(os.environ.get("APP_PORT", "8000"))
-    except ValueError:
-        port = 8000
-    try:
-        max_mb = int(os.environ.get("MAX_UPLOAD_SIZE_MB", "10"))
-    except ValueError:
-        max_mb = 10
-    try:
-        mongo_timeout = int(os.environ.get("MONGODB_TIMEOUT_MS", "2000"))
-    except ValueError:
-        mongo_timeout = 2000
-    root = _project_root()
-    return Settings(
-        app_host=os.environ.get("APP_HOST", "0.0.0.0"),
-        app_port=port,
-        cors_origins=_cors_origins(os.environ.get("CORS_ORIGINS", "http://localhost:5173")),
-        max_upload_size_mb=max_mb,
-        bank_dir=Path(os.environ.get("BANK_DIR", str(root / "artifacts" / "dinov2_knn" / "banks"))),
-        mvtec_pipeline_artifact_dir=Path(
-            os.environ.get(
-                "MVTEC_PIPELINE_ARTIFACT_DIR",
-                str(root / "artifacts" / "production" / "mvtec_ad"),
-            )
-        ),
-        localization_method=os.environ.get("INSPECTRA_LOCALIZATION_METHOD", "disabled").strip().lower(),
-        patchcore_localization_artifact_dir=Path(
-            os.environ.get(
-                "PATCHCORE_LOCALIZATION_ARTIFACT_DIR",
-                str(root / "artifacts" / "production" / "patchcore_localization"),
-            )
-        ),
-        predictions_dir=Path(
-            os.environ.get("PREDICTIONS_DIR", str(root / "artifacts" / "predictions"))
-        ),
-        mongodb_uri=os.environ.get("MONGODB_URI", "mongodb://localhost:27017"),
-        mongodb_database=os.environ.get("MONGODB_DATABASE", "industrial_anomaly_detection"),
-        mongodb_collection=os.environ.get("MONGODB_COLLECTION", "detections"),
-        mongodb_timeout_ms=mongo_timeout,
-    )
+        print(json.dumps(configuration_diagnostics(), indent=2))
+        return 0
+    except ConfigurationError as exc:
+        print(json.dumps({"valid": False, "error": str(exc)}), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

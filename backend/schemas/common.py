@@ -11,6 +11,8 @@ class LocalizationHealth(BaseModel):
     ready: bool
     artifact_bundle_id: str | None = None
     degradation_reason: str | None = None
+    configured: bool | None = None
+    pair_compatible: bool | None = None
 
 
 class AIHealth(BaseModel):
@@ -19,6 +21,14 @@ class AIHealth(BaseModel):
     message: str
     categories: list[str] = Field(default_factory=list)
     localization: LocalizationHealth | None = None
+    integrity_verified: bool | None = None
+    pair_compatible: bool | None = None
+    deployment_authorized: bool | None = None
+    runtime_profile: str | None = None
+    classifier_mode: str | None = None
+    model_id: str | None = None
+    dataset_id: str | None = None
+    category_count: int | None = None
 
 
 class HealthResponse(BaseModel):

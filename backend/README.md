@@ -10,7 +10,7 @@ the new pipeline is unavailable.
 ## Architecture
 
 ```text
-Frontend → FastAPI → DetectionService → MVTECPipelineService
+Frontend → FastAPI → DetectionService → ActiveRuntimeService
                                   ├→ shared DINOv2 + classifier/router + exact kNN
                                   ├→ FileStorage (input/heatmap/overlay)
                                   └→ DetectionRepository → MongoDB history
@@ -71,7 +71,7 @@ MONGODB_COLLECTION=detections
 ```
 
 Indexes are ensured at startup (`prediction_id` unique, plus `created_at`,
-`category`, and `anomaly_score`). Without MongoDB the API starts in degraded
+`category`, `anomaly_score`, `dataset_id`, and `model_id`). Without MongoDB the API starts in degraded
 mode and history/persistence endpoints return 503. MongoDB stores metadata and
 paths only — images stay in `FileStorage`, no GridFS.
 
@@ -133,6 +133,25 @@ localization; unavailable/failed localization preserves the Exact-kNN result
 and returns no map URLs. Low-confidence category
 results are explicit unknown responses and are not saved as completed history.
 Legacy history records remain readable; fields they do not contain are null.
+
+The active category list comes from the initialized, strictly verified runtime
+manifest; `/api/categories` keeps the existing `{"categories": [...]}` shape
+and returns 503 when the mandatory model is unavailable. History category
+filters accept stored category names across model versions. Optional
+`dataset_id` and `model_id` filters distinguish records with matching category
+names from different sources. New records include verified decision-bundle
+identity, classifier mode, category-selection source, and available dataset
+fingerprint metadata. Localization identity is recorded as used only when a
+Raw PatchCore map was successfully produced. Legacy records remain readable
+with unknown provenance. Synthetic and unapproved generic bundles cannot be
+selected by application configuration; Task 2.7 does not implement model
+activation or a model registry.
+
+Single-category runtimes require application-owned trusted context and return
+an assigned category with unavailable classifier confidence. A client-supplied
+category hint is never trusted context. Binary-v2 and multiclass runtimes
+report their verified classifier mode and probability confidence. Exact-kNN
+remains the decision authority; Raw PatchCore is optional DEFECT localization.
 
 ## Feature bank requirement
 

@@ -20,6 +20,8 @@ INDEXES = [
     ("created_at", DESCENDING, {}),
     ("category", ASCENDING, {}),
     ("anomaly_score", ASCENDING, {}),
+    ("dataset_id", ASCENDING, {}),
+    ("model_id", ASCENDING, {}),
 ]
 
 PUBLIC_FIELDS = (
@@ -32,6 +34,18 @@ PUBLIC_FIELDS = (
     "decision_method",
     "threshold",
     "localization",
+    "predicted_category",
+    "assigned_category",
+    "category_source",
+    "dataset_id",
+    "dataset_fingerprint",
+    "dataset_fingerprint_scope",
+    "model_id",
+    "classifier_mode",
+    "decision_manifest_sha256",
+    "localization_manifest_sha256",
+    "configured_localization_manifest_sha256",
+    "localization_pair_compatible",
     "created_at",
     "result",
 )
@@ -77,6 +91,17 @@ def serialize_detection(document: dict[str, Any] | None) -> dict[str, Any] | Non
         "localization": localization,
         "created_at": created_at,
         "result": document.get("result") or {},
+        **{
+            key: document[key]
+            for key in (
+                "predicted_category", "assigned_category", "category_source",
+                "dataset_id", "dataset_fingerprint", "dataset_fingerprint_scope",
+                "model_id", "classifier_mode", "decision_manifest_sha256",
+                "localization_manifest_sha256", "configured_localization_manifest_sha256",
+                "localization_pair_compatible",
+            )
+            if key in document and isinstance(document[key], (str, bool))
+        },
     }
 
 
@@ -103,10 +128,16 @@ class DetectionRepository:
         category: str | None,
         min_score: float | None,
         max_score: float | None,
+        dataset_id: str | None = None,
+        model_id: str | None = None,
     ) -> dict[str, Any]:
         query: dict[str, Any] = {}
         if category is not None:
             query["category"] = category
+        if dataset_id is not None:
+            query["dataset_id"] = dataset_id
+        if model_id is not None:
+            query["model_id"] = model_id
         if min_score is not None or max_score is not None:
             score_range: dict[str, Any] = {}
             if min_score is not None:
@@ -121,9 +152,11 @@ class DetectionRepository:
         category: str | None = None,
         min_score: float | None = None,
         max_score: float | None = None,
+        dataset_id: str | None = None,
+        model_id: str | None = None,
     ) -> int:
         return self.collection.count_documents(
-            self._build_filter(category, min_score, max_score)
+            self._build_filter(category, min_score, max_score, dataset_id, model_id)
         )
 
     def list_detections(
@@ -134,6 +167,8 @@ class DetectionRepository:
         page: int = 1,
         page_size: int = 20,
         sort_order: str = "desc",
+        dataset_id: str | None = None,
+        model_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Newest-first page plus total count (``skip``/``limit`` in MongoDB)."""
         if page < 1:
@@ -141,7 +176,7 @@ class DetectionRepository:
         if page_size < 1:
             raise ValueError("page_size must be >= 1.")
         direction = DESCENDING if sort_order == "desc" else ASCENDING
-        query = self._build_filter(category, min_score, max_score)
+        query = self._build_filter(category, min_score, max_score, dataset_id, model_id)
         total = self.collection.count_documents(query)
         cursor = (
             self.collection.find(query)

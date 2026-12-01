@@ -67,18 +67,25 @@ The root `.env.example` is a safe starting reference. Copy it locally to
 allowlisted, single-line `KEY=value` format. They do not source/evaluate shell
 code, perform variable expansion, or log configured secrets.
 
-Effective precedence is:
+The backend and Windows wrappers use the same precedence:
 
 1. Values already present in the wrapper process environment.
 2. Values from the selected `.env` file for variables not already set.
-3. Wrapper defaults for unset script-managed settings.
+3. Documented safe defaults for unset settings.
 
 `INSPECTRA_ENV_FILE` selects a different file; relative paths are resolved
-from the repository root. Direct `uvicorn backend.main:app` does **not** load
-`.env`; direct launches must receive configuration through the process
-environment. The backend source keeps its existing defaults independently of
-the wrapper. The wrapper supplies loopback/candidate defaults without silently
-overwriting explicit environment values.
+from the repository root. An explicitly selected empty, missing, or unreadable
+file is an error. Duplicate keys and unknown keys are rejected. Direct
+`uvicorn backend.main:app` loads the same selected `.env` file and validates
+it before constructing the app. Environment-file values are literal: quotes
+may wrap a value, but shell expansion and execution are not supported. Invalid
+explicit values fail rather than falling back to defaults. Relative artifact,
+dataset, prediction, and bank paths are resolved from the repository root.
+
+Use `python -m backend.config` to print local effective-setting diagnostics.
+The report shows value sources and artifact-directory presence, redacts the
+MongoDB URI, and does not verify or authorize artifacts, initialize models, or
+connect to MongoDB.
 
 | Variable | Backend source default | Notes |
 |---|---|---|
@@ -86,7 +93,7 @@ overwriting explicit environment values.
 | `APP_PORT` | `8000` | Wrapper validates 1–65535. |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated origins; must include the actual browser origin. |
 | `MAX_UPLOAD_SIZE_MB` | `10` | Backend limit is this value × 1,048,576 bytes. |
-| `MVTEC_PIPELINE_ARTIFACT_DIR` | `<repo>/artifacts/production/mvtec_ad` | Wrapper defaults to the frozen versioned candidate; explicit value wins, missing path fails. |
+| `INSPECTRA_EXACT_KNN_ARTIFACT_DIR` | `<repo>/artifacts/production/mvtec_ad_candidate_20261126T153603Z` | Canonical Exact-kNN bundle directory. Relative paths use the repository root. `MVTEC_PIPELINE_ARTIFACT_DIR` remains a compatible legacy alias; conflicting values at equal precedence fail. |
 | `INSPECTRA_LOCALIZATION_METHOD` | `disabled` | `disabled` preserves the existing Exact-kNN visualization path; `raw_patchcore` enables optional PatchCore maps for DEFECT results. It never affects image decisions. |
 | `PATCHCORE_LOCALIZATION_ARTIFACT_DIR` | `<repo>/artifacts/production/patchcore_localization` | Raw PatchCore bundle directory. Missing/incompatible bundle degrades localization only; Exact-kNN remains available. |
 | `PREDICTIONS_DIR` | `<repo>/artifacts/predictions` | Local per-prediction files; Raw PatchCore successes retain a float32 score map. |

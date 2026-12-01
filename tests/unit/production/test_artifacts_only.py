@@ -26,6 +26,274 @@ from backend.services.mvtec_pipeline_service import MVTECPipelineService
 
 
 class ArtifactOnlyTests(unittest.TestCase):
+    def test_category_mapping_validation_is_dynamic_and_strict(self) -> None:
+        for count in (1, 2, 3, 15, 16):
+            mapping = {f"widget_{index:02d}": index for index in range(count)}
+            with self.subTest(count=count):
+                self.assertEqual(
+                    pipeline._validate_category_mapping(mapping), list(mapping)
+                )
+
+        for invalid in (
+            {},
+            {"alpha": 0, "beta": 0},
+            {"alpha": 0, "beta": 2},
+            {"alpha": True},
+            {"alpha": 0.0},
+            {"alpha": -1},
+            {"": 0},
+            {"../escape": 0},
+            {"a\\b": 0},
+            {"C:escape": 0},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                pipeline._validate_category_mapping(invalid)
+
+        persisted = {"zebra": 1, "apple": 0}
+        self.assertEqual(pipeline._validate_category_mapping(persisted), ["apple", "zebra"])
+        self.assertEqual(persisted, {"zebra": 1, "apple": 0})
+        self.assertEqual(
+            pipeline._mapping_from_category_inventory(["zebra", "apple"]),
+            {"apple": 0, "zebra": 1},
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            pipeline._mapping_from_category_inventory(["widget", "widget"])
+
+    def test_classifier_capability_is_separate_from_mapping_validity(self) -> None:
+        for count in (1, 2):
+            mapping = {f"widget_{index:02d}": index for index in range(count)}
+            self.assertEqual(len(pipeline._validate_category_mapping(mapping)), count)
+            with self.subTest(count=count), self.assertRaisesRegex(
+                ValueError, "artifact readiness and runtime deployment remain unsupported"
+            ):
+                pipeline._validate_production_classifier_categories(mapping)
+
+        for count in (3, 15, 16):
+            mapping = {f"widget_{index:02d}": index for index in range(count)}
+            with self.subTest(count=count):
+                self.assertEqual(
+                    pipeline._validate_production_classifier_categories(mapping),
+                    list(mapping),
+                )
+
+    def test_artifact_only_boundary_accepts_three_and_sixteen_until_encoder(self) -> None:
+        class EncoderReached(RuntimeError):
+            pass
+
+        for count in (1, 2, 3, 16):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw = root / "dataset"
+                processed = root / "processed"
+                for index in range(count):
+                    category = f"widget_{index:02d}"
+                    for split in ("train", "test", "ground_truth"):
+                        (raw / category / split).mkdir(parents=True)
+                        (processed / category / split).mkdir(parents=True)
+                    good = processed / category / "train" / "good"
+                    good.mkdir()
+                    for image_index in range(2):
+                        (good / f"{image_index}.png").write_bytes(b"fixture")
+
+                config = pipeline.ProductionConfig(
+                    dataset_root=raw,
+                    processed_root=processed,
+                    artifact_output_dir=root / "candidate",
+                    report_root=root / "reports",
+                    artifacts_only=True,
+                    torch_hub_dir=root / "torchhub",
+                )
+                with patch.object(
+                    pipeline, "SharedDINOv2", side_effect=EncoderReached
+                ) as encoder:
+                    if count in (1, 2):
+                        with self.assertRaisesRegex(ValueError, "artifact readiness and runtime deployment remain unsupported"):
+                            pipeline._run_artifacts_only(config)
+                        encoder.assert_not_called()
+                        self.assertFalse((root / "candidate").exists())
+                    else:
+                        with self.assertRaises(EncoderReached):
+                            pipeline._run_artifacts_only(config)
+                        encoder.assert_called_once()
+
+    def test_regular_build_boundary_checks_classifier_mode_before_preprocessing(self) -> None:
+        class PreprocessingReached(RuntimeError):
+            pass
+
+        for count in (1, 2, 3, 15, 16):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw = root / "dataset"
+                for index in range(count):
+                    category = f"widget_{index:02d}"
+                    for split in ("train", "test", "ground_truth"):
+                        (raw / category / split).mkdir(parents=True)
+                config = pipeline.ProductionConfig(
+                    dataset_root=raw,
+                    processed_root=root / "processed",
+                    artifact_root=root / "artifacts",
+                    report_root=root / "reports",
+                )
+                with patch.object(
+                    pipeline,
+                    "prepare_mvtec_dataset",
+                    side_effect=PreprocessingReached,
+                ) as prepare:
+                    if count in (1, 2):
+                        with self.assertRaisesRegex(ValueError, "artifact readiness and runtime deployment remain unsupported"):
+                            pipeline.run_production(config)
+                        prepare.assert_not_called()
+                        self.assertFalse((root / "artifacts").exists())
+                    else:
+                        with self.assertRaises(PreprocessingReached):
+                            pipeline.run_production(config)
+                        prepare.assert_called_once()
+
+    def test_finalize_boundary_rejects_unsupported_modes_before_artifact_loading(self) -> None:
+        for count in (1, 2, 3, 15, 16):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw = root / "dataset"
+                candidate = root / "candidate"
+                candidate.mkdir()
+                (candidate / "run_status.json").write_text(
+                    json.dumps({"status": "incomplete", "run_id": "fixture"}),
+                    encoding="utf-8",
+                )
+                (candidate / "classification_split.csv").touch()
+                rows = []
+                for index in range(count):
+                    category = f"widget_{index:02d}"
+                    for split in ("train", "test", "ground_truth"):
+                        (raw / category / split).mkdir(parents=True)
+                    rows.append(
+                        {
+                            "image_path": f"{category}/train/good/image.png",
+                            "category": category,
+                            "split": "train",
+                        }
+                    )
+                    rows.append(
+                        {
+                            "image_path": f"{category}/train/good/validation.png",
+                            "category": category,
+                            "split": "validation",
+                        }
+                    )
+                config = pipeline.ProductionConfig(
+                    dataset_root=raw,
+                    processed_root=root / "processed",
+                    artifact_output_dir=candidate,
+                    report_root=root / "reports",
+                    finalize_artifacts_only=True,
+                )
+                with patch.object(
+                    pipeline, "read_classification_manifest", return_value=rows
+                ):
+                    if count in (1, 2):
+                        with self.assertRaisesRegex(ValueError, "artifact readiness and runtime deployment remain unsupported"):
+                            pipeline._finalize_artifacts_only(config)
+                    else:
+                        with self.assertRaises(FileNotFoundError) as caught:
+                            pipeline._finalize_artifacts_only(config)
+                        self.assertIn("embedding_metadata.json", str(caught.exception))
+
+    def test_finalize_rejects_missing_dynamic_bank_and_threshold_coverage(self) -> None:
+        categories = ["widget_alpha", "widget_beta", "widget_gamma"]
+        mapping = {category: index for index, category in enumerate(categories)}
+        rows = [
+            {"image_path": f"{category}/train/good/train.png", "category": category, "split": "train"}
+            for category in categories
+        ] + [
+            {"image_path": f"{category}/train/good/validation.png", "category": category, "split": "validation"}
+            for category in categories
+        ]
+        encoder_metadata = {
+            "model_revision": DINOv2Config().model_revision,
+            "patch_feature_key": DINOv2Config().patch_feature_key,
+            "image_size": [256, 256],
+            "embedding_dimension": 768,
+        }
+
+        for failure in (
+            "missing_bank", "embedding_mapping", "image_thresholds", "pixel_thresholds"
+        ):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw = root / "dataset"
+                for category in categories:
+                    for split in ("train", "test", "ground_truth"):
+                        (raw / category / split).mkdir(parents=True)
+                candidate = root / "candidate"
+                candidate.mkdir()
+                (candidate / "run_status.json").write_text(
+                    json.dumps({"status": "incomplete", "run_id": "fixture"}),
+                    encoding="utf-8",
+                )
+                (candidate / "classification_split.csv").touch()
+                embeddings = candidate / "embeddings"
+                embeddings.mkdir()
+                saved_mapping = dict(mapping)
+                if failure == "embedding_mapping":
+                    saved_mapping[categories[0]], saved_mapping[categories[1]] = (
+                        saved_mapping[categories[1]], saved_mapping[categories[0]]
+                    )
+                (embeddings / "embedding_metadata.json").write_text(
+                    json.dumps({"encoder": encoder_metadata, "class_mapping": saved_mapping}),
+                    encoding="utf-8",
+                )
+                if failure != "missing_bank":
+                    bank_root = candidate / "feature_banks"
+                    for category in categories:
+                        bank_dir = bank_root / category
+                        bank_dir.mkdir(parents=True)
+                        train_paths = [row["image_path"] for row in rows if row["category"] == category and row["split"] == "train"]
+                        (bank_dir / "bank_metadata.json").write_text(
+                            json.dumps({"train_paths": train_paths}), encoding="utf-8"
+                        )
+                        (bank_dir / "feature_bank.pt").touch()
+                    thresholds = candidate / "thresholds" / "exact_first"
+                    thresholds.mkdir(parents=True)
+                    image_categories = categories if failure == "pixel_thresholds" else categories[:-1]
+                    pixel_categories = categories if failure == "image_thresholds" else categories[:-1]
+                    (thresholds / "image_thresholds.json").write_text(
+                        json.dumps({"threshold_type": "image_level", "categories": {c: {"threshold": 0.5} for c in image_categories}}),
+                        encoding="utf-8",
+                    )
+                    (thresholds / "pixel_thresholds.json").write_text(
+                        json.dumps({"threshold_type": "pixel_level", "categories": {c: {"threshold": 0.5} for c in pixel_categories}}),
+                        encoding="utf-8",
+                    )
+
+                config = pipeline.ProductionConfig(
+                    dataset_root=raw,
+                    processed_root=root / "processed",
+                    artifact_output_dir=candidate,
+                    report_root=root / "reports",
+                    finalize_artifacts_only=True,
+                )
+                with (
+                    patch.object(pipeline, "read_classification_manifest", return_value=rows),
+                    patch(
+                        "mvtec_system.classification.embeddings.load_compatible_embedding_artifacts",
+                        return_value={"validated": True},
+                    ),
+                    patch.object(
+                        pipeline, "resolve_category_bank",
+                        return_value=SimpleNamespace(status="compatible", reason="ok"),
+                    ),
+                    patch.object(pipeline, "load_feature_bank", return_value=torch.empty(0, 0)),
+                ):
+                    if failure == "missing_bank":
+                        with self.assertRaises(FileNotFoundError):
+                            pipeline._finalize_artifacts_only(config)
+                    elif failure == "embedding_mapping":
+                        with self.assertRaisesRegex(ValueError, "does not match the split manifest"):
+                            pipeline._finalize_artifacts_only(config)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "do not cover all categories"):
+                            pipeline._finalize_artifacts_only(config)
+
     def test_sequential_category_thresholds_match_existing_calibration(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

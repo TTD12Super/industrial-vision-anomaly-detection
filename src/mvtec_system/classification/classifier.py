@@ -34,12 +34,16 @@ def _validate_training_data(
         raise ValueError("Embedding and label shapes do not match.")
     if embeddings.shape[0] == 0 or not torch.isfinite(embeddings).all().item():
         raise ValueError("Training embeddings must be non-empty and finite.")
+    if labels.dtype != torch.int64:
+        raise ValueError("Training labels must use int64 class indexes.")
     expected_labels = set(class_mapping.values())
+    if not expected_labels or any(type(index) is not int for index in class_mapping.values()):
+        raise ValueError("Class mapping must contain valid integer indexes.")
+    if expected_labels != set(range(len(class_mapping))):
+        raise ValueError("Class mapping indexes must be contiguous from zero.")
     actual_labels = set(labels.tolist())
     if actual_labels != expected_labels:
         raise ValueError(f"Training labels do not match class mapping: {actual_labels}")
-    if labels.dtype != torch.int64:
-        labels = labels.long()
     return embeddings.float().cpu(), labels.cpu()
 
 
@@ -48,12 +52,18 @@ def fit_linear_classifier(
     class_mapping: dict[str, int],
     config: LinearClassifierConfig | None = None,
 ) -> dict[str, Any]:
-    """Fit multinomial logistic regression without changing the DINOv2 encoder."""
+    """Fit binary or multiclass LogisticRegression on frozen embeddings.
+
+    A one-category inventory is a selected-category operating policy, not a
+    one-class LogisticRegression problem; prepare it with the training API.
+    """
 
     config = config or LinearClassifierConfig()
     if config.C <= 0 or config.max_iter < 1:
         raise ValueError("C must be positive and max_iter must be at least one.")
     embeddings, labels = _validate_training_data(train_artifact, class_mapping)
+    if len(class_mapping) < 2:
+        raise ValueError("Single-category mode does not fit LogisticRegression.")
     model = LogisticRegression(
         C=config.C,
         max_iter=config.max_iter,
@@ -64,12 +74,17 @@ def fit_linear_classifier(
     classes = torch.from_numpy(model.classes_.astype(np.int64))
     if classes.tolist() != sorted(class_mapping.values()):
         raise ValueError(f"Classifier classes do not match mapping: {classes.tolist()}")
+    binary = len(class_mapping) == 2
     return {
-        "weights": torch.from_numpy(model.coef_).float(),
-        "bias": torch.from_numpy(model.intercept_).float(),
+        "classifier_mode": "binary_logistic_regression" if binary else "multiclass_logistic_regression",
+        "representation_version": 2 if binary else 1,
+        "weights": torch.from_numpy(model.coef_.copy()).double() if binary else torch.from_numpy(model.coef_).float(),
+        "bias": torch.from_numpy(model.intercept_.copy()).double() if binary else torch.from_numpy(model.intercept_).float(),
         "classes": classes,
         "feature_dimension": embeddings.shape[1],
         "class_count": len(class_mapping),
+        "coefficient_rows": int(model.coef_.shape[0]),
+        "probability_dimension": len(model.classes_),
         "n_iter": model.n_iter_.tolist(),
     }
 
@@ -78,15 +93,61 @@ def predict_linear_classifier(
     classifier: dict[str, Any],
     embeddings: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return logits and softmax probabilities for cached or new embeddings."""
+    """Return class-ordered logits and probabilities for a supported format."""
 
     weights = classifier.get("weights")
     bias = classifier.get("bias")
     if not isinstance(weights, torch.Tensor) or not isinstance(bias, torch.Tensor):
         raise ValueError("Classifier artifact is missing tensor weights or bias.")
-    if embeddings.ndim != 2 or embeddings.shape[1] != weights.shape[1]:
+    if not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 2:
+        raise ValueError("Embeddings must be a two-dimensional tensor.")
+    if not torch.isfinite(embeddings).all().item():
+        raise ValueError("Embeddings must contain only finite values.")
+    if weights.ndim != 2 or embeddings.shape[1] != weights.shape[1]:
         raise ValueError("Embedding dimension does not match classifier weights.")
+    if not torch.isfinite(weights).all().item() or not torch.isfinite(bias).all().item():
+        raise ValueError("Classifier weights and intercepts must be finite.")
+
+    mode = classifier.get("classifier_mode")
+    version = classifier.get("representation_version")
+    classes = classifier.get("classes")
+    if mode == "single_category":
+        raise ValueError("Single-category mode has no classifier probabilities.")
+    if mode == "binary_logistic_regression":
+        if version != 2 or weights.shape[0] != 1 or bias.shape != (1,):
+            raise ValueError("Binary classifier metadata or one-logit tensor shapes are incompatible.")
+        if not isinstance(classes, torch.Tensor) or classes.dtype != torch.int64 or classes.shape != (2,):
+            raise ValueError("Binary classifier requires an explicit two-class int64 order.")
+        if classes.tolist() != [0, 1]:
+            raise ValueError("Binary classifier class order must match the persisted contiguous mapping.")
+        if classifier.get("class_count") != 2 or classifier.get("coefficient_rows") != 1:
+            raise ValueError("Binary classifier class and coefficient metadata are inconsistent.")
+        x = embeddings.to(dtype=torch.float64, device="cpu")
+        weight64 = weights.to(dtype=torch.float64, device="cpu")
+        bias64 = bias.to(dtype=torch.float64, device="cpu")
+        positive_logit = x @ weight64.t() + bias64
+        logits = torch.cat((torch.zeros_like(positive_logit), positive_logit), dim=1)
+        if not torch.isfinite(logits).all().item():
+            raise ValueError("Binary classifier logits are non-finite.")
+        probabilities = torch.softmax(logits, dim=1)
+        return logits, probabilities
+
+    if mode not in (None, "multiclass_logistic_regression"):
+        raise ValueError(f"Unsupported classifier mode: {mode!r}.")
+    if mode is None and weights.shape[0] < 3:
+        raise ValueError("Ambiguous legacy binary/single-row classifier artifacts are not supported.")
+    if mode == "multiclass_logistic_regression" and version not in (None, 1):
+        raise ValueError("Multiclass classifier representation version is incompatible.")
+    if weights.shape[0] < 3 or bias.shape != (weights.shape[0],):
+        raise ValueError("Multiclass classifier weight and intercept shapes are incompatible.")
+    if isinstance(classes, torch.Tensor):
+        if classes.dtype != torch.int64 or classes.shape != (weights.shape[0],):
+            raise ValueError("Multiclass class-order metadata is incompatible with coefficient rows.")
+    elif mode is not None:
+        raise ValueError("New multiclass classifier requires explicit class-order metadata.")
     logits = embeddings.float().cpu() @ weights.float().t() + bias.float()
+    if not torch.isfinite(logits).all().item():
+        raise ValueError("Multiclass classifier logits are non-finite.")
     return logits, torch.softmax(logits, dim=1)
 
 
@@ -122,13 +183,20 @@ def save_linear_classifier(
             + "\n",
             encoding="utf-8",
         )
+    mode = classifier.get("classifier_mode", "multiclass_logistic_regression")
+    if mode not in {"binary_logistic_regression", "multiclass_logistic_regression"}:
+        raise ValueError("Only fitted binary/multiclass classifiers can be serialized here.")
     training_record = {
-        "artifact_version": "v1",
-        "classifier_type": "multinomial_logistic_regression",
+        "artifact_version": "v2" if mode == "binary_logistic_regression" else "v1",
+        "classifier_mode": mode,
+        "classifier_type": "binary_logistic_regression" if mode == "binary_logistic_regression" else "multinomial_logistic_regression",
         "encoder_frozen": True,
         "class_mapping": class_mapping,
+        "class_order": classifier["classes"].tolist(),
         "feature_dimension": classifier["feature_dimension"],
         "class_count": classifier["class_count"],
+        "coefficient_rows": classifier["coefficient_rows"],
+        "probability_dimension": classifier["probability_dimension"],
         "n_iter": classifier["n_iter"],
         "config": asdict(config),
         "embedding_artifact_version": embedding_metadata.get("artifact_version"),

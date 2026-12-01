@@ -1,14 +1,17 @@
-"""Category listing (single source of truth: Phase 1 config)."""
+"""Category listing from the active verified model manifest."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
 
+from ..dependencies import get_active_runtime_service
 from ..schemas.common import CategoriesResponse
 
 router = APIRouter(tags=["categories"])
 
 
 @router.get("/api/categories", response_model=CategoriesResponse, summary="List categories")
-def list_categories() -> CategoriesResponse:
-    from model.inference.config import CATEGORIES
-
-    return CategoriesResponse(categories=list(CATEGORIES))
+def list_categories(runtime=Depends(get_active_runtime_service)) -> CategoriesResponse:
+    status = runtime.status()
+    categories = runtime.categories
+    if status.get("ready") is not True or not categories:
+        raise HTTPException(status_code=503, detail="Active model categories are unavailable.")
+    return CategoriesResponse(categories=list(categories))

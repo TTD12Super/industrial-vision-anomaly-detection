@@ -52,6 +52,20 @@ class FakeEncoder:
 
 
 class PipelineTests(unittest.TestCase):
+    @staticmethod
+    def make_binary_classifier():
+        # Equivalent one-logit form of the old two-logit [x, y] fixture:
+        # softmax([x, y]) == softmax([0, y - x]).
+        return {
+            "weights": torch.tensor([[-1.0, 1.0]]),
+            "bias": torch.zeros(1),
+            "classifier_mode": "binary_logistic_regression",
+            "representation_version": 2,
+            "classes": torch.tensor([0, 1], dtype=torch.int64),
+            "class_count": 2,
+            "coefficient_rows": 1,
+        }
+
     def make_artifacts(self, root: Path):
         encoder = FakeEncoder()
         bank_directory = root / "bottle"
@@ -72,7 +86,7 @@ class PipelineTests(unittest.TestCase):
         return encoder
 
     def make_common_inputs(self):
-        classifier = {"weights": torch.eye(2), "bias": torch.zeros(2)}
+        classifier = self.make_binary_classifier()
         reference = {"embeddings": torch.tensor([[5.0, 0.0], [0.0, 5.0]])}
         mapping = {"bottle": 0, "cable": 1}
         calibration = {
@@ -243,7 +257,7 @@ class PipelineTests(unittest.TestCase):
             image_path = root / "input.png"
             Image.new("RGB", (256, 256), color=(255, 255, 255)).save(image_path)
             encoder = self.make_artifacts(root)
-            classifier = {"weights": torch.eye(2), "bias": torch.zeros(2)}
+            classifier = self.make_binary_classifier()
             reference = {"embeddings": torch.tensor([[0.0, 0.0], [0.0, 0.0]])}
             mapping = {"bottle": 0, "cable": 1}
             calibration = {

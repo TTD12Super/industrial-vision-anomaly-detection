@@ -16,8 +16,13 @@ from mvtec_system import resolve_category_bank, route_product, routing_decision
 class RouterTests(unittest.TestCase):
     def make_inputs(self):
         classifier = {
-            "weights": torch.eye(2),
-            "bias": torch.zeros(2),
+            "classifier_mode": "binary_logistic_regression",
+            "representation_version": 2,
+            "weights": torch.tensor([[-1.0, 1.0]], dtype=torch.float64),
+            "bias": torch.zeros(1, dtype=torch.float64),
+            "classes": torch.tensor([0, 1], dtype=torch.int64),
+            "class_count": 2,
+            "coefficient_rows": 1,
         }
         reference = {"embeddings": torch.tensor([[1.0, 0.0], [0.0, 1.0]])}
         mapping = {"bottle": 0, "cable": 1}

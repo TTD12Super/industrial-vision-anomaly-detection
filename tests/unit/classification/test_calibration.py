@@ -20,8 +20,17 @@ from mvtec_system import (
 class CalibrationTests(unittest.TestCase):
     def make_inputs(self):
         classifier = {
-            "weights": torch.eye(2),
-            "bias": torch.zeros(2),
+            # Explicit Task 2.4 binary v2 representation: sklearn's single
+            # log-odds row for classes_[1], interpreted against class 0.
+            "classifier_mode": "binary_logistic_regression",
+            "representation_version": 2,
+            # Equivalent to the former two-logit eye(2) fixture after
+            # subtracting class-0 logit from both binary logits.
+            "weights": torch.tensor([[-1.0, 1.0]], dtype=torch.float64),
+            "bias": torch.zeros(1, dtype=torch.float64),
+            "classes": torch.tensor([0, 1], dtype=torch.int64),
+            "class_count": 2,
+            "coefficient_rows": 1,
         }
         reference = {
             "embeddings": torch.tensor([[1.0, 0.0], [0.0, 1.0]]),

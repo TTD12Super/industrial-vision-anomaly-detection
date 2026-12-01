@@ -24,18 +24,24 @@ load_safe_env() {
     file=$1
     [ -f "$file" ] || return 0
     line_number=0
+    seen_keys=' '
     cr=$(printf '\r')
     while IFS= read -r line || [ -n "$line" ]; do
         line_number=$((line_number + 1))
         case "$line" in *"$cr") line=${line%"$cr"} ;; esac
+        if [ "$line_number" -eq 1 ]; then bom=$(printf '\357\273\277'); case "$line" in "$bom"*) line=${line#"$bom"} ;; esac; fi
         trimmed=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         case "$trimmed" in ''|'#'*) continue ;; esac
         case "$trimmed" in *=*) name=${trimmed%%=*}; value=${trimmed#*=} ;; *) fail ".env line $line_number is invalid; use KEY=value (shell commands are not supported)" ;; esac
         name=$(printf '%s' "$name" | sed 's/[[:space:]]*$//')
         case "$name" in
-            APP_HOST|APP_PORT|CORS_ORIGINS|MAX_UPLOAD_SIZE_MB|MVTEC_PIPELINE_ARTIFACT_DIR|INSPECTRA_LOCALIZATION_METHOD|PATCHCORE_LOCALIZATION_ARTIFACT_DIR|PREDICTIONS_DIR|MONGODB_URI|MONGODB_DATABASE|MONGODB_COLLECTION|MONGODB_TIMEOUT_MS|INSPECTRA_PYTHON|INSPECTRA_FRONTEND_HOST|INSPECTRA_FRONTEND_PORT) ;;
+            APP_HOST|APP_PORT|CORS_ORIGINS|MAX_UPLOAD_SIZE_MB|BANK_DIR|INSPECTRA_EXACT_KNN_ARTIFACT_DIR|MVTEC_PIPELINE_ARTIFACT_DIR|INSPECTRA_LOCALIZATION_METHOD|PATCHCORE_LOCALIZATION_ARTIFACT_DIR|PREDICTIONS_DIR|MONGODB_URI|MONGODB_DATABASE|MONGODB_COLLECTION|MONGODB_TIMEOUT_MS|INSPECTRA_PYTHON|INSPECTRA_FRONTEND_HOST|INSPECTRA_FRONTEND_PORT) ;;
             *) fail ".env line $line_number uses unsupported key '$name'" ;;
         esac
+        case "$seen_keys" in *" $name "*) fail ".env key '$name' is declared more than once." ;; esac
+        seen_keys="$seen_keys$name "
+        if [ "$name" = INSPECTRA_EXACT_KNN_ARTIFACT_DIR ] && env_is_set MVTEC_PIPELINE_ARTIFACT_DIR; then continue; fi
+        if [ "$name" = MVTEC_PIPELINE_ARTIFACT_DIR ] && env_is_set INSPECTRA_EXACT_KNN_ARTIFACT_DIR; then continue; fi
         if env_is_set "$name"; then continue; fi
         value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         first=$(printf '%s' "$value" | cut -c1)
@@ -51,8 +57,16 @@ load_safe_env() {
     done < "$file"
 }
 
-env_file=${INSPECTRA_ENV_FILE:-"$REPO_ROOT/.env"}
+if env_is_set INSPECTRA_ENV_FILE; then
+    env_file=$INSPECTRA_ENV_FILE
+    [ -n "$env_file" ] || fail 'INSPECTRA_ENV_FILE is explicitly set but empty.'
+    explicit_env_file=1
+else
+    env_file="$REPO_ROOT/.env"
+    explicit_env_file=0
+fi
 case "$env_file" in /*) ;; *) env_file="$REPO_ROOT/$env_file" ;; esac
+if [ "$explicit_env_file" -eq 1 ] && [ ! -f "$env_file" ]; then fail 'The explicitly selected environment file is missing or unreadable.'; fi
 load_safe_env "$env_file"
 
 python_override=${INSPECTRA_PYTHON:-}
@@ -89,16 +103,22 @@ case "$APP_PORT" in ''|*[!0-9]*) fail 'APP_PORT must be an integer from 1 to 655
 [ "$APP_PORT" -ge 1 ] 2>/dev/null && [ "$APP_PORT" -le 65535 ] 2>/dev/null || fail 'APP_PORT must be an integer from 1 to 65535.'
 export APP_HOST APP_PORT
 
-if [ "${MVTEC_PIPELINE_ARTIFACT_DIR+x}" = x ]; then
-    [ -n "$MVTEC_PIPELINE_ARTIFACT_DIR" ] || fail 'MVTEC_PIPELINE_ARTIFACT_DIR is set but empty.'
-    artifact_dir=$MVTEC_PIPELINE_ARTIFACT_DIR
+canonical_set=0; legacy_set=0
+if env_is_set INSPECTRA_EXACT_KNN_ARTIFACT_DIR; then canonical_set=1; canonical_artifact=$INSPECTRA_EXACT_KNN_ARTIFACT_DIR; [ -n "$canonical_artifact" ] || fail 'INSPECTRA_EXACT_KNN_ARTIFACT_DIR is set but empty.'; fi
+if env_is_set MVTEC_PIPELINE_ARTIFACT_DIR; then legacy_set=1; legacy_artifact=$MVTEC_PIPELINE_ARTIFACT_DIR; [ -n "$legacy_artifact" ] || fail 'MVTEC_PIPELINE_ARTIFACT_DIR is set but empty.'; fi
+if [ "$canonical_set" -eq 1 ] && [ "$legacy_set" -eq 1 ] && [ "$canonical_artifact" != "$legacy_artifact" ]; then fail 'INSPECTRA_EXACT_KNN_ARTIFACT_DIR conflicts with MVTEC_PIPELINE_ARTIFACT_DIR.'; fi
+if [ "$canonical_set" -eq 1 ]; then
+    artifact_dir=$canonical_artifact
+elif [ "$legacy_set" -eq 1 ]; then
+    artifact_dir=$legacy_artifact
 else
     artifact_dir=$DEFAULT_ARTIFACT_DIR
 fi
 case "$artifact_dir" in /*) ;; *) artifact_dir="$REPO_ROOT/$artifact_dir" ;; esac
 artifact_dir=$(CDPATH= cd "$artifact_dir" 2>/dev/null && pwd) || fail "Configured artifact directory is missing: $artifact_dir. Set MVTEC_PIPELINE_ARTIFACT_DIR explicitly; no fallback is attempted."
+INSPECTRA_EXACT_KNN_ARTIFACT_DIR=$artifact_dir
 MVTEC_PIPELINE_ARTIFACT_DIR=$artifact_dir
-export MVTEC_PIPELINE_ARTIFACT_DIR
+export INSPECTRA_EXACT_KNN_ARTIFACT_DIR MVTEC_PIPELINE_ARTIFACT_DIR
 
 if [ "${INSPECTRA_LOCALIZATION_METHOD+x}" = x ]; then
     [ -n "$INSPECTRA_LOCALIZATION_METHOD" ] || fail 'INSPECTRA_LOCALIZATION_METHOD is set but empty.'
@@ -117,6 +137,7 @@ export PATCHCORE_LOCALIZATION_ARTIFACT_DIR
 
 if [ "$FULL_VERIFY" -eq 1 ]; then mode=--full; else mode=--preflight; fi
 cd "$REPO_ROOT"
+"$python_bin" -m backend.config || fail 'Backend configuration validation failed.'
 set +e
 "$python_bin" "$REPO_ROOT/scripts/verify_production_artifacts.py" --artifact-dir "$artifact_dir" "$mode" --check-dinov2-cache
 verify_code=$?

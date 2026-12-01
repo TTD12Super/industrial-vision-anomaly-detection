@@ -26,6 +26,19 @@ class LocalizationMetadata(BaseModel):
     failure_code: str | None = None
 
 
+class DetectionProvenance(BaseModel):
+    dataset_id: str | None = None
+    dataset_fingerprint: str | None = None
+    dataset_fingerprint_scope: str | None = None
+    model_id: str | None = None
+    classifier_mode: str | None = None
+    category_source: str | None = None
+    decision_manifest_sha256: str | None = None
+    localization_manifest_sha256: str | None = None
+    configured_localization_manifest_sha256: str | None = None
+    localization_pair_compatible: bool | None = None
+
+
 class DetectionResponse(BaseModel):
     status: Literal["completed"] = "completed"
     prediction_id: str = Field(description="Unique ID of this detection.")
@@ -40,6 +53,18 @@ class DetectionResponse(BaseModel):
     processing_time_ms: int = Field(description="End-to-end request processing time.")
     result: DetectionLinks
     localization: LocalizationMetadata | None = None
+    predicted_category: str | None = None
+    assigned_category: str | None = None
+    category_source: str | None = None
+    classifier_mode: str | None = None
+    dataset_id: str | None = None
+    dataset_fingerprint: str | None = None
+    dataset_fingerprint_scope: str | None = None
+    model_id: str | None = None
+    decision_manifest_sha256: str | None = None
+    localization_manifest_sha256: str | None = None
+    configured_localization_manifest_sha256: str | None = None
+    localization_pair_compatible: bool | None = None
 
 
 class UnknownDetectionResponse(BaseModel):
@@ -50,6 +75,15 @@ class UnknownDetectionResponse(BaseModel):
     reason: str
     processing_time_ms: int
     localization: LocalizationMetadata | None = None
+    assigned_category: str | None = None
+    category_source: str | None = None
+    classifier_mode: str | None = None
+    dataset_id: str | None = None
+    dataset_fingerprint: str | None = None
+    dataset_fingerprint_scope: str | None = None
+    model_id: str | None = None
+    decision_manifest_sha256: str | None = None
+    localization_manifest_sha256: str | None = None
 
 
 class DetectionSummary(BaseModel):
@@ -64,6 +98,18 @@ class DetectionSummary(BaseModel):
     localization: LocalizationMetadata | None = None
     created_at: str = Field(description="ISO-8601 creation timestamp (UTC).")
     result: DetectionLinks
+    predicted_category: str | None = None
+    assigned_category: str | None = None
+    category_source: str | None = None
+    classifier_mode: str | None = None
+    dataset_id: str | None = None
+    dataset_fingerprint: str | None = None
+    dataset_fingerprint_scope: str | None = None
+    model_id: str | None = None
+    decision_manifest_sha256: str | None = None
+    localization_manifest_sha256: str | None = None
+    configured_localization_manifest_sha256: str | None = None
+    localization_pair_compatible: bool | None = None
 
 
 class DetectionDetail(DetectionSummary):

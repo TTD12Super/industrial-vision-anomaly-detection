@@ -52,6 +52,54 @@ class RouteResult:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class SelectedCategoryInspectionResult:
+    """Internal single-category policy requiring trusted station context."""
+
+    status: str
+    assigned_category: str | None
+    predicted_category: None
+    classification_enabled: bool
+    confidence: None
+    probability_available: bool
+    automatic_routing_supported: bool
+    requires_trusted_context: bool
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def route_selected_category_inspection(
+    class_mapping: dict[str, int],
+    intended_category: str | None = None,
+) -> SelectedCategoryInspectionResult:
+    """Assign a one-category station only when trusted context names it.
+
+    This is a Task 2.4 internal contract, not an automatically routable model
+    and not a replacement for the legacy router behavior used by old artifacts.
+    """
+
+    inverse = _inverse_mapping(class_mapping)
+    if len(inverse) != 1:
+        raise ValueError("Selected-category inspection requires exactly one mapped category.")
+    category = next(iter(inverse.values()))
+    if intended_category is None:
+        return SelectedCategoryInspectionResult(
+            "trusted_context_required", None, None, False, None, False, False, True,
+            "Automatic product routing is unsupported in single-category mode.",
+        )
+    if intended_category != category:
+        return SelectedCategoryInspectionResult(
+            "trusted_context_mismatch", None, None, False, None, False, False, True,
+            "Trusted intended category does not match the configured inspection station.",
+        )
+    return SelectedCategoryInspectionResult(
+        "selected_category_assigned", category, None, False, None, False, False, True,
+        "Category assignment came from trusted inspection context; no classifier prediction was made.",
+    )
+
+
 def _classification_confidence_threshold(
     calibration: dict[str, Any],
     override: float | None,
@@ -126,8 +174,12 @@ def routing_decision(
 
 
 def _inverse_mapping(class_mapping: dict[str, int]) -> dict[int, str]:
+    if not isinstance(class_mapping, dict) or not class_mapping:
+        raise ValueError("Class mapping must be a non-empty object.")
+    if any(type(index) is not int or index < 0 for index in class_mapping.values()):
+        raise ValueError("Class mapping indexes must be non-negative integers.")
     inverse = {index: category for category, index in class_mapping.items()}
-    if sorted(inverse) != list(range(len(inverse))):
+    if len(inverse) != len(class_mapping) or sorted(inverse) != list(range(len(inverse))):
         raise ValueError("Class mapping indices must be contiguous from zero.")
     return inverse
 

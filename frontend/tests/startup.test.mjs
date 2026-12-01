@@ -12,8 +12,10 @@ test("mobile close button is hidden except in the open mobile sidebar", async ()
 test("dashboard initializes with readable degraded UI when initial API requests fail", async () => {
   const app = { innerHTML: "" };
   const predictionId = "a12bc34d-5678-4abc-9def-0123456789ab";
-  const detection = { prediction_id: predictionId, category: "wood", anomaly_score: 0.42, processing_time_ms: 18, created_at: "2026-10-31T00:00:00Z", result: { input_url: "/input", heatmap_url: "/heatmap", overlay_url: "/overlay" } };
+  const detection = { prediction_id: predictionId, category: "archived_custom_part", model_id: "model-archive-a", dataset_id: "dataset-archive", anomaly_score: 0.42, processing_time_ms: 18, created_at: "2026-10-31T00:00:00Z", result: { input_url: "/input", heatmap_url: "/heatmap", overlay_url: "/overlay" } };
+  const sameCategoryOtherModel = { ...detection, prediction_id: "a12bc34d-5678-4abc-9def-0123456789ac", model_id: "model-archive-b" };
   let listRequests = 0, categoryRequests = 0, healthResponse = null;
+  const historyUrls = [];
   const nodes = new Map();
   const listeners = new Map();
   const windowListeners = new Map();
@@ -44,8 +46,9 @@ test("dashboard initializes with readable degraded UI when initial API requests 
     const path = String(url);
     if (path.endsWith("/api/health")) { if (!healthResponse) throw new Error("mock backend unavailable"); return healthResponse; }
     if (path.includes("/api/detections?")) {
+      historyUrls.push(path);
       listRequests++;
-      return reply(listRequests === 1 ? { items: null, total: 0 } : { items: [detection], total: 1, page: 1, page_size: 10 });
+      return reply(listRequests === 1 ? { items: null, total: 0 } : { items: [detection, sameCategoryOtherModel], total: 2, page: 1, page_size: 10 });
     }
     if (path.endsWith("/api/categories")) {
       categoryRequests++;
@@ -61,7 +64,8 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   assert.match(app.innerHTML, /class="app-shell"/);
   assert.match(app.innerHTML, /class="api-indicator[^\"]*" role="status" aria-live="polite" aria-atomic="true"/);
   assert.doesNotMatch(app.innerHTML, /Loading inspection workspace/);
-  assert.match(node("#dashboard-stats").innerHTML, /Fallback catalog/);
+  assert.match(node("#dashboard-stats").innerHTML, /Category inventory unavailable/);
+  assert.doesNotMatch(node("#dashboard-stats").innerHTML, /Fallback catalog|bottle|zipper/);
   assert.doesNotMatch(node("#dashboard-stats").innerHTML, /stat-mark|mark-green/);
   assert.match(node("#dashboard-history").innerHTML, /unexpected response/);
   assert.match(node("#page-content").innerHTML, /Readiness is reported by the System Status health check/);
@@ -132,8 +136,25 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   await new Promise(resolve => setTimeout(resolve, 20));
   const historyMarkup = node("#history-content").innerHTML;
   assert.match(historyMarkup, /A12BC34D/);
+  assert.match(historyMarkup, /Archived Custom Part/);
+  assert.match(historyMarkup, /model-archive-a/);
+  assert.match(historyMarkup, /model-archive-b/);
+  assert.doesNotMatch(historyMarkup, /Category unavailable/);
   assert.doesNotMatch(historyMarkup, new RegExp(`<small>${predictionId}</small>`));
   assert.match(historyMarkup, new RegExp(`data-id="${predictionId}"`));
+  node("#filter-category").value = "historic & custom part";
+  node("#filter-dataset").value = "dataset / archive";
+  node("#filter-model").value = "model?version=old";
+  await listeners.get("submit")[0]({ target: { id: "history-filters" }, preventDefault() {} });
+  const submittedFilters = new URL(historyUrls.at(-1)).searchParams;
+  assert.equal(submittedFilters.get("category"), "historic & custom part");
+  assert.equal(submittedFilters.get("dataset_id"), "dataset / archive");
+  assert.equal(submittedFilters.get("model_id"), "model?version=old");
+  await listeners.get("click")[0]({ target: clickTarget({ dataset: { action: "clear-history-filters" } }) });
+  const clearedFilters = new URL(historyUrls.at(-1)).searchParams;
+  assert.equal(clearedFilters.has("category"), false);
+  assert.equal(clearedFilters.has("dataset_id"), false);
+  assert.equal(clearedFilters.has("model_id"), false);
 
   const viewButton = { dataset: { action: "view-detection", id: predictionId } };
   await listeners.get("click")[0]({ target: clickTarget(viewButton) });
@@ -143,8 +164,9 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   windowListeners.get("hashchange")();
   await new Promise(resolve => setTimeout(resolve, 20));
   const categoriesMarkup = node("#category-grid").innerHTML;
+  assert.match(node("#category-count").textContent, /2 active categories/);
   assert.match(categoriesMarkup, /<h3>Wood<\/h3>/);
-  assert.match(categoriesMarkup, /href="#\/inspect" data-category="wood"/);
+  assert.match(categoriesMarkup, /href="#\/inspect" class="category-link"/);
   assert.doesNotMatch(categoriesMarkup, /category-tone-|MVTec AD · 01|Category entry from/);
 
   const categoryLink = { dataset: { category: "wood" } };
@@ -163,15 +185,21 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   assert.match(node("#page-content").innerHTML, /MODEL INFORMATION/);
   assert.match(node("#page-content").innerHTML, /Readiness reflects the production artifact set/);
   assert.match(node("#status-grid").innerHTML, /Service is online/);
+  assert.match(node("#status-grid").innerHTML, /HTTP 200/);
   assert.match(node("#status-grid").innerHTML, /Database connected/);
   assert.match(node("#page-content").innerHTML, /id="api-config-form"[\s\S]*Save address/);
+
+  healthResponse = reply({ status: "ok", service: "Inspectra API", database: "disconnected", ai: { status: "ready", ready: true, message: "pipeline ready", categories: ["wood", "cable"] } });
+  await listeners.get("click")[0]({ target: clickTarget({ dataset: { action: "refresh-status" } }) });
+  assert.match(node("#status-grid").innerHTML, /HTTP 200/);
+  assert.match(node("#status-grid").innerHTML, /Degraded mode/);
 
   healthResponse = reply({ status: "degraded", service: "Inspectra API", database: "disconnected", ai: { status: "not_ready", ready: false, message: "pipeline artifacts missing", categories: [] } }, 503);
   await listeners.get("click")[0]({ target: clickTarget({ dataset: { action: "refresh-status" } }) });
   assert.match(node("#status-grid").innerHTML, /Degraded/);
   assert.match(node("#status-grid").innerHTML, /Database connected|Degraded mode/);
   assert.match(node("#status-grid").innerHTML, /Disconnected/);
-  assert.match(node("#status-grid").innerHTML, /Pipeline not ready/);
+  assert.match(node("#status-grid").innerHTML, /Decision runtime unavailable/);
 
   healthResponse = null;
   await listeners.get("click")[0]({ target: clickTarget({ dataset: { action: "refresh-status" } }) });

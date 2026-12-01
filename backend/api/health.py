@@ -1,4 +1,4 @@
-"""Health probe: backend liveness plus MongoDB status (never touches AI)."""
+"""Health and readiness probe for database, mandatory AI, and localization."""
 
 from fastapi import APIRouter, Depends, Response
 

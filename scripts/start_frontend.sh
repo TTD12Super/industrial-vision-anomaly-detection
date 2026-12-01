@@ -8,13 +8,17 @@ for arg in "$@"; do case "$arg" in --check-only) CHECK_ONLY=1 ;; *) printf '%s\n
 fail() { printf '%s\n' "Frontend startup failed: $1" >&2; exit 1; }
 env_is_set() { printenv "$1" >/dev/null 2>&1; }
 load_safe_env() {
-    file=$1; [ -f "$file" ] || return 0; line_number=0; cr=$(printf '\r')
+    file=$1; [ -f "$file" ] || return 0; line_number=0; cr=$(printf '\r'); seen_keys=' '
     while IFS= read -r line || [ -n "$line" ]; do
         line_number=$((line_number+1)); case "$line" in *"$cr") line=${line%"$cr"} ;; esac
+        if [ "$line_number" -eq 1 ]; then bom=$(printf '\357\273\277'); case "$line" in "$bom"*) line=${line#"$bom"} ;; esac; fi
         trimmed=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); case "$trimmed" in ''|'#'*) continue ;; esac
         case "$trimmed" in *=*) name=${trimmed%%=*}; value=${trimmed#*=} ;; *) fail ".env line $line_number is invalid; use KEY=value (shell commands are not supported)" ;; esac
         name=$(printf '%s' "$name" | sed 's/[[:space:]]*$//')
-        case "$name" in APP_HOST|APP_PORT|CORS_ORIGINS|MAX_UPLOAD_SIZE_MB|MVTEC_PIPELINE_ARTIFACT_DIR|INSPECTRA_LOCALIZATION_METHOD|PATCHCORE_LOCALIZATION_ARTIFACT_DIR|PREDICTIONS_DIR|MONGODB_URI|MONGODB_DATABASE|MONGODB_COLLECTION|MONGODB_TIMEOUT_MS|INSPECTRA_PYTHON|INSPECTRA_FRONTEND_HOST|INSPECTRA_FRONTEND_PORT) ;; *) fail ".env line $line_number uses unsupported key '$name'" ;; esac
+        case "$name" in APP_HOST|APP_PORT|CORS_ORIGINS|MAX_UPLOAD_SIZE_MB|BANK_DIR|INSPECTRA_EXACT_KNN_ARTIFACT_DIR|MVTEC_PIPELINE_ARTIFACT_DIR|INSPECTRA_LOCALIZATION_METHOD|PATCHCORE_LOCALIZATION_ARTIFACT_DIR|PREDICTIONS_DIR|MONGODB_URI|MONGODB_DATABASE|MONGODB_COLLECTION|MONGODB_TIMEOUT_MS|INSPECTRA_PYTHON|INSPECTRA_FRONTEND_HOST|INSPECTRA_FRONTEND_PORT) ;; *) fail ".env line $line_number uses unsupported key '$name'" ;; esac
+        case "$seen_keys" in *" $name "*) fail ".env key '$name' is declared more than once." ;; esac; seen_keys="$seen_keys$name "
+        if [ "$name" = INSPECTRA_EXACT_KNN_ARTIFACT_DIR ] && env_is_set MVTEC_PIPELINE_ARTIFACT_DIR; then continue; fi
+        if [ "$name" = MVTEC_PIPELINE_ARTIFACT_DIR ] && env_is_set INSPECTRA_EXACT_KNN_ARTIFACT_DIR; then continue; fi
         if env_is_set "$name"; then continue; fi
         value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); first=$(printf '%s' "$value" | cut -c1); last=$(printf '%s' "$value" | rev | cut -c1)
         if [ "$first" = '"' ] && [ "$last" = '"' ] && [ "${#value}" -ge 2 ]; then value=${value#\"}; value=${value%\"}
@@ -24,7 +28,8 @@ load_safe_env() {
         export "$name=$value"
     done < "$file"
 }
-env_file=${INSPECTRA_ENV_FILE:-"$REPO_ROOT/.env"}; case "$env_file" in /*) ;; *) env_file="$REPO_ROOT/$env_file" ;; esac; load_safe_env "$env_file"
+if env_is_set INSPECTRA_ENV_FILE; then env_file=$INSPECTRA_ENV_FILE; [ -n "$env_file" ] || fail 'INSPECTRA_ENV_FILE is explicitly set but empty.'; explicit_env_file=1; else env_file="$REPO_ROOT/.env"; explicit_env_file=0; fi
+case "$env_file" in /*) ;; *) env_file="$REPO_ROOT/$env_file" ;; esac; if [ "$explicit_env_file" -eq 1 ] && [ ! -f "$env_file" ]; then fail 'The explicitly selected environment file is missing or unreadable.'; fi; load_safe_env "$env_file"
 python_override=${INSPECTRA_PYTHON:-}; python_bin=
 if [ -n "$python_override" ]; then
     python_bin=$(command -v "$python_override" 2>/dev/null || true); [ -n "$python_bin" ] || fail 'INSPECTRA_PYTHON does not resolve to an executable.'

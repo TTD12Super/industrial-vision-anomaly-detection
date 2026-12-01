@@ -50,6 +50,9 @@ def calibrate_open_set_thresholds(
 ) -> dict[str, Any]:
     """Choose confidence and distance thresholds from known validation images."""
 
+    if classifier.get("classifier_mode") == "single_category":
+        raise ValueError("Single-category mode has no classifier probabilities to calibrate.")
+
     if not 0.0 < target_acceptance_rate <= 1.0:
         raise ValueError("target_acceptance_rate must be in the interval (0, 1].")
     if not 0.0 <= classification_confidence_threshold <= 1.0:

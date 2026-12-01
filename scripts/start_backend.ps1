@@ -9,8 +9,8 @@ $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $srcPath = Join-Path $repoRoot 'src'
 $candidateDefault = Join-Path $repoRoot 'artifacts/production/mvtec_ad_candidate_20261126T153603Z'
 $allowedEnvKeys = @(
-    'APP_HOST', 'APP_PORT', 'CORS_ORIGINS', 'MAX_UPLOAD_SIZE_MB',
-    'MVTEC_PIPELINE_ARTIFACT_DIR', 'INSPECTRA_LOCALIZATION_METHOD',
+    'APP_HOST', 'APP_PORT', 'CORS_ORIGINS', 'MAX_UPLOAD_SIZE_MB', 'BANK_DIR',
+    'INSPECTRA_EXACT_KNN_ARTIFACT_DIR', 'MVTEC_PIPELINE_ARTIFACT_DIR', 'INSPECTRA_LOCALIZATION_METHOD',
     'PATCHCORE_LOCALIZATION_ARTIFACT_DIR', 'PREDICTIONS_DIR', 'MONGODB_URI',
     'MONGODB_DATABASE', 'MONGODB_COLLECTION', 'MONGODB_TIMEOUT_MS',
     'INSPECTRA_PYTHON', 'INSPECTRA_FRONTEND_HOST', 'INSPECTRA_FRONTEND_PORT'
@@ -20,6 +20,7 @@ function Import-SafeEnvFile {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
     $lineNumber = 0
+    $seenKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $processEnv = [Environment]::GetEnvironmentVariables('Process')
     foreach ($line in Get-Content -LiteralPath $Path) {
         $lineNumber++
@@ -30,6 +31,9 @@ function Import-SafeEnvFile {
         }
         $name = $Matches[1]
         if ($name -notin $allowedEnvKeys) { throw "Unsupported .env key '$name' at line $lineNumber." }
+        if (-not $seenKeys.Add($name)) { throw "Duplicate .env key '$name' at line $lineNumber." }
+        if (($name -eq 'INSPECTRA_EXACT_KNN_ARTIFACT_DIR' -and $processEnv.Contains('MVTEC_PIPELINE_ARTIFACT_DIR')) -or
+            ($name -eq 'MVTEC_PIPELINE_ARTIFACT_DIR' -and $processEnv.Contains('INSPECTRA_EXACT_KNN_ARTIFACT_DIR'))) { continue }
         if ($processEnv.Contains($name)) { continue }
         $value = $Matches[2].Trim()
         if ($value.Length -ge 2 -and (($value.StartsWith('"') -and $value.EndsWith('"')) -or ($value.StartsWith("'") -and $value.EndsWith("'")))) {
@@ -59,9 +63,14 @@ function Test-PythonCandidate {
 }
 
 try {
+    $processEnv = [Environment]::GetEnvironmentVariables('Process')
     $envPath = [Environment]::GetEnvironmentVariable('INSPECTRA_ENV_FILE', 'Process')
-    if (-not $envPath) { $envPath = Join-Path $repoRoot '.env' }
+    $explicitEnvFile = $processEnv.Contains('INSPECTRA_ENV_FILE')
+    if ($explicitEnvFile -and -not $envPath) { throw 'INSPECTRA_ENV_FILE is explicitly set but empty.' }
+    if (-not $explicitEnvFile) { $envPath = Join-Path $repoRoot '.env' }
     elseif (-not [IO.Path]::IsPathRooted($envPath)) { $envPath = Join-Path $repoRoot $envPath }
+    if ($explicitEnvFile -and -not (Test-Path -LiteralPath $envPath -PathType Leaf)) { throw 'The explicitly selected environment file is missing or unreadable.' }
+    if (-not [IO.Path]::IsPathRooted($envPath)) { $envPath = Join-Path $repoRoot $envPath }
     Import-SafeEnvFile -Path $envPath
 
     $python = $null
@@ -103,14 +112,20 @@ try {
     $port = 0
     if (-not [int]::TryParse($env:APP_PORT, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { throw 'APP_PORT must be an integer from 1 to 65535.' }
 
-    $artifactSetting = [Environment]::GetEnvironmentVariable('MVTEC_PIPELINE_ARTIFACT_DIR', 'Process')
     $configuredEnvironment = [Environment]::GetEnvironmentVariables('Process')
-    if ($configuredEnvironment.Contains('MVTEC_PIPELINE_ARTIFACT_DIR') -and -not $artifactSetting) {
-        throw 'MVTEC_PIPELINE_ARTIFACT_DIR is set but empty.'
-    }
-    if (-not $artifactSetting) { $artifactSetting = $candidateDefault }
+    $canonicalArtifact = [Environment]::GetEnvironmentVariable('INSPECTRA_EXACT_KNN_ARTIFACT_DIR', 'Process')
+    $legacyArtifact = [Environment]::GetEnvironmentVariable('MVTEC_PIPELINE_ARTIFACT_DIR', 'Process')
+    $canonicalSet = $configuredEnvironment.Contains('INSPECTRA_EXACT_KNN_ARTIFACT_DIR')
+    $legacySet = $configuredEnvironment.Contains('MVTEC_PIPELINE_ARTIFACT_DIR')
+    if ($canonicalSet -and -not $canonicalArtifact) { throw 'INSPECTRA_EXACT_KNN_ARTIFACT_DIR is set but empty.' }
+    if ($legacySet -and -not $legacyArtifact) { throw 'MVTEC_PIPELINE_ARTIFACT_DIR is set but empty.' }
+    if ($canonicalSet -and $legacySet -and $canonicalArtifact -ne $legacyArtifact) { throw 'INSPECTRA_EXACT_KNN_ARTIFACT_DIR conflicts with MVTEC_PIPELINE_ARTIFACT_DIR.' }
+    if ($canonicalSet) { $artifactSetting = $canonicalArtifact }
+    elseif ($legacySet) { $artifactSetting = $legacyArtifact }
+    else { $artifactSetting = $candidateDefault }
     if (-not [IO.Path]::IsPathRooted($artifactSetting)) { $artifactSetting = Join-Path $repoRoot $artifactSetting }
     $artifactSetting = [IO.Path]::GetFullPath($artifactSetting)
+    $env:INSPECTRA_EXACT_KNN_ARTIFACT_DIR = $artifactSetting
     $env:MVTEC_PIPELINE_ARTIFACT_DIR = $artifactSetting
 
     $localizationMethod = [Environment]::GetEnvironmentVariable('INSPECTRA_LOCALIZATION_METHOD', 'Process')
@@ -140,6 +155,11 @@ try {
     if ($FullVerify) { $verifyArgs = @($verifier, '--artifact-dir', $artifactSetting, '--full', '--check-dinov2-cache') }
     Push-Location -LiteralPath $repoRoot
     try {
+        $invokeArgs = @()
+        if ($python.PrefixArgs) { $invokeArgs += $python.PrefixArgs }
+        $configArgs = @($invokeArgs) + @('-m', 'backend.config')
+        & $python.Executable @configArgs
+        if ($LASTEXITCODE -ne 0) { throw 'Backend configuration validation failed.' }
         $invokeArgs = @()
         if ($python.PrefixArgs) { $invokeArgs += $python.PrefixArgs }
         $invokeArgs += $verifyArgs

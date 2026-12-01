@@ -25,9 +25,8 @@ from typing import Any
 
 import numpy as np
 
-from model.inference.config import validate_category
-
 from .detector_service import BankNotAvailableError, DetectorService
+from .active_runtime_service import ActiveRuntimeUnavailable
 from .mvtec_pipeline_service import PipelineNotReadyError
 from ..storage.file_storage import FileStorage, new_prediction_id
 from .localization_visualization import render_patchcore_visualizations
@@ -92,12 +91,18 @@ class DetectionService:
         max_bytes: int,
     ) -> dict:
         started = time.perf_counter()
-        if self.pipeline is None:
-            try:
-                validate_category(category or "")  # ValueError -> HTTP 400
-            except ValueError:
-                raise ValueError(f"Unsupported category: {category}") from None
         suffix = validate_upload(filename, content_type, len(data), max_bytes)
+        if self.pipeline is not None:
+            status_fn = getattr(self.pipeline, "status", None)
+            if callable(status_fn) and status_fn().get("ready") is not True:
+                raise ActiveRuntimeUnavailable("active inference runtime is not ready")
+        if self.pipeline is None:
+            supported = getattr(self.detectors, "available_categories", lambda: ())()
+        else:
+            supported = getattr(self.pipeline, "categories", None)
+        if category:
+            if supported is not None and category not in supported:
+                raise ValueError("Unsupported category for the selected inference service.")
 
         prediction_id = new_prediction_id()
         tmp_path: Path | None = None
@@ -132,7 +137,7 @@ class DetectionService:
                     detector = self.detectors.get_detector(category or "")
                     inference = detector.predict(str(input_path))
                     resolved_category = category or ""
-            except (BankNotAvailableError, PipelineNotReadyError):
+            except (BankNotAvailableError, PipelineNotReadyError, ActiveRuntimeUnavailable):
                 raise
             except (ValueError, FileNotFoundError) as exc:
                 raise ValueError("Invalid image data.") from exc
@@ -254,8 +259,21 @@ class DetectionService:
 
     @staticmethod
     def _pipeline_metadata(inference: dict[str, Any]) -> dict[str, Any]:
-        fields = ("classification_confidence", "decision", "threshold", "decision_method")
-        return {field: inference[field] for field in fields if field in inference}
+        fields = (
+            "classification_confidence", "decision", "threshold", "decision_method",
+            "predicted_category", "assigned_category", "category_source",
+        )
+        metadata = {field: inference[field] for field in fields if field in inference}
+        provenance = inference.get("provenance")
+        if isinstance(provenance, dict):
+            allowed = (
+                "dataset_id", "dataset_fingerprint", "dataset_fingerprint_scope",
+                "model_id", "classifier_mode", "category_source",
+                "decision_manifest_sha256", "localization_manifest_sha256",
+                "configured_localization_manifest_sha256", "localization_pair_compatible",
+            )
+            metadata.update({key: provenance[key] for key in allowed if key in provenance})
+        return metadata
 
     @staticmethod
     def _public_localization(value: dict[str, Any]) -> dict[str, Any]:

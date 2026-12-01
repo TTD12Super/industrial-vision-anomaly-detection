@@ -22,6 +22,7 @@ from backend.dependencies import (
     get_ai_status,
     get_optional_repository,
     get_storage,
+    get_active_runtime_service,
 )
 from backend.main import app
 from backend.services.detection_service import DetectionService
@@ -63,6 +64,16 @@ class MockDetectorService(DetectorService):
         return MockDetector()
 
 
+class MockActiveRuntime:
+    categories = [
+        "bottle", "cable", "capsule", "carpet", "grid", "hazelnut", "leather",
+        "metal_nut", "pill", "screw", "tile", "toothbrush", "transistor", "wood", "zipper",
+    ]
+
+    def status(self):
+        return {"ready": True, "deployment_authorized": True}
+
+
 class BackendTestCase(unittest.TestCase):
     """TestCase with an isolated app (tmp storage, fake history, overridable settings)."""
 
@@ -89,6 +100,7 @@ class BackendTestCase(unittest.TestCase):
         app.dependency_overrides[get_storage] = lambda: storage
         app.dependency_overrides[get_detector_service] = lambda: detectors
         app.dependency_overrides[get_detection_service] = lambda: service
+        app.dependency_overrides[get_active_runtime_service] = lambda: MockActiveRuntime()
         app.dependency_overrides[get_detection_repository] = lambda: self.repo
         app.dependency_overrides[get_optional_repository] = lambda: self.repo
         app.dependency_overrides[get_database_status] = lambda: db_status

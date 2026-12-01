@@ -52,10 +52,11 @@ class TestHistoryList(BackendTestCase):
         self.assertEqual(body["total"], 1)
         self.assertEqual(body["items"][0]["category"], "cable")
 
-    def test_invalid_category_filter_returns_400(self):
+    def test_unmatched_historical_category_filter_returns_empty_page(self):
         client, _, _ = self.make_client()
         response = client.get("/api/detections?category=phone")
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["total"], 0)
 
     def test_score_filter(self):
         client, _, _ = self.make_client()

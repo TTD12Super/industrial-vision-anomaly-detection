@@ -11,6 +11,17 @@ capsule, carpet, grid, hazelnut, leather, metal_nut, pill, screw, tile,
 toothbrush, transistor, wood, and zipper. The label order is alphabetical and
 maps to class indices 0–14 in `classifier/class_mapping.json`.
 
+This describes the published frozen candidate, not a general category-count
+limit in the production runner. The runner validates a non-empty, safe category
+mapping with unique contiguous indexes and derives per-category requirements
+from that mapping. The current Logistic Regression production contract supports
+three or more categories; one-category routing and binary-classifier inference
+remain explicitly unsupported until Task 2.4. Removing the runner's fixed-15
+guards does not by itself make custom datasets or artifacts supported. Dataset
+profile discovery is available through the read-only validator described in
+[`dataset-validation.md`](dataset-validation.md). Generic artifact construction,
+runtime loading, and API/UI category handling remain later Upgrade 2 tasks.
+
 ## Dataset and split
 
 The local dataset layout is:
@@ -163,3 +174,11 @@ anomaly scores, or evaluate anomaly maps.
 - Frozen evaluation: `reports/production/phase5_product_classification_evaluation_20261126T174500Z/evaluation_protocol.json`, `evaluation_summary.json`, `evaluation_report.md`, and `predictions.csv`
 - DINOv2/preprocessing source: `src/mvtec_system/core/dinov2.py` and `src/mvtec_system/data/preprocessing.py`
 - [Evaluation results and limitations](evaluation-results.md)
+
+## Generalized training modes
+
+`mvtec_system.training` consumes a validated `DatasetSpec` and derives the classifier mode from its validated mapping: one category uses selected-category inspection metadata, two use binary Logistic Regression, and three or more use the existing multiclass Logistic Regression. New binary classifier payloads use one sklearn log-odds row and explicitly record the two class indexes; inference converts that logit to the corresponding two class probabilities. Legacy frozen multiclass weights continue to use the existing matrix logits and softmax calculation.
+
+Single-category preparation does not fit a classifier and does not report a classifier confidence. The category can be assigned only when trusted station context explicitly names that intended category. The mode does not reject arbitrary out-of-distribution products and is not automatically routable. Runtime activation remains unsupported until the later artifact and runtime integration tasks.
+
+Training preparation uses only `train/good` images for deterministic training and validation. It rechecks source hashes and decodes those images before preprocessing. Labeled test images and masks are retained as inventory metadata only and are not used for fitting or calibration. Exact duplicates crossing the generated train/validation split are rejected. Training outputs are preparation artifacts, not deployment-ready model bundles; generic packaging and manifest-driven runtime support remain later tasks.

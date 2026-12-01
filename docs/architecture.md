@@ -13,7 +13,7 @@ sequenceDiagram
   participant UI as Static frontend
   participant API as FastAPI
   participant DET as DetectionService
-  participant M as MVTECPipelineService
+  participant M as ActiveRuntimeService
   participant ENC as Shared DINOv2
   participant DB as MongoDB
   participant FS as Local prediction files
@@ -84,10 +84,11 @@ models. The API does not train a model, rebuild a bank, or create a threshold.
    256×256 inputs by replication to 266×266 for a 14-pixel patch size, yielding
    a 19×19 patch grid (361 patches), each 768-dimensional. Patch vectors are
    L2-normalized; the global classifier embedding is not.
-4. Multinomial logistic regression produces logits and softmax probabilities
-   for the fixed 15-class mapping. The top probability is classification
-   confidence. A confidence below 0.50 is rejected as
-   `unknown_product_category` before feature-bank loading.
+4. The verified manifest supplies the ordered category mapping and classifier
+   mode. Supported modes are multiclass, binary-v2, and single-category with
+   application-owned trusted context. Probability classifiers report their
+   actual confidence; single-category assignment has no fabricated confidence.
+   Rejected routes return `unknown_product_category` before bank loading.
 5. The router computes nearest-global-reference distance for an informational
    distance flag. Current rejection uses confidence only; global distance does
    not reject a category. For an accepted prediction, router metadata must
@@ -119,10 +120,13 @@ models. The API does not train a model, rebuild a bank, or create a threshold.
 
 ### Initialization, caching, and concurrency
 
-The backend initializes one `MVTECPipelineService` at application startup.
-It validates candidate classifier/mapping/calibration/reference artifacts,
-checks all category bank metadata, and requires the pinned Torch Hub repository
-and checkpoint to exist locally. It does not rebuild artifacts. The classifier,
+The backend initializes one `ActiveRuntimeService` over the manifest-dispatched
+runtime at application startup. Ordinary application construction accepts
+only the approved named frozen Upgrade 1 profile. Generic and synthetic bundles
+remain unauthorized and cannot be activated through normal configuration. The
+service validates classifier/mapping/calibration/reference artifacts, checks
+category bank metadata, and requires the pinned Torch Hub repository and
+checkpoint locally. It does not rebuild artifacts. The classifier,
 reference embeddings, calibration, image thresholds, and shared encoder are
 held by the service. A bank tensor is loaded on demand and the service retains
 at most one category bank in its cache. A re-entrant lock serializes shared
@@ -132,7 +136,11 @@ Readiness is advisory: healthy `/api/health` reports API service, database
 status, and AI `ready`/message/category fields. HTTP 200 requires connected
 MongoDB and ready AI. HTTP 503 means degraded readiness; inspect the returned
 database and AI fields. A successful health request is not a measurement of
-classification or anomaly quality.
+classification or anomaly quality. The active verified manifest is the only
+category catalog source; there is no filesystem discovery or fallback catalog.
+Health metadata distinguishes artifact integrity, pair compatibility,
+authorization, classifier mode, model identity, dataset identity when recorded,
+category count, and optional localization readiness.
 
 ## Separate offline research pipeline
 
@@ -159,7 +167,8 @@ current FastAPI deployment behavior.
 ## MongoDB and filesystem storage
 
 MongoDB stores detection metadata, UTC creation time, score, decision,
-confidence, and artifact URL/path references in the configured collection.
+confidence, model/dataset provenance when available, separate image and pixel
+thresholds, and artifact URL/path references in the configured collection.
 Images are not stored in MongoDB/GridFS. `FileStorage` writes local PNGs and a
 `result.json` into a per-prediction directory. Back up MongoDB metadata and the
 corresponding prediction directory tree together if records and images must
@@ -178,10 +187,10 @@ backend runs. These are the current routes in source:
 | Method and path | Request | Successful response |
 |---|---|---|
 | `GET /api/health` | None | `status`, `service`, `database`, `ai` (`status`, core `ready`, `message`, `categories`, optional localization readiness); HTTP 503 only for unavailable database/core pipeline; optional localization degradation is HTTP 200 with `status=degraded` |
-| `GET /api/categories` | None | `categories` array of the 15 names |
-| `POST /api/detect` | Multipart `file`; optional legacy `category` | Completed fields include `status`, `prediction_id`, `category`, `classification_confidence`, `decision`, `decision_method`, Exact-kNN image `threshold` and `anomaly_score`, `processing_time_ms`, and `result` links. Heatmap/overlay links may be null. Opt-in mode adds nested `localization` metadata; the NumPy map is never JSON-serialized. |
+| `GET /api/categories` | None | `categories` array in active manifest order; 503 if mandatory runtime unavailable |
+| `POST /api/detect` | Multipart `file`; optional legacy category hint | Completed fields include status, category, classifier mode, category source, verified model/dataset provenance when available, Exact-kNN decision/score/image threshold, and result links. Localization method/status and pixel threshold are separate; the raw map is never JSON-serialized. |
 | `POST /api/detect` (UNKNOWN) | Same upload | `status=unknown_product_category`, `predicted_category`, confidence, reason, processing time; no prediction ID/history; configured localization is `not_run`; HTTP 200 |
-| `GET /api/detections` | `page` (1-based, default 1), `page_size` (1–100, default 20), optional `category`, `min_score`, `max_score`, `sort_order` (`asc`/`desc`, default `desc`) | `items`, `total`, `page`, `page_size` |
+| `GET /api/detections` | `page` (1-based, default 1), `page_size` (1–100, default 20), optional stored `category`, `dataset_id`, `model_id`, score bounds, and sort order | `items`, `total`, `page`, `page_size`; unfiltered results retain legacy records without provenance |
 | `GET /api/detections/{prediction_id}` | Prediction ID | One public history record, including ISO-8601 `created_at` and result links |
 | `DELETE /api/detections/{prediction_id}` | Prediction ID | `message`, `prediction_id`; deletes metadata and files |
 | `GET /api/detections/{prediction_id}/input` | Prediction ID | Stored PNG input |
@@ -190,7 +199,8 @@ backend runs. These are the current routes in source:
 
 History and detail responses do not expose MongoDB `_id` or filesystem paths.
 Older records remain readable with absent/null localization metadata; their
-visualizations are not retroactively labeled Raw PatchCore. `localization`
+visualizations are not retroactively labeled Raw PatchCore. New provenance is
+optional and old records remain explicitly unknown. `localization`
 contains `method`, `status`, `pixel_threshold`, `image_size`, `duration_ms`,
 `artifact_bundle_id`, and optional safe `failure_code`. The PatchCore pixel
 threshold is separate from the Exact-kNN image threshold. In legacy-disabled
@@ -199,8 +209,8 @@ mode, the historical response shape and Exact-kNN visualization path remain.
 Relevant error responses are: 400 invalid/unsupported upload or legacy hint;
 413 upload too large; 422 missing required multipart file; 404 unknown
 prediction/artifact; 503 unavailable AI pipeline, persistence, or history; 500
-inference failure. History query validation rejects invalid category, score
-range, and sort order with 400.
+inference failure. History query validation rejects invalid score ranges and
+sort order with 400; a category with no stored matches returns an empty page.
 
 ## Related source and evidence
 

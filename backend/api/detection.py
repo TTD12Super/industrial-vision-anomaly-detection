@@ -30,6 +30,7 @@ from ..services.detection_service import (
     PersistenceError,
     UploadTooLargeError,
 )
+from ..services.active_runtime_service import ActiveRuntimeUnavailable
 from ..services.detector_service import BankNotAvailableError, ModelNotAvailableError
 from ..services.mvtec_pipeline_service import PipelineNotReadyError
 from ..storage.file_storage import FileStorage
@@ -81,7 +82,7 @@ async def detect_anomaly(
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except (BankNotAvailableError, ModelNotAvailableError, PersistenceError) as exc:
+    except (BankNotAvailableError, ModelNotAvailableError, PersistenceError, ActiveRuntimeUnavailable) as exc:
         # Keep the long-standing safe availability wording without returning
         # exception details that may include machine-specific paths.
         message = (
@@ -106,23 +107,19 @@ async def detect_anomaly(
     "/api/detections",
     response_model=DetectionListResponse,
     summary="List detection history (newest first)",
+    description="Filters match stored records and may span model versions. Optional dataset_id and model_id filters distinguish provenance; legacy records without these fields remain in unfiltered history.",
 )
 def list_detections(
     page: int = Query(1, ge=1, description="Page number (1-based)."),
     page_size: int = Query(20, ge=1, le=100, description="Items per page (max 100)."),
-    category: str | None = Query(None, description="Filter by MVTec category."),
+    category: str | None = Query(None, max_length=128, description="Filter by stored category across active and historical models."),
+    dataset_id: str | None = Query(None, max_length=256, description="Filter by recorded dataset identity."),
+    model_id: str | None = Query(None, max_length=256, description="Filter by recorded model identity."),
     min_score: float | None = Query(None, description="Minimum anomaly score."),
     max_score: float | None = Query(None, description="Maximum anomaly score."),
     sort_order: str = Query("desc", description="'asc' or 'desc' by creation time."),
     repository=Depends(get_detection_repository),
 ) -> DetectionListResponse:
-    if category is not None:
-        from model.inference.config import validate_category
-
-        try:
-            validate_category(category)
-        except ValueError:
-            raise HTTPException(status_code=400, detail=f"Unsupported category: {category}")
     if min_score is not None and max_score is not None and min_score > max_score:
         raise HTTPException(status_code=400, detail="min_score must be <= max_score.")
     if sort_order not in ("asc", "desc"):
@@ -135,6 +132,8 @@ def list_detections(
             page=page,
             page_size=page_size,
             sort_order=sort_order,
+            dataset_id=dataset_id,
+            model_id=model_id,
         )
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Detection history is unavailable.") from exc

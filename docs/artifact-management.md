@@ -1,5 +1,65 @@
 # Production Artifact Management
 
+## Generic Task 2.5 Exact-kNN bundles
+
+New training outputs can be packaged without repeating training using
+`scripts/build_exact_knn_artifact_bundle.py --build-from-training-output
+<training-output> --destination <new-versioned-directory>`. Verify a package
+independently with `--verify <bundle-directory>`. The generic contract is
+`inspectra-exact-knn-generic-v1`; it records its dynamic ordered category map,
+profile-scoped DatasetSpec fingerprint, normal-source and split identities,
+classifier mode, encoder/preprocessing metadata, and per-file SHA-256/size.
+The manifest identity is SHA-256 of canonical JSON with the
+`manifest_identity` field omitted. A verification receipt hashes the completed
+manifest externally, avoiding recursive self-hashing.
+
+Single-category packages contain explicit trusted-category metadata and no
+classifier probability. Binary packages preserve classifier representation
+v2 and its class order; multiclass packages preserve the existing row-per-class
+format. Generic packages are marked not deployment eligible. Task 2.6 owns
+manifest-driven runtime loading and readiness. The generic verifier uses
+restricted `torch.load(weights_only=True)`, validates path containment, file
+inventory, category completeness, finite tensors and threshold coverage. A
+passing digest/integrity check alone does not establish that an external bundle
+is trustworthy or safe to deploy.
+
+The generic Raw PatchCore contract uses schema
+`inspectra-raw-patchcore-localization-v2`. Build from a Task 2.4 training output
+with an explicit source dataset root and pinned offline DINOv2 cache:
+
+```powershell
+python -B scripts/build_generic_patchcore_bundle.py `
+  --training-output <training-output> `
+  --dataset-root <original-dataset-root> `
+  --destination <new-versioned-bundle> `
+  --torch-hub-cache <pinned-torch-hub-cache>
+```
+
+The builder revalidates normal training and validation source sizes and hashes,
+uses persisted membership, and applies the approved Raw PatchCore 320-pixel
+profile. It stages beside the destination and verifies before publication.
+Failed staging is retained with a failure state; resume is not supported, so
+use a new unique destination after reviewing a failed stage. Synthetic tests
+inject a deterministic fake encoder and mark the bundles as fixtures; those
+bundles are never deployment eligible.
+
+Run `python -B scripts/verify_generic_artifact_bundle.py --bundle <bundle>`
+for independent verification, or
+`--pair <exact-knn-bundle> <patchcore-bundle>` for metadata compatibility.
+Pair verification requires matching dataset identity and scoped content
+fingerprint, independently verified normal-source identity, category mapping,
+split and encoder revision. It intentionally allows 256-pixel decision inputs
+and 320-pixel localization inputs. A passing compatibility receipt does not
+authorize activation. Exact-kNN packaging can verify source-currentness with
+`--dataset-root <original-dataset-root>`; without it, the result remains
+explicitly provenance-only. Normal-source hashes do not establish the
+identity of test images or masks.
+
+This generic schema does not replace the frozen-candidate verifiers below.
+Frozen Upgrade 1 profiles retain their exact identities, category inventory,
+hashes and model requirements. Frozen Raw PatchCore v1 verification remains
+separate from generic v2 dispatch.
+
 ## Frozen candidate
 
 The reviewed production candidate is:
@@ -65,7 +125,9 @@ coresets and pixel thresholds, 52 files, and 1,239,486,082 bytes. Obtain this
 bundle separately through the authorized transfer process. Do not use the
 earlier bundle with stale category-status metadata. Configure its portable
 path with `PATCHCORE_LOCALIZATION_ARTIFACT_DIR`, independently from
-`MVTEC_PIPELINE_ARTIFACT_DIR` for the Exact-kNN candidate.
+`INSPECTRA_EXACT_KNN_ARTIFACT_DIR` for the Exact-kNN candidate. The older
+`MVTEC_PIPELINE_ARTIFACT_DIR` variable remains a supported alias; set only one
+name, or use identical values if both are present.
 
 The verifier checks manifest identity and file hashes without modifying the
 bundle. Example:
@@ -144,7 +206,7 @@ Explicit artifact directory overrides are honored by the wrapper. For
 PowerShell, set the process variable before starting:
 
 ```powershell
-$env:MVTEC_PIPELINE_ARTIFACT_DIR = 'artifacts/production/mvtec_ad_candidate_20261126T153603Z'
+  $env:INSPECTRA_EXACT_KNN_ARTIFACT_DIR = 'artifacts/production/mvtec_ad_candidate_20261126T153603Z'
 .\scripts\start_backend.ps1 -CheckOnly
 ```
 
@@ -164,7 +226,7 @@ or legacy feature banks.
    path, supplying `--expected-manifest-sha256` if the directory name differs.
 4. Run the cache check separately after placing the pinned Torch Hub repo and
    checkpoint in the local cache.
-5. Configure `MVTEC_PIPELINE_ARTIFACT_DIR` explicitly or use the wrapper's
+5. Configure `INSPECTRA_EXACT_KNN_ARTIFACT_DIR` explicitly or use the wrapper's
    versioned default only when the candidate is in that expected repository
    path. Run startup preflight before starting services.
 6. Retain the manifest and verification output with the team's transfer
@@ -184,3 +246,50 @@ or legacy feature banks.
 
 These categories explain current observed dependencies; they do not authorize
 removing or rewriting any frozen candidate file.
+
+## Manifest-driven runtime boundary
+
+`mvtec_system.runtime_artifacts.load_runtime_artifact_context` dispatches the
+named Upgrade 1 `production-candidate-v1` candidate through its strict frozen
+verifiers. It accepts only the approved Exact-kNN manifest identity; the
+optional frozen Raw PatchCore v1 sidecar is usable only when its verified
+identity and ordered category inventory match the named profile. If that
+optional sidecar is absent or incompatible, core readiness remains separate
+from localization readiness.
+
+`ManifestDrivenAIRuntime` is the common internal inference entry point. It
+dispatches the frozen profile to `FrozenUpgrade1AIRuntime`, which delegates to
+the existing serving service, and dispatches generic manifests to the isolated
+`GenericBundleAIRuntime`. Unknown schemas fail closed. The frozen profile uses
+the published mapping and strict named artifact verifiers; no generic
+verification fallback is attempted.
+
+Generic bundles use `inspectra-exact-knn-generic-v1` and
+`inspectra-raw-patchcore-localization-v2`. The generic runtime derives its
+ordered category mapping, classifier mode, banks, thresholds and coreset
+references from independently verified manifests. It rechecks a category
+payload hash when loading it later, uses restricted tensor deserialization,
+and keeps at most one Exact-kNN bank and one PatchCore coreset active. Decision
+preprocessing is independently performed at 256px from the original image;
+Raw PatchCore independently processes the original at 320px. Exact-kNN remains
+the only image-level decision method; PatchCore runs only for DEFECT and cannot
+change that decision.
+
+Single-category generic inference requires a trusted context provider and
+returns no classifier confidence. Binary inference requires the explicit
+one-logit format v2 and produces two class-ordered probabilities through the
+shared classifier implementation. Multiclass class order remains the stored
+mapping order. Unknown or rejected routes bypass bank loading and localization.
+Unavailable or failed optional localization preserves a valid Exact-kNN
+result and does not expose a misleading map.
+
+Artifact integrity, pair compatibility, supported runtime schema, runtime
+readiness and deployment authorization are separate properties. Generic
+bundles built by the current artifact builders are deployment-ineligible, and
+the regular FastAPI application is not wired to `GenericBundleAIRuntime`.
+Synthetic bundles can only enter its isolated contract tests when a test-only
+flag and injected encoder are provided; they never authorize real model
+loading. Do not enable generic artifacts by changing an environment variable.
+Task 2.7 must define the trusted application integration, nullable single-
+category API semantics, and any reviewed deployment allowlist before generic
+models can be exposed through the application.

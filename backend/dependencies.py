@@ -8,6 +8,7 @@ from typing import Any
 from .config import Settings, get_settings
 from .services.detection_service import DetectionService
 from .services.detector_service import DetectorService
+from .services.active_runtime_service import ActiveRuntimeService
 from .storage.file_storage import FileStorage
 
 
@@ -46,41 +47,56 @@ def get_detection_service() -> DetectionService:
         detectors=get_detector_service(),
         storage=get_storage(),
         repository=get_detection_repository(),
-        pipeline=get_mvtec_pipeline_service(),
+        pipeline=get_active_runtime_service(),
     )
 
 
 @lru_cache(maxsize=1)
-def get_mvtec_pipeline_service():
-    from .services.mvtec_pipeline_service import MVTECPipelineService
+def get_active_runtime_service() -> ActiveRuntimeService:
+    """Return the single application-owned, strictly verified active runtime."""
     settings = get_settings()
     if settings.localization_method not in {"disabled", "raw_patchcore"}:
         raise ValueError(
             "INSPECTRA_LOCALIZATION_METHOD must be 'disabled' or 'raw_patchcore'."
         )
-    localizer = None
-    if settings.localization_method == "raw_patchcore":
-        from .services.patchcore_localization_service import PatchCoreLocalizationService
+    from mvtec_system.runtime_artifacts import ManifestDrivenAIRuntime
 
-        localizer = PatchCoreLocalizationService(settings.patchcore_localization_artifact_dir)
-    return MVTECPipelineService(
-        settings.mvtec_pipeline_artifact_dir,
-        localization_service=localizer,
+    patchcore_root = (
+        settings.patchcore_localization_artifact_dir
+        if settings.localization_method == "raw_patchcore"
+        else None
     )
+    try:
+        runtime = ManifestDrivenAIRuntime(
+            settings.exact_knn_artifact_dir,
+            patchcore_root,
+        )
+        return ActiveRuntimeService(runtime)
+    except Exception as exc:
+        # Keep the service process available for truthful degraded health; do
+        # not fall back to another catalog or model on verification failure.
+        return ActiveRuntimeService.unavailable(type(exc).__name__)
+
+
+def get_mvtec_pipeline_service() -> ActiveRuntimeService:
+    """Compatibility alias retained for internal callers during migration."""
+    return get_active_runtime_service()
 
 
 def get_ai_status() -> dict[str, object]:
-    pipeline = get_mvtec_pipeline_service()
+    pipeline = get_active_runtime_service()
     status = pipeline.status()
     method = get_settings().localization_method
+    internal = pipeline.localization_status()
     if method == "disabled":
         localization = {
             "method": "legacy_exact_knn",
             "status": "legacy",
             "ready": True,
+            "configured": False,
+            "pair_compatible": False,
         }
     else:
-        internal = pipeline.localization_status()
         ready = internal.get("ready") is True
         localization = {
             "method": "raw_patchcore",
@@ -88,6 +104,8 @@ def get_ai_status() -> dict[str, object]:
             "ready": ready,
             "artifact_bundle_id": internal.get("artifact_manifest_sha256") if ready else None,
             "degradation_reason": None if ready else "patchcore_artifacts_unavailable",
+            "configured": internal.get("configured") is True,
+            "pair_compatible": internal.get("pair_compatible") is True,
         }
     return {
         **status,
@@ -96,6 +114,14 @@ def get_ai_status() -> dict[str, object]:
         if status.get("ready") is True
         else "Core inference pipeline is not ready.",
         "localization": localization,
+        "integrity_verified": status.get("integrity_verified", False),
+        "pair_compatible": status.get("pair_compatible", False),
+        "deployment_authorized": status.get("deployment_authorized", False),
+        "runtime_profile": status.get("runtime_profile"),
+        "classifier_mode": status.get("classifier_mode"),
+        "model_id": status.get("model_id"),
+        "dataset_id": status.get("dataset_id"),
+        "category_count": status.get("category_count", len(status.get("categories", []))),
     }
 
 

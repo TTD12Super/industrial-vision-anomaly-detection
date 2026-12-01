@@ -43,6 +43,7 @@ from .classification.router import (
     RouteResult,
     resolve_category_bank,
     route_product,
+    route_selected_category_inspection,
     routing_decision,
     routing_rejection_reasons,
 )
@@ -107,6 +108,15 @@ from .data.preprocessing import (
     validate_processed_dataset,
     validate_raw_dataset,
 )
+from .data.dataset_spec import DatasetSpec, DatasetValidationResult, validate_dataset
+from .training import (
+    TrainingConfig,
+    TrainingResult,
+    TrainingSpec,
+    classifier_mode_for_category_count,
+    create_training_spec,
+    prepare_training,
+)
 from .evaluation.visualization import plot_dataset_distribution
 from .production import (
     ProductionConfig,
@@ -154,6 +164,7 @@ __all__ = [
     "KNOWN_PRODUCT_CATEGORY",
     "resolve_category_bank",
     "route_product",
+    "route_selected_category_inspection",
     "routing_decision",
     "routing_rejection_reasons",
     "discover_mvtec_test_images",
@@ -210,6 +221,15 @@ __all__ = [
     "preprocess_dataset",
     "validate_processed_dataset",
     "validate_raw_dataset",
+    "DatasetSpec",
+    "DatasetValidationResult",
+    "validate_dataset",
+    "TrainingConfig",
+    "TrainingSpec",
+    "TrainingResult",
+    "classifier_mode_for_category_count",
+    "create_training_spec",
+    "prepare_training",
     "plot_dataset_distribution",
     "ProductionConfig",
     "infer_exact_first",

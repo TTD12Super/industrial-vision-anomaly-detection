@@ -1,8 +1,9 @@
 # Inspectra — Industrial Product Inspection
 
-Inspectra is a local industrial visual-inspection application for automatic
-recognition of the 15 product categories in MVTec AD and category-specific
-anomaly scoring. The serving path combines a frozen DINOv2 encoder, a linear
+Inspectra's published demo uses the frozen 15-category MVTec AD candidate;
+dataset discovery and training contracts support dynamic category inventories,
+with model capability and deployment checks remaining separate. The serving
+path combines a frozen DINOv2 encoder, a linear
 product classifier and confidence router, exact patch k-nearest-neighbour
 (kNN) scoring, a FastAPI service, local image artifacts, MongoDB history, and a
 static browser interface.
@@ -24,7 +25,7 @@ reliable rejection of arbitrary real-world products or anomaly-detection
 accuracy. See [evaluation results](docs/evaluation-results.md) for the exact
 scope and evidence qualifiers.
 
-## Supported categories
+## Frozen demo categories
 
 `bottle`, `cable`, `capsule`, `carpet`, `grid`, `hazelnut`, `leather`,
 `metal_nut`, `pill`, `screw`, `tile`, `toothbrush`, `transistor`, `wood`, and

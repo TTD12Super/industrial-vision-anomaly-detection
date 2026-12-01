@@ -3,17 +3,19 @@ param([switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $frontendRoot = Join-Path $repoRoot 'frontend'
-$allowedEnvKeys = @('APP_HOST','APP_PORT','CORS_ORIGINS','MAX_UPLOAD_SIZE_MB','MVTEC_PIPELINE_ARTIFACT_DIR','INSPECTRA_LOCALIZATION_METHOD','PATCHCORE_LOCALIZATION_ARTIFACT_DIR','PREDICTIONS_DIR','MONGODB_URI','MONGODB_DATABASE','MONGODB_COLLECTION','MONGODB_TIMEOUT_MS','INSPECTRA_PYTHON','INSPECTRA_FRONTEND_HOST','INSPECTRA_FRONTEND_PORT')
+$allowedEnvKeys = @('APP_HOST','APP_PORT','CORS_ORIGINS','MAX_UPLOAD_SIZE_MB','BANK_DIR','INSPECTRA_EXACT_KNN_ARTIFACT_DIR','MVTEC_PIPELINE_ARTIFACT_DIR','INSPECTRA_LOCALIZATION_METHOD','PATCHCORE_LOCALIZATION_ARTIFACT_DIR','PREDICTIONS_DIR','MONGODB_URI','MONGODB_DATABASE','MONGODB_COLLECTION','MONGODB_TIMEOUT_MS','INSPECTRA_PYTHON','INSPECTRA_FRONTEND_HOST','INSPECTRA_FRONTEND_PORT')
 
 function Import-SafeEnvFile { param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
-    $lineNumber=0; $processEnv=[Environment]::GetEnvironmentVariables('Process')
+    $lineNumber=0; $processEnv=[Environment]::GetEnvironmentVariables('Process'); $seenKeys=[System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach($line in Get-Content -LiteralPath $Path) {
         $lineNumber++; $trimmed=$line.Trim()
         if(-not $trimmed -or $trimmed.StartsWith('#')) { continue }
         if($trimmed -notmatch '^([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') { throw "Invalid .env syntax at line $lineNumber; shell commands are not supported." }
         $name=$Matches[1]
         if($name -notin $allowedEnvKeys) { throw "Unsupported .env key '$name' at line $lineNumber." }
+        if(-not $seenKeys.Add($name)) { throw "Duplicate .env key '$name' at line $lineNumber." }
+        if(($name -eq 'INSPECTRA_EXACT_KNN_ARTIFACT_DIR' -and $processEnv.Contains('MVTEC_PIPELINE_ARTIFACT_DIR')) -or ($name -eq 'MVTEC_PIPELINE_ARTIFACT_DIR' -and $processEnv.Contains('INSPECTRA_EXACT_KNN_ARTIFACT_DIR'))) { continue }
         if($processEnv.Contains($name)) { continue }
         $value=$Matches[2].Trim()
         if($value.Length -ge 2 -and (($value.StartsWith('"') -and $value.EndsWith('"')) -or ($value.StartsWith("'") -and $value.EndsWith("'")))) { $value=$value.Substring(1,$value.Length-2) }
@@ -32,8 +34,10 @@ function Test-PythonCandidate { param([string]$Executable,[string[]]$PrefixArgs=
 }
 
 try {
-    $envPath=[Environment]::GetEnvironmentVariable('INSPECTRA_ENV_FILE','Process')
-    if(-not $envPath) { $envPath=Join-Path $repoRoot '.env' } elseif(-not [IO.Path]::IsPathRooted($envPath)) { $envPath=Join-Path $repoRoot $envPath }
+    $processEnv=[Environment]::GetEnvironmentVariables('Process'); $envPath=[Environment]::GetEnvironmentVariable('INSPECTRA_ENV_FILE','Process'); $explicitEnvFile=$processEnv.Contains('INSPECTRA_ENV_FILE')
+    if($explicitEnvFile -and -not $envPath) { throw 'INSPECTRA_ENV_FILE is explicitly set but empty.' }
+    if(-not $explicitEnvFile) { $envPath=Join-Path $repoRoot '.env' } elseif(-not [IO.Path]::IsPathRooted($envPath)) { $envPath=Join-Path $repoRoot $envPath }
+    if($explicitEnvFile -and -not (Test-Path -LiteralPath $envPath -PathType Leaf)) { throw 'The explicitly selected environment file is missing or unreadable.' }
     Import-SafeEnvFile $envPath
     $python=$null; $pythonOverride=[Environment]::GetEnvironmentVariable('INSPECTRA_PYTHON','Process')
     if($pythonOverride) { $path=Find-CommandPath $pythonOverride; if(-not $path) { throw 'INSPECTRA_PYTHON does not resolve to an executable.' }; $python=Test-PythonCandidate $path; if(-not $python) { throw 'INSPECTRA_PYTHON must be Python 3.13 or newer.' } }

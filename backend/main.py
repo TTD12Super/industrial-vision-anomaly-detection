@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from .api import categories, detection, health
 from .config import get_settings
 from .database.mongodb import DatabaseUnavailableError
-from .dependencies import get_mvtec_pipeline_service
+from .dependencies import get_active_runtime_service
 
 logger = logging.getLogger("backend")
 
@@ -30,7 +30,7 @@ async def lifespan(app: FastAPI):
         logger.info("Startup complete (database=connected).")
     except DatabaseUnavailableError:
         logger.warning("Startup complete in degraded mode (database unavailable).")
-    pipeline = get_mvtec_pipeline_service()
+    pipeline = get_active_runtime_service()
     if not pipeline.initialize():
         logger.warning("AI pipeline is not ready: %s", pipeline.status()["message"])
     else:
@@ -49,7 +49,7 @@ async def lifespan(app: FastAPI):
     except Exception:  # shutdown must not fail
         logger.exception("Error closing MongoDB client.")
     try:
-        get_mvtec_pipeline_service().close()
+        get_active_runtime_service().close()
     except Exception:  # shutdown must not fail
         logger.exception("Error releasing inference resources.")
 

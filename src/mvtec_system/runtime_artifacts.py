@@ -88,6 +88,7 @@ def _load_generic_pair(
     *,
     test_encoder: Any | None,
     allow_synthetic_test_fixture: bool,
+    trusted_activation: bool = False,
 ) -> tuple[RuntimeArtifactContext, dict[str, Any], dict[str, Any] | None]:
     exact = Path(exact_root).resolve(strict=True)
     em = _manifest(exact)
@@ -98,6 +99,8 @@ def _load_generic_pair(
     except Exception as exc:
         raise RuntimeArtifactError("generic Exact-kNN artifact verification failed") from exc
     synthetic = em.get("is_synthetic_fixture") is True
+    if type(trusted_activation) is not bool or (trusted_activation and synthetic):
+        raise RuntimeArtifactError("trusted activation is available only for real-provenance verified bundles")
     if synthetic and (not allow_synthetic_test_fixture or test_encoder is None):
         raise RuntimeArtifactError("synthetic bundle requires isolated test-only construction and an injected encoder")
     if not synthetic and allow_synthetic_test_fixture:
@@ -127,11 +130,12 @@ def _load_generic_pair(
             localization_reason = None
 
     if not synthetic:
-        # No generic model identity has been approved for regular deployment in
-        # Task 2.6. A future trusted policy may opt in by verified identity.
+        # This flag is supplied only by ModelActivationService after its exact
+        # model/version and both manifest hashes have passed the trusted policy.
+        # It does not alter the bundle's deployment_authorized field.
         deployment_authorized = False
-        if test_encoder is not None:
-            raise RuntimeArtifactError("real-provenance runtime cannot use the synthetic test encoder path")
+        if test_encoder is not None and not trusted_activation:
+            raise RuntimeArtifactError("real-provenance runtime requires exact-version activation policy")
     else:
         deployment_authorized = False
         cfg = getattr(test_encoder, "config", None)
@@ -292,14 +296,18 @@ class GenericBundleAIRuntime:
 
     def __init__(self, exact_root: str | Path, patchcore_root: str | Path | None = None,
                  *, encoder: Any, test_only: bool = False, trusted_context_provider: Any | None = None,
-                 max_cached_categories: int = 1):
+                 max_cached_categories: int = 1, evaluation_only: bool = False,
+                 trusted_activation: bool = False):
         if max_cached_categories != 1:
             raise ValueError("runtime supports a one-category cache only")
+        if type(evaluation_only) is not bool or type(trusted_activation) is not bool or (evaluation_only and test_only) or (trusted_activation and (test_only or evaluation_only)):
+            raise ValueError("evaluation and exact-version activation are separate runtime modes")
         self.context, loaded, _ = _load_generic_pair(
-            exact_root, patchcore_root, test_encoder=encoder if test_only else None,
+            exact_root, patchcore_root, test_encoder=encoder if (test_only or trusted_activation) else None,
             allow_synthetic_test_fixture=test_only,
+            trusted_activation=trusted_activation,
         )
-        if not self.context.deployment_authorized and not test_only:
+        if not self.context.deployment_authorized and not (test_only or evaluation_only or trusted_activation):
             raise RuntimeArtifactError("generic artifacts are not authorized for the regular production runtime")
         self.exact_root: Path = loaded["exact_root"]
         self.patchcore_root: Path | None = loaded["patchcore_root"]
@@ -307,6 +315,8 @@ class GenericBundleAIRuntime:
         self.patch_manifest: dict[str, Any] | None = loaded["patchcore_manifest"]
         self.encoder = encoder
         self.test_only = test_only
+        self.evaluation_only = evaluation_only
+        self.trusted_activation = trusted_activation
         self.trusted_context_provider = trusted_context_provider
         self._bank_category: str | None = None
         self._bank: torch.Tensor | None = None
@@ -376,6 +386,8 @@ class GenericBundleAIRuntime:
                 "ready": self.ready, "categories": list(self.categories),
                 "localization_ready": self.context.localization_ready,
                 "localization_reason": self.context.localization_reason,
+                "evaluation_only": self.evaluation_only,
+                "trusted_activation": self.trusted_activation,
                 "cached_bank_category": self._bank_category,
                 "cached_patchcore_category": self._patch_category}
 
@@ -593,11 +605,12 @@ class ManifestDrivenAIRuntime:
 
     def __init__(self, exact_root: str | Path, patchcore_root: str | Path | None = None,
                  *, encoder: Any | None = None, test_only: bool = False,
-                 trusted_context_provider: Any | None = None):
+                 trusted_context_provider: Any | None = None, evaluation_only: bool = False,
+                 trusted_activation: bool = False):
         root = Path(exact_root).resolve(strict=True)
         if (root / "artifact_manifest.json").is_file():
             if test_only or encoder is not None:
-                raise RuntimeArtifactError("test encoder options are not accepted for frozen production artifacts")
+                raise RuntimeArtifactError("generic activation encoder options are not accepted for frozen artifacts")
             self.delegate = FrozenUpgrade1AIRuntime(root, patchcore_root)
             self.profile = "frozen_upgrade1"
         else:
@@ -606,8 +619,10 @@ class ManifestDrivenAIRuntime:
             self.delegate = GenericBundleAIRuntime(
                 root, patchcore_root, encoder=encoder, test_only=test_only,
                 trusted_context_provider=trusted_context_provider,
+                evaluation_only=evaluation_only, trusted_activation=trusted_activation,
             )
-            self.profile = "generic_test_only"
+            self.profile = ("generic_test_only" if test_only else "generic_evaluation_only" if evaluation_only
+                            else "generic_exact_version_activation" if trusted_activation else "generic_unapproved")
 
     @property
     def categories(self) -> tuple[str, ...]:

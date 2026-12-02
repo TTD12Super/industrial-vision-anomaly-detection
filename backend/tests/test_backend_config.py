@@ -26,6 +26,75 @@ class BackendConfigurationTests(unittest.TestCase):
         self.assertEqual(settings.exact_knn_artifact_dir, (self.root / "artifacts/production/mvtec_ad_candidate_20261126T153603Z").resolve())
         self.assertEqual(settings.patchcore_localization_artifact_dir, (self.root / "artifacts/production/patchcore_localization").resolve())
         self.assertEqual(settings.predictions_dir, (self.root / "artifacts/predictions").resolve())
+        self.assertFalse(settings.training_management_enabled)
+        self.assertIsNone(settings.training_management_root)
+        self.assertEqual(settings.max_upload_bytes, 10 * 1024 * 1024)
+        self.assertEqual(settings.dataset_import_max_archive_bytes, settings.max_upload_bytes)
+        self.assertEqual(settings.dataset_import_max_file_bytes, settings.max_upload_bytes)
+        self.assertEqual(settings.dataset_import_max_total_bytes, settings.max_upload_bytes)
+        self.assertEqual(
+            settings.sources["INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB"],
+            "compatibility_default:safe_default",
+        )
+
+    def test_dataset_import_limits_are_independent_and_bounded(self):
+        settings = build_settings({
+            "MAX_UPLOAD_SIZE_MB": "10",
+            "INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB": "1024",
+            "INSPECTRA_DATASET_IMPORT_MAX_FILE_MB": "10",
+            "INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB": "64",
+        }, project_root=self.root)
+        self.assertEqual(settings.max_upload_bytes, 10 * 1024 * 1024)
+        self.assertEqual(settings.dataset_import_max_archive_bytes, 1024 * 1024 * 1024)
+        self.assertEqual(settings.dataset_import_max_request_bytes, 1025 * 1024 * 1024)
+        self.assertEqual(settings.dataset_import_max_file_bytes, 10 * 1024 * 1024)
+        self.assertEqual(settings.dataset_import_max_total_bytes, 64 * 1024 * 1024)
+        diagnostics = configuration_diagnostics(settings)["settings"]
+        self.assertEqual(diagnostics["MAX_UPLOAD_SIZE_MB"]["value"], 10)
+        self.assertEqual(diagnostics["INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB"]["value"], 1024)
+        self.assertEqual(diagnostics["INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB"]["value"], 64)
+        self.assertEqual(
+            diagnostics["INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB"]["source"],
+            "process_environment",
+        )
+
+    def test_dataset_import_limits_reject_invalid_and_over_maximum_values(self):
+        limits = {
+            "INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB": (1024, ("0", "1025", "bad")),
+            "INSPECTRA_DATASET_IMPORT_MAX_FILE_MB": (8192, ("0", "8193", "bad")),
+            "INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB": (51200, ("0", "51201", "bad")),
+        }
+        for key, (maximum, values) in limits.items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ConfigurationError, key):
+                    build_settings({key: value}, project_root=self.root)
+
+    def test_training_management_requires_explicit_isolated_configuration(self):
+        with self.assertRaisesRegex(ConfigurationError, "requires INSPECTRA_ADMIN_TOKEN"):
+            build_settings({"INSPECTRA_TRAINING_MANAGEMENT_ENABLED": "true"}, project_root=self.root)
+        configured = build_settings({
+            "INSPECTRA_TRAINING_MANAGEMENT_ENABLED": "true",
+            "INSPECTRA_ADMIN_TOKEN": "x" * 40,
+            "INSPECTRA_TRAINING_MANAGEMENT_ROOT": "D:/inspectra-isolated-management",
+            "INSPECTRA_TRAINING_DINO_CACHE_DIR": "C:/model-cache/dinov2",
+            "INSPECTRA_TRAINING_NAMESPACE": "closure-test",
+        }, project_root=self.root)
+        self.assertTrue(configured.training_management_enabled)
+        self.assertEqual(configured.training_management_root, Path("D:/inspectra-isolated-management"))
+        self.assertEqual(configured.training_namespace, "closure-test")
+
+    def test_training_activation_allowlist_binds_exact_hashes(self):
+        binding = {"model_id":"custom-model", "version_id":"v1",
+                   "exact_knn_manifest_sha256":"a" * 64,
+                   "raw_patchcore_manifest_sha256":"b" * 64}
+        settings = build_settings({"INSPECTRA_TRAINING_ACTIVATION_ALLOWLIST": json.dumps([binding])},
+                                  project_root=self.root)
+        self.assertEqual(settings.training_activation_allowlist,
+                         (("custom-model", "v1", "a" * 64, "b" * 64),))
+        invalid = binding | {"raw_patchcore_manifest_sha256":"not-a-hash"}
+        with self.assertRaisesRegex(ConfigurationError, "exact-version"):
+            build_settings({"INSPECTRA_TRAINING_ACTIVATION_ALLOWLIST": json.dumps([invalid])},
+                           project_root=self.root)
 
     def test_file_process_precedence_and_literal_values(self):
         env_file = self.root / "selected.env"

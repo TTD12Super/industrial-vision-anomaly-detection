@@ -211,13 +211,18 @@ and [`reports/performance/README.md`](reports/performance/README.md).
   but were not runtime-verified; macOS is unverified.
 - MongoDB and prediction PNG/JSON files are separate stores and require a
   coordinated backup/retention plan.
-- The application currently documents no authentication, queue/worker service,
-  or deployment hardening.
+- The core inspection API has no general user authentication. An opt-in local
+  training-management API is implemented, but its trusted service composition
+  is not attached by the standard application startup and worker restart
+  acceptance remains incomplete. Do not expose it as a public service.
 
 ## Technical documentation and team handover
 
 - [Architecture and API](docs/architecture.md)
 - [Product classification methodology](docs/product-classification.md)
+- [Managed dataset validation](docs/dataset-validation.md)
+- [Managed training orchestration](docs/training-orchestration.md)
+- [Training management API and UI status](docs/training-management.md)
 - [Evaluation evidence](docs/evaluation-results.md)
 - [Environment and MongoDB test safety](docs/environment.md)
 - [Artifacts and transfer](docs/artifact-management.md)

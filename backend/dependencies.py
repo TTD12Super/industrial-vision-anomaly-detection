@@ -11,6 +11,16 @@ from .services.detector_service import DetectorService
 from .services.active_runtime_service import ActiveRuntimeService
 from .storage.file_storage import FileStorage
 
+_active_runtime_override: ActiveRuntimeService | None = None
+
+
+def set_active_runtime_override(service: ActiveRuntimeService | None) -> None:
+    """Install an isolated lifespan-owned runtime selector for this process."""
+    global _active_runtime_override
+    _active_runtime_override = service
+    get_active_runtime_service.cache_clear()
+    get_detection_service.cache_clear()
+
 
 @lru_cache(maxsize=1)
 def get_detector_service() -> DetectorService:
@@ -54,6 +64,8 @@ def get_detection_service() -> DetectionService:
 @lru_cache(maxsize=1)
 def get_active_runtime_service() -> ActiveRuntimeService:
     """Return the single application-owned, strictly verified active runtime."""
+    if _active_runtime_override is not None:
+        return _active_runtime_override
     settings = get_settings()
     if settings.localization_method not in {"disabled", "raw_patchcore"}:
         raise ValueError(

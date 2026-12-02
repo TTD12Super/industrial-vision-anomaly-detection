@@ -37,6 +37,9 @@ Adds over Phase 1: `fastapi`, `uvicorn`, `python-multipart`, `pymongo`.
 | `APP_PORT` | `8000` | Bind port |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowed origins |
 | `MAX_UPLOAD_SIZE_MB` | `10` | Upload limit |
+| `INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB` | `MAX_UPLOAD_SIZE_MB` | Maximum compressed dataset archive size, MiB (maximum 1024) |
+| `INSPECTRA_DATASET_IMPORT_MAX_FILE_MB` | `MAX_UPLOAD_SIZE_MB` | Maximum extracted regular-file size, MiB (maximum 8192) |
+| `INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB` | `MAX_UPLOAD_SIZE_MB` | Maximum extracted dataset bytes, MiB (maximum 51200) |
 | `BANK_DIR` | `artifacts/dinov2_knn/banks` | Legacy per-category banks |
 | `MVTEC_PIPELINE_ARTIFACT_DIR` | `artifacts/production/mvtec_ad` | New classifier, routing, calibration, banks, and thresholds |
 | `INSPECTRA_LOCALIZATION_METHOD` | `disabled` | `disabled` keeps the Exact-kNN display map; `raw_patchcore` localizes DEFECT results without changing decisions |

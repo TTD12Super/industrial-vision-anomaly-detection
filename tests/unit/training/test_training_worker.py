@@ -1,0 +1,507 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import pytest
+
+from mvtec_system.training import TrainingConfig
+from mvtec_system.training_worker import (
+    REQUEST_SCHEMA,
+    RESULT_SCHEMA,
+    STATE_SCHEMA,
+    TrainingWorkerRequest,
+    TrainingWorkerHandle,
+    WorkerError,
+    WorkerSupervisor,
+    WorkerSupervisorConfig,
+    _WindowsJob,
+    _fingerprint,
+    _identity_is_alive,
+    _process_identity,
+    inspect_worker,
+    _mutex_name,
+    _read_json,
+    _win_kernel,
+)
+
+
+def _request() -> TrainingWorkerRequest:
+    payload = {
+        "schema_version": REQUEST_SCHEMA,
+        "worker_execution_id": "a" * 32,
+        "import_id": "b" * 32,
+        "validation_id": "c" * 32,
+        "expected_import_content_fingerprint": "d" * 64,
+        "expected_import_manifest_sha256": "e" * 64,
+        "expected_dataset_spec_fingerprint": "f" * 64,
+        "expected_validation_policy_identity": "0" * 64,
+        "training_config": {
+            "validation_fraction": 0.30,
+            "seed": 42,
+            "classifier_config": {"C": 1.0, "max_iter": 2000, "solver": "lbfgs", "random_state": 42},
+            "encoder_config": {"model_name": "dinov2_vitb14", "model_revision": "7764ea0f912e53c92e82eb78a2a1631e92725fc8", "patch_feature_key": "x_norm_patchtokens", "global_feature_key": "x_norm_clstoken", "image_size": [256, 256], "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225], "l2_normalize_patches": True, "feature_layers": []},
+            "batch_size": 2,
+            "target_acceptance_rate": 0.99,
+            "max_bank_gib": 4.0,
+            "output_dir": None,
+            "classifier_mode": None,
+            "prepare_exact_knn": True,
+        },
+        "trusted_authorization": "local_operator",
+        "deployment_authorized": False,
+    }
+    return TrainingWorkerRequest.from_dict(payload | {"request_fingerprint": _fingerprint(payload)})
+
+
+def test_worker_request_roundtrip_is_data_only_and_fingerprinted():
+    request = _request()
+    restored = TrainingWorkerRequest.from_dict(request.to_dict())
+    assert restored.worker_execution_id == request.worker_execution_id
+    assert restored.request_fingerprint == request.request_fingerprint
+    assert restored.training_config.output_dir is None
+    assert restored.to_dict()["deployment_authorized"] is False
+
+
+@pytest.mark.parametrize("change", ["extra", "wrong_deployment", "unsafe_id", "changed_hash"])
+def test_worker_request_rejects_mutation_and_unsafe_fields(change):
+    payload = _request().to_dict()
+    if change == "extra": payload["executable"] = "python"
+    elif change == "wrong_deployment": payload["deployment_authorized"] = True
+    elif change == "unsafe_id": payload["import_id"] = "..\\outside"
+    else: payload["expected_import_content_fingerprint"] = "0" * 64
+    with pytest.raises(WorkerError):
+        TrainingWorkerRequest.from_dict(payload)
+
+
+def test_json_duplicate_fields_are_rejected(tmp_path: Path):
+    path = tmp_path / "request.json"
+    path.write_text('{"schema_version":"one","schema_version":"two"}', encoding="utf-8")
+    with pytest.raises(WorkerError, match="duplicate"):
+        _read_json(path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object behavior is Windows-specific")
+def test_job_object_assignment_and_kill_on_close_owns_real_child():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), shell=False)
+    job = _WindowsJob()
+    try:
+        job.assign(child._handle)
+        assert child.poll() is None
+        job.terminate(137)
+        child.wait(timeout=5)
+        assert child.returncode is not None
+    finally:
+        job.close()
+        if child.poll() is None:
+            child.kill(); child.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named mutex behavior is Windows-specific")
+def test_named_mutex_is_shared_by_independent_processes(tmp_path: Path):
+    ctypes, wintypes, kernel = _win_kernel()
+    name = _mutex_name(tmp_path / "shared namespace")
+    mutex = kernel.CreateMutexW(None, False, name)
+    assert mutex
+    assert kernel.WaitForSingleObject(mutex, 0) == 0
+    code = "import sys; from mvtec_system.training_worker import _win_kernel; _,_,k=_win_kernel(); h=k.OpenMutexW(0x00100001,False,sys.argv[1]); print(k.WaitForSingleObject(h,100)); k.CloseHandle(h)"
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(Path(__file__).resolve().parents[3] / "src"), str(Path(__file__).resolve().parents[3]))), PYTHONDONTWRITEBYTECODE="1")
+    # Importing the worker module initializes PyTorch; cold Windows child
+    # startup can exceed ten seconds even though the mutex wait itself is 100ms.
+    proc = subprocess.run([sys.executable, "-c", code, name], env=env, text=True, capture_output=True, timeout=45, shell=False)
+    try:
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == str(0x102)  # WAIT_TIMEOUT while parent owns slot.
+    finally:
+        kernel.ReleaseMutex(mutex)
+        kernel.CloseHandle(mutex)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PID and process-time identity APIs are required")
+def test_process_identity_includes_creation_time_and_detects_dead_pid():
+    assert _identity_is_alive({"pid": 0x7FFFFFFF, "creation_filetime": 1}) is False
+    assert _identity_is_alive({"pid": True, "creation_filetime": 1}) is None
+
+
+class _RecoveryMutex:
+    def CreateMutexW(self, *_args): return object()
+    def WaitForSingleObject(self, *_args): return 0
+    def ReleaseMutex(self, *_args): return True
+    def CloseHandle(self, *_args): return True
+
+
+def _recovery_fixture(tmp_path: Path, monkeypatch, *, state_name="RUNNING"):
+    import hashlib
+    import mvtec_system.training_worker as module
+
+    worker_root = tmp_path / "workers"
+    worker_root.mkdir()
+    request = _request()
+    execution = worker_root / "executions" / request.worker_execution_id
+    execution.mkdir(parents=True)
+    (execution / "request.json").write_text(json.dumps(request.to_dict()), encoding="utf-8")
+    namespace_id = hashlib.sha256(str(worker_root.resolve()).casefold().encode()).hexdigest()[:24]
+    state = {
+        "schema_version": STATE_SCHEMA,
+        "worker_execution_id": request.worker_execution_id,
+        "request_fingerprint": request.request_fingerprint,
+        "namespace_id": namespace_id,
+        "state": state_name,
+        "started_at_utc": "2026-12-01T00:00:00Z",
+        "updated_at_utc": "2026-12-01T00:00:01Z",
+        "supervisor_identity": {"pid": 2222, "creation_filetime": 22},
+        "process_identity": {"pid": 3333, "creation_filetime": 33, "worker_execution_id": request.worker_execution_id},
+        "latest_stage": "candidate_receipt_and_promotion",
+        "child_exit_code": None,
+        "candidate": None,
+        "error": None,
+        "resource_summary": {},
+    }
+    (execution / "execution_state.json").write_text(json.dumps(state), encoding="utf-8")
+    config = WorkerSupervisorConfig(worker_root=worker_root, managed_root=tmp_path / "managed", torch_hub_cache=tmp_path / "cache", protected_roots=())
+    monkeypatch.setattr(module, "_win_kernel", lambda: (None, None, _RecoveryMutex()))
+    monkeypatch.setattr(module, "_identity_is_alive", lambda _identity: False)
+    supervisor = WorkerSupervisor(config)
+    return module, supervisor, request, execution
+
+
+def test_reconcile_recovers_known_failure_idempotently(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    payload = {
+        "schema_version": RESULT_SCHEMA,
+        "worker_execution_id": request.worker_execution_id,
+        "request_fingerprint": request.request_fingerprint,
+        "import_id": request.import_id,
+        "validation_id": request.validation_id,
+        "expected_import_content_fingerprint": request.expected_import_content_fingerprint,
+        "expected_dataset_spec_fingerprint": request.expected_dataset_spec_fingerprint,
+        "orchestrator_result": {"status": "failed", "completion_state": "incomplete", "error": {"code": "CONTROLLED_FAILURE", "message": "Controlled fixture failure."}},
+        "candidate_relative_path": None,
+    }
+    (execution / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+    first = supervisor.reconcile(request.worker_execution_id)
+    state_after_first = json.loads((execution / "execution_state.json").read_text("utf-8"))
+    second = supervisor.reconcile(request.worker_execution_id)
+    state_after_second = json.loads((execution / "execution_state.json").read_text("utf-8"))
+    assert first.state == second.state == "FAILED"
+    assert state_after_first == state_after_second
+    assert first.child_exit_code is None  # Recovery must not invent a child exit code.
+
+
+def test_reconcile_does_not_resolve_while_process_identity_is_live(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "_identity_is_alive", lambda _identity: True)
+    before = (execution / "execution_state.json").read_bytes()
+    with pytest.raises(WorkerError, match="still alive") as error:
+        supervisor.reconcile(request.worker_execution_id)
+    assert error.value.code == "WORKER_BUSY"
+    assert (execution / "execution_state.json").read_bytes() == before
+
+
+def test_reconcile_marks_malformed_result_unresolved_without_success(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    (execution / "result.json").write_text('{"status":"failed","status":"passed"}', encoding="utf-8")
+    with pytest.raises(WorkerError):
+        supervisor.reconcile(request.worker_execution_id)
+    state = json.loads((execution / "execution_state.json").read_text("utf-8"))
+    assert state["state"] == "UNRESOLVED"
+    assert state["error"]["code"] == "DUPLICATE_JSON_KEY"
+
+
+def test_reconcile_rejects_result_request_fingerprint_mismatch(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    payload = {
+        "schema_version": RESULT_SCHEMA,
+        "worker_execution_id": request.worker_execution_id,
+        "request_fingerprint": "1" * 64,
+        "import_id": request.import_id,
+        "validation_id": request.validation_id,
+        "expected_import_content_fingerprint": request.expected_import_content_fingerprint,
+        "expected_dataset_spec_fingerprint": request.expected_dataset_spec_fingerprint,
+        "orchestrator_result": {"status": "passed", "completion_state": "complete", "deployment_authorized": False},
+        "candidate_relative_path": "candidates/" + ("2" * 32),
+    }
+    (execution / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+    receipt = supervisor.reconcile(request.worker_execution_id)
+    assert receipt.state == "UNRESOLVED"
+    assert receipt.error["code"] == "RESULT_IDENTITY_MISMATCH"
+    assert receipt.child_exit_code is None
+
+
+def test_reconcile_missing_result_does_not_infer_completion(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    receipt = supervisor.reconcile(request.worker_execution_id)
+    assert receipt.state == "UNRESOLVED"
+    assert receipt.candidate is None
+    assert receipt.child_exit_code is None
+
+
+def test_explicit_resolution_marks_confirmed_resultless_execution_interrupted_and_preserves_outputs(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    partial = Path(supervisor.config.worker_root) / "candidates" / request.worker_execution_id / "partial.bin"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b"partial untrusted output")
+
+    receipt = supervisor.resolve_interrupted(request.worker_execution_id)
+
+    state = json.loads((execution / "execution_state.json").read_text("utf-8"))
+    assert receipt.state == state["state"] == "INTERRUPTED"
+    assert receipt.child_exit_code is None
+    assert receipt.candidate is None
+    assert state["recovery_basis"].startswith("explicit_operator_reconciliation")
+    assert partial.read_bytes() == b"partial untrusted output"
+
+
+def test_forced_termination_resolves_only_after_dead_owners_and_missing_completion_evidence(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="UNRESOLVED")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state["error"] = {
+        "code": "FORCED_TERMINATION_UNRESOLVED",
+        "message": "Worker was forcibly terminated; candidate state could not be proven complete.",
+    }
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    partial = Path(supervisor.config.worker_root) / "candidates" / request.worker_execution_id / "partial.bin"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b"retain untrusted partial output")
+
+    unresolved = supervisor.reconcile(request.worker_execution_id)
+    assert unresolved.state == "UNRESOLVED"
+    assert unresolved.error["code"] == "CANDIDATE_OR_RESULT_UNRESOLVED"
+    interrupted = supervisor.resolve_interrupted(request.worker_execution_id)
+
+    assert interrupted.state == "INTERRUPTED"
+    assert interrupted.child_exit_code is None
+    assert interrupted.candidate is None
+    assert partial.read_bytes() == b"retain untrusted partial output"
+
+
+def test_explicit_interruption_refuses_result_or_completed_candidate_receipt(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    (execution / "result.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(WorkerError):
+        supervisor.resolve_interrupted(request.worker_execution_id)
+    assert json.loads((execution / "execution_state.json").read_text("utf-8"))["state"] == "UNRESOLVED"
+
+
+def test_reconcile_ambiguous_process_identity_fails_closed(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "_identity_is_alive", lambda _identity: None)
+    receipt = supervisor.reconcile(request.worker_execution_id)
+    assert receipt.state == "UNRESOLVED"
+    assert receipt.error["code"] == "PROCESS_OWNERSHIP_UNRESOLVED"
+    assert receipt.child_exit_code is None
+
+
+@pytest.mark.parametrize("missing_field", ["process_identity", "supervisor_identity"])
+def test_reconcile_missing_process_owner_identity_fails_closed(tmp_path, monkeypatch, missing_field):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "_identity_is_alive", lambda identity: False if isinstance(identity, dict) else None)
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state[missing_field] = None
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    receipt = supervisor.reconcile(request.worker_execution_id)
+
+    assert receipt.state == "UNRESOLVED"
+    assert receipt.error["code"] == "PROCESS_OWNERSHIP_UNRESOLVED"
+
+
+def test_reconcile_conflicting_owner_liveness_fails_closed(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    state = json.loads((execution / "execution_state.json").read_text("utf-8"))
+    process_identity = state["process_identity"]
+
+    def conflicting(identity):
+        return False if identity == process_identity else True
+
+    monkeypatch.setattr(module, "_identity_is_alive", conflicting)
+    before = (execution / "execution_state.json").read_bytes()
+
+    with pytest.raises(WorkerError, match="still alive") as error:
+        supervisor.reconcile(request.worker_execution_id)
+
+    assert error.value.code == "WORKER_BUSY"
+    assert (execution / "execution_state.json").read_bytes() == before
+
+
+def test_reconcile_stale_dead_owner_does_not_infer_success(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    receipt = supervisor.reconcile(request.worker_execution_id)
+
+    assert receipt.state == "UNRESOLVED"
+    assert receipt.candidate is None
+    assert receipt.child_exit_code is None
+
+
+@pytest.mark.parametrize(("win_error", "expected"), [(5, None), (87, False)])
+def test_process_identity_open_error_is_not_mistaken_for_death(monkeypatch, win_error, expected):
+    import mvtec_system.training_worker as module
+
+    class FakeWinTypes:
+        HANDLE = object
+        DWORD = object
+        BOOL = object
+
+    class FakeCtypes:
+        @staticmethod
+        def get_last_error(): return win_error
+
+    class FakeKernel:
+        @staticmethod
+        def OpenProcess(*_args): return 0
+
+    monkeypatch.setattr(module, "_win_kernel", lambda: (FakeCtypes, FakeWinTypes, FakeKernel()))
+    assert module._identity_is_alive({"pid": 123, "creation_filetime": 456}) is expected
+
+
+def test_missing_execution_state_blocks_namespace_reuse(tmp_path, monkeypatch):
+    _module, supervisor, _request_obj, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    orphan = Path(supervisor.config.worker_root) / "executions" / ("d" * 32)
+    orphan.mkdir()
+    with pytest.raises(WorkerError) as error:
+        supervisor._assert_namespace_reconciled(Path(supervisor.config.worker_root))
+    assert error.value.code == "UNRESOLVED_PREVIOUS_EXECUTION"
+
+
+def test_inspection_does_not_trust_success_state_without_result_and_candidate(tmp_path, monkeypatch):
+    _module, _supervisor, request, _execution = _recovery_fixture(tmp_path, monkeypatch, state_name="SUCCEEDED")
+    with pytest.raises(WorkerError) as error:
+        inspect_worker(Path(_supervisor.config.worker_root), request.worker_execution_id)
+    assert error.value.code == "SUCCESS_RESULT_MISSING"
+
+
+def _passed_result(request: TrainingWorkerRequest, *, worker_id=None, fingerprint=None, status="passed", completion="complete", candidate_relative_path=None):
+    return {
+        "schema_version": RESULT_SCHEMA,
+        "worker_execution_id": worker_id or request.worker_execution_id,
+        "request_fingerprint": fingerprint or request.request_fingerprint,
+        "import_id": request.import_id,
+        "validation_id": request.validation_id,
+        "expected_import_content_fingerprint": request.expected_import_content_fingerprint,
+        "expected_dataset_spec_fingerprint": request.expected_dataset_spec_fingerprint,
+        "orchestrator_result": {
+            "status": status,
+            "completion_state": completion,
+            "execution_id": "e" * 32,
+            "import_id": request.import_id,
+            "validation_id": request.validation_id,
+            "dataset_spec_fingerprint": request.expected_dataset_spec_fingerprint,
+            "deployment_authorized": False,
+            "error": {"code": "CONTROLLED_FAILURE", "message": "Synthetic contract fixture."} if status == "failed" else None,
+        },
+        "candidate_relative_path": candidate_relative_path,
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_request", "missing_state", "malformed_request", "malformed_state",
+        "duplicate_nested_result_key", "unsupported_request_schema", "unsupported_state_schema",
+        "unsupported_result_schema", "invalid_execution_id", "state_fingerprint_mismatch",
+        "result_worker_identity_mismatch", "successful_exit_without_candidate",
+        "failure_with_forged_complete_flag", "interruption_with_forged_complete_flag", "success_flag_without_candidate",
+    ],
+)
+def test_reconcile_adversarial_durable_record_matrix(tmp_path, monkeypatch, case):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
+    state_path = execution / "execution_state.json"
+    request_path = execution / "request.json"
+    result_path = execution / "result.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    req = json.loads(request_path.read_text("utf-8"))
+    if case == "missing_request": request_path.unlink()
+    elif case == "missing_state": state_path.unlink()
+    elif case == "malformed_request": request_path.write_text('{"schema_version":"broken"', encoding="utf-8")
+    elif case == "malformed_state": state_path.write_text('{"state":"RUNNING"', encoding="utf-8")
+    elif case == "unsupported_request_schema":
+        req["schema_version"] = "future-request-v99"
+        request_path.write_text(json.dumps(req), encoding="utf-8")
+    elif case == "unsupported_state_schema":
+        state["schema_version"] = "future-state-v99"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+    elif case == "invalid_execution_id":
+        with pytest.raises(WorkerError, match="generated 32-character"):
+            supervisor.reconcile("../" + request.worker_execution_id)
+        return
+    elif case == "state_fingerprint_mismatch":
+        state["request_fingerprint"] = "1" * 64
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+    else:
+        payload = _passed_result(request, candidate_relative_path="candidates/" + ("e" * 32))
+        if case == "duplicate_nested_result_key":
+            result_path.write_text('{"orchestrator_result":{"state":{"x":1,"x":2}}}', encoding="utf-8")
+        elif case == "unsupported_result_schema":
+            payload["schema_version"] = "future-result-v99"
+            result_path.write_text(json.dumps(payload), encoding="utf-8")
+        elif case == "result_worker_identity_mismatch":
+            payload["worker_execution_id"] = "9" * 32
+            result_path.write_text(json.dumps(payload), encoding="utf-8")
+        elif case in {"failure_with_forged_complete_flag", "interruption_with_forged_complete_flag", "success_flag_without_candidate"}:
+            if case == "failure_with_forged_complete_flag":
+                payload = _passed_result(request, status="failed", completion="complete")
+            elif case == "interruption_with_forged_complete_flag":
+                payload = _passed_result(request, status="failed", completion="complete")
+                payload["orchestrator_result"]["error"] = {"code": "STOP_REQUESTED", "message": "Controlled interruption fixture."}
+            state["state"] = "SUCCEEDED"
+            if case == "interruption_with_forged_complete_flag":
+                state["state"] = "INTERRUPTED"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            result_path.write_text(json.dumps(payload), encoding="utf-8")
+        elif case == "successful_exit_without_candidate":
+            state["child_exit_code"] = 0
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            result_path.write_text(json.dumps(payload), encoding="utf-8")
+    if case in {"duplicate_nested_result_key", "unsupported_result_schema", "result_worker_identity_mismatch", "successful_exit_without_candidate", "failure_with_forged_complete_flag", "interruption_with_forged_complete_flag", "success_flag_without_candidate"}:
+        pass
+    elif case not in {"missing_request", "missing_state", "malformed_request", "malformed_state"}:
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    try:
+        receipt = supervisor.reconcile(request.worker_execution_id)
+        assert receipt.state != "SUCCEEDED", case
+        if case == "interruption_with_forged_complete_flag":
+            assert receipt.state == "INTERRUPTED"
+    except WorkerError:
+        pass
+    if state_path.exists():
+        try:
+            persisted = json.loads(state_path.read_text("utf-8"))
+        except json.JSONDecodeError:
+            persisted = None
+        assert persisted is None or persisted.get("state") != "SUCCEEDED", case
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PID creation identity semantics are Windows-specific")
+def test_pid_reuse_creation_identity_mismatch_is_not_live():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), shell=False)
+    try:
+        identity = _process_identity(child)
+        wrong = dict(identity, creation_filetime=identity["creation_filetime"] + 1)
+        assert _identity_is_alive(identity) is True
+        assert _identity_is_alive(wrong) is False
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+
+
+def test_wait_returns_unresolved_when_process_has_exited():
+    from types import SimpleNamespace
+
+    receipt = SimpleNamespace(state="UNRESOLVED")
+    handle = SimpleNamespace(
+        poll=lambda: receipt,
+        supervisor=SimpleNamespace(config=SimpleNamespace(monitor_interval_seconds=0.01)),
+    )
+    started = time.monotonic()
+    result = TrainingWorkerHandle.wait(handle, timeout=2.0)
+    elapsed = time.monotonic() - started
+
+    assert result is receipt
+    assert elapsed < 0.25

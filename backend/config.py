@@ -26,12 +26,18 @@ class ConfigurationError(ValueError):
 
 
 ENV_KEYS = frozenset({
-    "APP_HOST", "APP_PORT", "CORS_ORIGINS", "MAX_UPLOAD_SIZE_MB", "BANK_DIR",
+    "APP_HOST", "APP_PORT", "CORS_ORIGINS", "MAX_UPLOAD_SIZE_MB",
+    "INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB",
+    "INSPECTRA_DATASET_IMPORT_MAX_FILE_MB",
+    "INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB", "BANK_DIR",
     "INSPECTRA_EXACT_KNN_ARTIFACT_DIR", "MVTEC_PIPELINE_ARTIFACT_DIR",
     "INSPECTRA_LOCALIZATION_METHOD", "PATCHCORE_LOCALIZATION_ARTIFACT_DIR",
     "PREDICTIONS_DIR", "MONGODB_URI", "MONGODB_DATABASE", "MONGODB_COLLECTION",
     "MONGODB_TIMEOUT_MS", "INSPECTRA_PYTHON", "INSPECTRA_FRONTEND_HOST",
-    "INSPECTRA_FRONTEND_PORT",
+    "INSPECTRA_FRONTEND_PORT", "INSPECTRA_ADMIN_TOKEN",
+    "INSPECTRA_TRAINING_MANAGEMENT_ENABLED", "INSPECTRA_TRAINING_MANAGEMENT_ROOT",
+    "INSPECTRA_TRAINING_DINO_CACHE_DIR", "INSPECTRA_TRAINING_NAMESPACE",
+    "INSPECTRA_TRAINING_DISPATCH_POLL_MS", "INSPECTRA_TRAINING_ACTIVATION_ALLOWLIST",
 })
 ALIASES = {"INSPECTRA_EXACT_KNN_ARTIFACT_DIR": "MVTEC_PIPELINE_ARTIFACT_DIR"}
 
@@ -209,6 +215,9 @@ class Settings:
     app_port: int = 8000
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:5173"])
     max_upload_size_mb: int = 10
+    dataset_import_max_archive_mb: int = 10
+    dataset_import_max_file_mb: int = 10
+    dataset_import_max_total_mb: int = 10
     bank_dir: Path = field(default_factory=lambda: _project_root() / "artifacts" / "dinov2_knn" / "banks")
     exact_knn_artifact_dir: Path = field(default_factory=lambda: _project_root() / "artifacts" / "production" / "mvtec_ad_candidate_20261126T153603Z")
     localization_method: str = "disabled"
@@ -221,12 +230,36 @@ class Settings:
     frontend_host: str = "localhost"
     frontend_port: int = 5173
     python_executable: str | None = None
+    training_admin_token: str | None = field(default=None, repr=False)
+    training_management_enabled: bool = False
+    training_management_root: Path | None = None
+    training_dino_cache_dir: Path | None = None
+    training_namespace: str = "inspectra-local"
+    training_dispatch_poll_ms: int = 250
+    training_activation_allowlist: tuple[tuple[str, str, str, str], ...] = ()
     env_file: Path | None = None
     sources: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_size_mb * 1024 * 1024
+
+    @property
+    def dataset_import_max_archive_bytes(self) -> int:
+        return self.dataset_import_max_archive_mb * 1024 * 1024
+
+    @property
+    def dataset_import_max_file_bytes(self) -> int:
+        return self.dataset_import_max_file_mb * 1024 * 1024
+
+    @property
+    def dataset_import_max_total_bytes(self) -> int:
+        return self.dataset_import_max_total_mb * 1024 * 1024
+
+    @property
+    def dataset_import_max_request_bytes(self) -> int:
+        # Reserve a fixed, bounded allowance for multipart headers and form fields.
+        return self.dataset_import_max_archive_bytes + 1024 * 1024
 
     @property
     def mvtec_pipeline_artifact_dir(self) -> Path:
@@ -256,6 +289,25 @@ def build_settings(
     port = _positive_int(text("APP_PORT", "8000"), "APP_PORT", 65535)
     front_port = _positive_int(text("INSPECTRA_FRONTEND_PORT", "5173"), "INSPECTRA_FRONTEND_PORT", 65535)
     max_upload = _positive_int(text("MAX_UPLOAD_SIZE_MB", "10"), "MAX_UPLOAD_SIZE_MB")
+    for key in (
+        "INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB",
+        "INSPECTRA_DATASET_IMPORT_MAX_FILE_MB",
+        "INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB",
+    ):
+        if key not in values:
+            sources[key] = f"compatibility_default:{sources.get('MAX_UPLOAD_SIZE_MB', 'safe_default')}"
+    dataset_archive = _positive_int(
+        text("INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB", str(max_upload)),
+        "INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB", 1024,
+    )
+    dataset_single_file = _positive_int(
+        text("INSPECTRA_DATASET_IMPORT_MAX_FILE_MB", str(max_upload)),
+        "INSPECTRA_DATASET_IMPORT_MAX_FILE_MB", 8192,
+    )
+    dataset_total = _positive_int(
+        text("INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB", str(max_upload)),
+        "INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB", 51200,
+    )
     mongo_timeout = _positive_int(text("MONGODB_TIMEOUT_MS", "2000"), "MONGODB_TIMEOUT_MS")
     cors = _cors_origins(text("CORS_ORIGINS", "http://localhost:5173"))
     localization = text("INSPECTRA_LOCALIZATION_METHOD", "disabled").strip().lower()
@@ -283,17 +335,75 @@ def build_settings(
         raise ConfigurationError("INSPECTRA_PYTHON is explicitly empty.")
     if python is not None:
         sources.setdefault("INSPECTRA_PYTHON", "process_environment" if "INSPECTRA_PYTHON" in env else f"env_file:{selected_file.name if selected_file else '.env'}")
+    admin_token = values.get("INSPECTRA_ADMIN_TOKEN")
+    if admin_token is not None and (len(admin_token) < 32 or any(ord(ch) < 33 or ord(ch) > 126 for ch in admin_token)):
+        raise ConfigurationError("INSPECTRA_ADMIN_TOKEN must be at least 32 printable non-space ASCII characters.")
+    enabled_raw = text("INSPECTRA_TRAINING_MANAGEMENT_ENABLED", "false").strip().lower()
+    if enabled_raw not in {"true", "false"}:
+        raise ConfigurationError("INSPECTRA_TRAINING_MANAGEMENT_ENABLED must be 'true' or 'false'.")
+    management_enabled = enabled_raw == "true"
+    management_root = None
+    dino_cache = None
+    namespace = text("INSPECTRA_TRAINING_NAMESPACE", "inspectra-local")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", namespace):
+        raise ConfigurationError("INSPECTRA_TRAINING_NAMESPACE must be a safe 1–64 character identifier.")
+    dispatch_poll_ms = _positive_int(text("INSPECTRA_TRAINING_DISPATCH_POLL_MS", "250"),
+                                     "INSPECTRA_TRAINING_DISPATCH_POLL_MS", 5000)
+    allowlist_raw = text("INSPECTRA_TRAINING_ACTIVATION_ALLOWLIST", "[]")
+    try:
+        raw_bindings = json.loads(allowlist_raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigurationError("INSPECTRA_TRAINING_ACTIVATION_ALLOWLIST must be a JSON array.") from exc
+    if not isinstance(raw_bindings, list):
+        raise ConfigurationError("INSPECTRA_TRAINING_ACTIVATION_ALLOWLIST must be a JSON array.")
+    bindings: list[tuple[str, str, str, str]] = []
+    seen_bindings: set[tuple[str, str]] = set()
+    for item in raw_bindings:
+        if (not isinstance(item, dict) or set(item) != {"model_id", "version_id", "exact_knn_manifest_sha256", "raw_patchcore_manifest_sha256"}
+                or any(not isinstance(item.get(name), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", item[name])
+                       for name in ("model_id", "version_id"))
+                or any(not isinstance(item.get(name), str) or not re.fullmatch(r"[0-9a-f]{64}", item[name])
+                       for name in ("exact_knn_manifest_sha256", "raw_patchcore_manifest_sha256"))):
+            raise ConfigurationError("Training activation allowlist contains an invalid exact-version binding.")
+        key = (item["model_id"], item["version_id"])
+        if key in seen_bindings:
+            raise ConfigurationError("Training activation allowlist contains a duplicate model version.")
+        seen_bindings.add(key)
+        bindings.append((item["model_id"], item["version_id"],
+                         item["exact_knn_manifest_sha256"], item["raw_patchcore_manifest_sha256"]))
+    if management_enabled:
+        if not admin_token:
+            raise ConfigurationError("Enabled training management requires INSPECTRA_ADMIN_TOKEN.")
+        root_value = values.get("INSPECTRA_TRAINING_MANAGEMENT_ROOT")
+        cache_value = values.get("INSPECTRA_TRAINING_DINO_CACHE_DIR")
+        if not root_value or not cache_value:
+            raise ConfigurationError("Enabled training management requires its isolated data root and DINO cache path.")
+        management_root = _resolve_path(root_value, root, "INSPECTRA_TRAINING_MANAGEMENT_ROOT")
+        dino_cache = _resolve_path(cache_value, root, "INSPECTRA_TRAINING_DINO_CACHE_DIR")
+        protected_roots = (root, exact_path, patch_path, bank_path, predictions_path)
+        if any(management_root == item or management_root.is_relative_to(item) or item.is_relative_to(management_root)
+               for item in protected_roots):
+            raise ConfigurationError("Training management storage must be isolated from the repository and configured runtime resources.")
+        if any(dino_cache == item or dino_cache.is_relative_to(item) or item.is_relative_to(dino_cache)
+               for item in (management_root, root)):
+            raise ConfigurationError("Training DINO cache must be separate from management data and the repository.")
     for name in ALIASES:
         if name in values:
             sources.setdefault(name, sources.get(name, "safe_default"))
     return Settings(
         app_host=host, app_port=port, cors_origins=cors, max_upload_size_mb=max_upload,
+        dataset_import_max_archive_mb=dataset_archive,
+        dataset_import_max_file_mb=dataset_single_file,
+        dataset_import_max_total_mb=dataset_total,
         bank_dir=bank_path, exact_knn_artifact_dir=exact_path,
         localization_method=localization, patchcore_localization_artifact_dir=patch_path,
         predictions_dir=predictions_path, mongodb_uri=mongo_uri, mongodb_database=db,
         mongodb_collection=collection, mongodb_timeout_ms=mongo_timeout,
         frontend_host=front_host, frontend_port=front_port, python_executable=python,
-        env_file=selected_file, sources=sources,
+        training_admin_token=admin_token, training_management_enabled=management_enabled,
+        training_management_root=management_root, training_dino_cache_dir=dino_cache,
+        training_namespace=namespace, training_dispatch_poll_ms=dispatch_poll_ms,
+        training_activation_allowlist=tuple(bindings), env_file=selected_file, sources=sources,
     )
 
 
@@ -315,6 +425,9 @@ def configuration_diagnostics(settings: Settings | None = None) -> dict[str, obj
             "APP_PORT": {"value": cfg.app_port, "source": cfg.sources.get("APP_PORT", "safe_default")},
             "CORS_ORIGINS": {"value": cfg.cors_origins, "source": cfg.sources.get("CORS_ORIGINS", "safe_default")},
             "MAX_UPLOAD_SIZE_MB": {"value": cfg.max_upload_size_mb, "source": cfg.sources.get("MAX_UPLOAD_SIZE_MB", "safe_default")},
+            "INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB": {"value": cfg.dataset_import_max_archive_mb, "source": cfg.sources.get("INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB", "safe_default")},
+            "INSPECTRA_DATASET_IMPORT_MAX_FILE_MB": {"value": cfg.dataset_import_max_file_mb, "source": cfg.sources.get("INSPECTRA_DATASET_IMPORT_MAX_FILE_MB", "safe_default")},
+            "INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB": {"value": cfg.dataset_import_max_total_mb, "source": cfg.sources.get("INSPECTRA_DATASET_IMPORT_MAX_TOTAL_MB", "safe_default")},
             "BANK_DIR": {"value": str(cfg.bank_dir), "source": cfg.sources.get("BANK_DIR", "safe_default")},
             "INSPECTRA_EXACT_KNN_ARTIFACT_DIR": {"value": str(cfg.exact_knn_artifact_dir), "source": cfg.sources.get("INSPECTRA_EXACT_KNN_ARTIFACT_DIR", "safe_default")},
             "INSPECTRA_LOCALIZATION_METHOD": {"value": cfg.localization_method, "source": cfg.sources.get("INSPECTRA_LOCALIZATION_METHOD", "safe_default")},
@@ -327,6 +440,7 @@ def configuration_diagnostics(settings: Settings | None = None) -> dict[str, obj
             "INSPECTRA_FRONTEND_HOST": {"value": cfg.frontend_host, "source": cfg.sources.get("INSPECTRA_FRONTEND_HOST", "safe_default")},
             "INSPECTRA_FRONTEND_PORT": {"value": cfg.frontend_port, "source": cfg.sources.get("INSPECTRA_FRONTEND_PORT", "safe_default")},
             "INSPECTRA_PYTHON": {"value": "configured" if cfg.python_executable else None, "source": cfg.sources.get("INSPECTRA_PYTHON", "safe_default")},
+            "INSPECTRA_ADMIN_TOKEN": {"value": "configured; redacted" if cfg.training_admin_token else None, "source": cfg.sources.get("INSPECTRA_ADMIN_TOKEN", "safe_default")},
         },
         "readiness": {
             "exact_knn_path_exists": cfg.exact_knn_artifact_dir.is_dir(),

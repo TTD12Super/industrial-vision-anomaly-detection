@@ -37,9 +37,18 @@ class ActiveRuntimeService:
         delegate = getattr(runtime, "delegate", runtime)
         return getattr(delegate, "context", None)
 
+    def _current_context(self) -> Any | None:
+        """Resolve activation-selected provenance dynamically when a proxy is used."""
+        if self.runtime is None:
+            return None
+        context = getattr(self.runtime, "context", None)
+        if context is not None:
+            return context
+        return self._context
+
     @property
     def categories(self) -> list[str]:
-        context = self._context
+        context = self._current_context()
         if context is not None:
             return list(context.categories)
         return list(getattr(self.runtime, "categories", ()))
@@ -59,7 +68,7 @@ class ActiveRuntimeService:
             status = {"ready": False}
         authorized = status.get("deployment_authorized") is True
         ready = status.get("ready") is True and (authorized or self._allow_test_runtime)
-        context = self._context
+        context = self._current_context()
         if context is not None:
             localization_reason = context.localization_reason
             localization_configured = bool(context.localization_schema) or localization_reason not in {
@@ -104,7 +113,7 @@ class ActiveRuntimeService:
 
     def localization_status(self) -> dict[str, Any]:
         status = self.status()
-        context = self._context
+        context = self._current_context()
         configured = bool(status.get("localization_configured", context and context.localization_schema))
         return {
             "enabled": configured,
@@ -157,9 +166,10 @@ class ActiveRuntimeService:
         return normalized
 
     def provenance(self, inference: dict[str, Any]) -> dict[str, Any]:
-        context = self._context
+        context = self._current_context()
         if context is None:
-            return {}
+            provenance = getattr(self.runtime, "provenance", None)
+            return provenance(inference) if callable(provenance) else {}
         dataset = context.dataset_identity or {}
         fingerprint = dataset.get("content_fingerprint") or dataset.get("dataset_fingerprint")
         scope = dataset.get("fingerprint_scope") or dataset.get("content_fingerprint_scope")
@@ -212,7 +222,7 @@ class ActiveRuntimeService:
             "pixel_threshold": result.get("pixel_threshold"),
             "image_size": 320,
             "artifact_manifest_sha256": (
-                self._localization_manifest_id(self._context)
+                self._localization_manifest_id(self._current_context())
                 if result.get("localization_status") == "success" else None
             ),
         }

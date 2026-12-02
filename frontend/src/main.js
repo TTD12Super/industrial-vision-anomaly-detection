@@ -3,13 +3,15 @@ import { addBatchFiles, processBatch, removeBatchItem } from "./batch.mjs";
 import { renderLocalizationNote, renderResultArtifacts } from "./localization.js";
 import { createCategoryInventory } from "./category-inventory.mjs";
 import { confidenceLabel, modeLabel, renderProvenance, safeMetadata } from "./presentation.mjs";
+import { mountTrainingManagement } from "./training-management.mjs";
 const NAV = [
   ["dashboard", "Dashboard", "grid"], ["inspect", "Inspect Product", "scan"],
   ["history", "Inspection History", "clock"], ["categories", "Product Categories", "boxes"], ["status", "System Status", "pulse"],
+  ["training", "Training & Models", "settings"],
 ];
 const PAGE_META = {
   dashboard: ["Overview", "Inspection dashboard"], inspect: ["New analysis", "Inspect product"],
-  history: ["Records", "Inspection history"], categories: ["Catalog", "Product categories"], status: ["Connectivity", "System status"],
+  history: ["Records", "Inspection history"], categories: ["Catalog", "Product categories"], status: ["Connectivity", "System status"], training: ["Management", "Training & models"],
 };
 const ICONS = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
@@ -343,6 +345,7 @@ async function route() {
   else if (state.route === "inspect") await renderInspect(container);
   else if (state.route === "history") await renderHistory(container);
   else if (state.route === "categories") await renderCategories(container);
+  else if (state.route === "training") mountTrainingManagement(container);
   else await renderStatus(container);
   renderModal(state.modal);
 }

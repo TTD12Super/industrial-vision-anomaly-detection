@@ -16,6 +16,7 @@ from .dataset_spec import (
     DatasetFile,
     DatasetSpec,
     DatasetValidationResult,
+    DatasetValidationLimits,
     MaskAssociation,
     ValidationIssue,
     discover_category_directories,
@@ -25,6 +26,17 @@ from .dataset_spec import (
     validate_category_mapping,
     validate_category_name,
     validate_dataset,
+)
+from .managed_validation import (
+    VALIDATION_SCHEMA,
+    DatasetValidationConfig,
+    DatasetValidationReceipt,
+    ManagedDatasetValidationRequest,
+    ManagedValidationError,
+    ValidationCurrentness,
+    require_current_training_dataset,
+    validate_managed_dataset,
+    verify_validation_current,
 )
 
 __all__ = [
@@ -41,6 +53,7 @@ __all__ = [
     "DatasetFile",
     "DatasetSpec",
     "DatasetValidationResult",
+    "DatasetValidationLimits",
     "MaskAssociation",
     "ValidationIssue",
     "discover_category_directories",
@@ -50,6 +63,15 @@ __all__ = [
     "validate_category_mapping",
     "validate_category_name",
     "validate_dataset",
+    "VALIDATION_SCHEMA",
+    "DatasetValidationConfig",
+    "DatasetValidationReceipt",
+    "ManagedDatasetValidationRequest",
+    "ManagedValidationError",
+    "ValidationCurrentness",
+    "require_current_training_dataset",
+    "validate_managed_dataset",
+    "verify_validation_current",
 ]
 from .preprocessing import (
     create_classification_manifest,
@@ -57,3 +79,25 @@ from .preprocessing import (
 )
 
 __all__ = ["create_classification_manifest", "discover_dataset_root"]
+
+from .dataset_import import (
+    IMPORT_SCHEMA,
+    DatasetImportError,
+    DatasetImportFile,
+    DatasetImportLimits,
+    DatasetImportManifest,
+    DatasetImportRequest,
+    DatasetImportResult,
+    import_dataset,
+)
+
+__all__ += [
+    "IMPORT_SCHEMA",
+    "DatasetImportError",
+    "DatasetImportFile",
+    "DatasetImportLimits",
+    "DatasetImportManifest",
+    "DatasetImportRequest",
+    "DatasetImportResult",
+    "import_dataset",
+]

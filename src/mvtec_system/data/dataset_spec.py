@@ -19,6 +19,7 @@ from .preprocessing import SUPPORTED_IMAGE_EXTENSIONS
 DatasetProfile = Literal["train_only_anomaly", "labeled_evaluation"]
 ValidationLevel = Literal["structural", "full"]
 DATASET_SPEC_SCHEMA = "inspectra-dataset-spec-v1"
+DATASET_VALIDATION_POLICY = "inspectra-dataset-validation-policy-v1"
 _IGNORED_DIRECTORY_NAMES = {"__macosx"}
 _METADATA_FILE_NAMES = {
     "license.txt", "readme.txt", "readme.md", "license.md",
@@ -214,6 +215,27 @@ class DatasetValidationResult:
             ],
             "dataset_spec": self.spec.to_dict() if include_spec and self.spec else None,
         }
+
+
+@dataclass(frozen=True)
+class DatasetValidationLimits:
+    """Resource bounds for a sequential full image/mask validation pass."""
+
+    max_files: int = 80_000
+    max_total_file_bytes: int = 50 * 1024**3
+    max_file_bytes: int = 8 * 1024**3
+    max_pixels_per_image: int = 40_000_000
+    max_decoded_memory_bytes: int = 160_000_000
+    max_total_pixels: int = 500_000_000
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_files", "max_total_file_bytes", "max_file_bytes",
+            "max_pixels_per_image", "max_decoded_memory_bytes", "max_total_pixels",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer.")
 
 
 def validate_category_name(name: Any) -> str:
@@ -588,12 +610,18 @@ def _relative_or_none(path: Path | None, root: Path) -> str | None:
         return None
 
 
+class _ValidationResourceLimit(ValueError):
+    """Raised internally when a decoded image exceeds configured safety bounds."""
+
+
 def _decode_full(
     path: Path,
     relative: str,
     is_mask: bool,
     issues: list[ValidationIssue],
     severity: Literal["error", "warning"],
+    limits: DatasetValidationLimits,
+    pixels_already_decoded: int,
 ) -> tuple[int, int] | None:
     import warnings
 
@@ -603,10 +631,20 @@ def _decode_full(
             with Image.open(path) as image:
                 if image.n_frames != 1:
                     raise ValueError("Multi-frame images are not supported by this dataset profile.")
-                image.load()
                 size = image.size
                 if len(size) != 2 or min(size) < 1:
                     raise ValueError("Image dimensions must be positive.")
+                pixel_count = size[0] * size[1]
+                # Conservative bound for decoder storage plus RGB conversion
+                # intermediates; masks also use this estimate for uniformity.
+                bytes_per_pixel = 8
+                if pixel_count > limits.max_pixels_per_image:
+                    raise _ValidationResourceLimit("Image exceeds the configured per-image pixel limit.")
+                if pixel_count * bytes_per_pixel > limits.max_decoded_memory_bytes:
+                    raise _ValidationResourceLimit("Image exceeds the configured decoded-memory estimate.")
+                if pixels_already_decoded + pixel_count > limits.max_total_pixels:
+                    raise _ValidationResourceLimit("Dataset exceeds the configured full-validation pixel-work limit.")
+                image.load()
                 if not is_mask:
                     expected_formats = {
                         ".png": {"PNG"}, ".jpg": {"JPEG"}, ".jpeg": {"JPEG"},
@@ -625,6 +663,9 @@ def _decode_full(
                     if not any(value > 0 for value in values):
                         raise ValueError("A defect mask must contain at least one foreground pixel.")
                 return size
+    except _ValidationResourceLimit as error:
+        _new_issue(issues, "VALIDATION_RESOURCE_LIMIT_EXCEEDED", "error", str(error), relative)
+        return None
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
         _new_issue(issues, "CORRUPT_IMAGE" if not is_mask else "INVALID_MASK", severity,
                    f"Full validation could not accept this file ({type(error).__name__}).", relative)
@@ -647,6 +688,7 @@ def validate_dataset(
     display_name: str | None = None,
     validation_fraction: float = 0.30,
     seed: int = 42,
+    resource_limits: DatasetValidationLimits | None = None,
 ) -> DatasetValidationResult:
     """Discover, hash, and validate a compatible dataset without changing it."""
 
@@ -654,6 +696,7 @@ def validate_dataset(
         raise ValueError(f"Unsupported dataset profile: {profile!r}.")
     if validation_level not in {"structural", "full"}:
         raise ValueError(f"Unsupported validation level: {validation_level!r}.")
+    limits = resource_limits or DatasetValidationLimits()
     if not 0.0 < validation_fraction < 1.0:
         raise ValueError("validation_fraction must be between zero and one.")
     supplied_root = Path(dataset_root).expanduser()
@@ -898,18 +941,42 @@ def validate_dataset(
     # Full validation decodes one image at a time and never rewrites source files.
     decoded_sizes: dict[str, tuple[int, int]] = {}
     if validation_level == "full":
+        validation_records = list(files_by_path.values())
+        total_file_bytes = sum(record.size_bytes for record in validation_records)
+        within_inventory_budget = (
+            len(validation_records) <= limits.max_files
+            and total_file_bytes <= limits.max_total_file_bytes
+            and all(record.size_bytes <= limits.max_file_bytes for record in validation_records)
+        )
+        if not within_inventory_budget:
+            _new_issue(
+                issues,
+                "VALIDATION_RESOURCE_LIMIT_EXCEEDED",
+                "error",
+                "Dataset inventory exceeds the configured full-validation file or byte budget.",
+            )
+        decoded_pixels = 0
         for category_name, data in category_data.items():
             decoded_mask_sizes: dict[str, tuple[int, int]] = {}
-            for record in (*data["train_good"], *data["test_good"], *data["test_defects"]):
+            for record in ((*data["train_good"], *data["test_good"], *data["test_defects"])
+                           if within_inventory_budget else ()):
                 severity = "error" if profile == "labeled_evaluation" or record in data["train_good"] else "warning"
-                size = _decode_full(root / Path(record.relative_path), record.relative_path, False, issues, severity)
+                size = _decode_full(
+                    root / Path(record.relative_path), record.relative_path, False,
+                    issues, severity, limits, decoded_pixels,
+                )
                 if size is not None:
                     decoded_sizes[record.relative_path] = size
-            for mask in data["masks"]:
+                    decoded_pixels += size[0] * size[1]
+            for mask in data["masks"] if within_inventory_budget else ():
                 severity = "error" if profile == "labeled_evaluation" else "warning"
-                mask_size = _decode_full(root / Path(mask.relative_path), mask.relative_path, True, issues, severity)
+                mask_size = _decode_full(
+                    root / Path(mask.relative_path), mask.relative_path, True,
+                    issues, severity, limits, decoded_pixels,
+                )
                 if mask_size is not None:
                     decoded_mask_sizes[mask.relative_path] = mask_size
+                    decoded_pixels += mask_size[0] * mask_size[1]
             for association in data["mask_associations"]:
                 mask_size = decoded_mask_sizes.get(association.mask_path)
                 source_size = decoded_sizes.get(association.image_path)

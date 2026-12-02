@@ -953,4 +953,14 @@ tbody tr:hover { background: #f4f6f7; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+.management-notice { margin: 0 0 18px; padding: 13px 16px; border: 1px solid #c9d8e3; border-radius: 12px; color: #43596a; background: #f5f9fc; font-size: 13px; }
+.management-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.management-card { min-width: 0; margin-bottom: 16px; padding: 20px; border: 1px solid var(--border, #dfe6eb); border-radius: 16px; background: var(--surface, #fff); box-shadow: 0 4px 16px rgba(20, 43, 60, .035); }
+.management-card h2 { margin: 0 0 15px; font-size: 17px; }
+.management-card p { color: #637584; font-size: 13px; line-height: 1.55; }
+.management-row { display: flex; align-items: end; gap: 12px; }
+.management-field { display: grid; flex: 1; gap: 6px; margin: 0 0 12px; color: #536676; font-size: 12px; font-weight: 650; }
+.management-actions { display: flex; flex-wrap: wrap; gap: 9px; margin: 2px 0 12px; }
+.management-output { max-height: 280px; overflow: auto; margin-top: 12px; padding: 11px 12px; border-radius: 10px; background: #f5f7f9; color: #364a59; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
+@media (max-width: 760px) { .management-grid { grid-template-columns: 1fr; gap: 0; } .management-row { align-items: stretch; flex-direction: column; gap: 0; } }
 

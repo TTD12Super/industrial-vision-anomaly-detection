@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { confidenceLabel, modeLabel, renderProvenance, safeMetadata } from "../src/presentation.mjs";
+import { confidenceLabel, formatScore, modeLabel, renderProvenance, safeMetadata } from "../src/presentation.mjs";
+
+test("missing anomaly metrics stay unavailable instead of being coerced to zero", () => {
+  assert.equal(formatScore(null), "Not available");
+  assert.equal(formatScore(undefined), "Not available");
+  assert.equal(formatScore(0), "0.0000");
+  assert.equal(formatScore(0.125), "0.1250");
+});
 
 test("single-category records show assignment and not-applicable confidence", () => {
   const html = renderProvenance({ category: "widget", assigned_category: "widget", classifier_mode: "single_category", category_source: "trusted_context", classification_confidence: null });

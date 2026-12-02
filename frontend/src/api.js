@@ -4,7 +4,7 @@
 /** @typedef {{ status: 'unknown_product_category', prediction_id: null, predicted_category: string|null, assigned_category?: string|null, classification_confidence: number|null, classifier_mode?: string|null, category_source?: string|null, reason: string, processing_time_ms: number }} UnknownDetectionResponse */
 /** @typedef {{ prediction_id: string, category: string, anomaly_score: number, processing_time_ms: number, classification_confidence?: number|null, decision?: string|null, threshold?: number|null, created_at: string, result: DetectionLinks, model_id?: string|null, dataset_id?: string|null, classifier_mode?: string|null }} DetectionSummary */
 /** @typedef {{ items: DetectionSummary[], total: number, page: number, page_size: number }} DetectionListResponse */
-/** @typedef {{ status: string, service: string, database: string, ai: { status: string, ready: boolean, message: string, categories: string[] } }} HealthResponse */
+/** @typedef {{ status: string, service: string, database: string, upload_max_bytes?: number, ai: { status: string, ready: boolean, message: string, categories: string[] } }} HealthResponse */
 
 const DEFAULT_API_BASE = "http://localhost:8000";
 const API_SETTING_KEY = "industrialVisionApiBaseUrl";
@@ -131,12 +131,14 @@ export async function getHealth() {
     else throw error;
   }
   requireString(data.status); requireString(data.service); requireString(data.database);
+  if (data.upload_max_bytes != null && (!Number.isInteger(data.upload_max_bytes) || data.upload_max_bytes <= 0)) throw unexpectedResponse();
   if (!data.ai || typeof data.ai !== "object" || typeof data.ai.ready !== "boolean") throw unexpectedResponse();
   requireString(data.ai.status); requireString(data.ai.message);
   if (!Array.isArray(data.ai.categories) || data.ai.categories.some(category => typeof category !== "string")) throw unexpectedResponse();
   for (const key of ["classifier_mode", "model_id", "dataset_id", "runtime_profile"]) if (data.ai[key] != null) requireString(data.ai[key]);
   if (data.ai.category_count != null && (!Number.isInteger(data.ai.category_count) || data.ai.category_count < 0)) throw unexpectedResponse();
   for (const key of ["integrity_verified", "pair_compatible", "deployment_authorized"]) if (data.ai[key] != null && typeof data.ai[key] !== "boolean") throw unexpectedResponse();
+  if (data.ai.active_model_version != null && (!data.ai.active_model_version || typeof data.ai.active_model_version.model_id !== "string" || typeof data.ai.active_model_version.version_id !== "string")) throw unexpectedResponse();
   if (data.ai.localization != null) {
     const localization = data.ai.localization;
     if (!localization || typeof localization !== "object" || !["legacy_exact_knn", "raw_patchcore"].includes(localization.method) || !["legacy", "disabled", "ready", "not_ready"].includes(localization.status) || typeof localization.ready !== "boolean") throw unexpectedResponse();

@@ -25,18 +25,19 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   const node = key => {
     if (!nodes.has(key)) {
       const classes = new Set(), attributes = {};
-      nodes.set(key, { innerHTML: "", className: "", attributes,
+      nodes.set(key, { innerHTML: "", className: "", attributes, value: "", addEventListener() {},
         classList: { add: name => classes.add(name), remove: name => classes.delete(name), toggle: (name, force) => force ? classes.add(name) : classes.delete(name), contains: name => classes.has(name) },
         setAttribute(name, value) { attributes[name] = value; }, focus() { documentMock.activeElement = this; }, getClientRects() { return [1]; }, querySelectorAll() { return []; },
       });
     }
     return nodes.get(key);
   };
-  globalThis.location = { hash: "" };
+  globalThis.location = { hash: "#/dashboard" };
   globalThis.history = { replaceState() {} };
   globalThis.localStorage = { getItem() { return null; }, setItem() {} };
   globalThis.window = { addEventListener(type, listener) { windowListeners.set(type, listener); }, matchMedia() { return { matches: mobileViewport }; } };
   documentMock = globalThis.document = {
+    documentElement: { dataset: {} },
     querySelector(selector) { return selector === "#app" ? app : node(selector); },
     addEventListener(type, listener) { listeners.set(type, [...(listeners.get(type) || []), listener]); },
     createElement() { return node("created"); },
@@ -73,7 +74,7 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   assert.match(node(".api-indicator").innerHTML, /API connection issue/);
   assert.match(node(".api-indicator").innerHTML, /class="status-dot" aria-hidden="true"/);
   assert.match(node(".api-indicator").innerHTML, /class="status-label"/);
-  for (const label of ["Dashboard", "Inspect Product", "Inspection History", "Product Categories", "System Status"]) assert.match(app.innerHTML, new RegExp(label));
+  for (const label of ["New inspection", "Inspection history", "Datasets", "Training", "Models", "Settings"]) assert.match(app.innerHTML, new RegExp(label));
   assert.match(app.innerHTML, /aria-expanded="false" aria-controls="sidebar"/);
   assert.match(app.innerHTML, /data-action="close-navigation" aria-label="Close navigation menu"/);
 
@@ -125,9 +126,10 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   await new Promise(resolve => setTimeout(resolve, 20));
   const inspectMarkup = node("#page-content").innerHTML;
   assert.doesNotMatch(inspectMarkup, /step-count|01\s*<i>\/\s*03/);
-  assert.match(inspectMarkup, /classifier identifies its category/);
+  assert.match(inspectMarkup, /identifies its category automatically/);
   assert.doesNotMatch(inspectMarkup, /id="category-select"/);
-  assert.match(inspectMarkup, /id="file-input"[^>]*multiple/);
+  assert.match(inspectMarkup, /id="file-input"[^>]*aria-label="Choose one product image"/);
+  assert.doesNotMatch(inspectMarkup, /Analyze All|maximum 10 images/);
   assert.match(inspectMarkup, /id="analyze-button"/);
   assert.match(inspectMarkup, /Decision interpretation/);
 
@@ -174,38 +176,15 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   globalThis.location.hash = "#/inspect";
   windowListeners.get("hashchange")();
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.match(node("#page-content").innerHTML, /classifier identifies its category/);
+  assert.match(node("#page-content").innerHTML, /identifies its category automatically/);
 
   healthResponse = reply({ status: "ok", service: "Inspectra API", database: "connected", ai: { status: "ready", ready: true, message: "pipeline ready", categories: ["wood", "cable"] } });
   globalThis.location.hash = "#/status";
   windowListeners.get("hashchange")();
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.match(node("#page-content").innerHTML, /SERVICE HEALTH/);
-  assert.match(node("#page-content").innerHTML, /API CONFIGURATION/);
-  assert.match(node("#page-content").innerHTML, /MODEL INFORMATION/);
-  assert.match(node("#page-content").innerHTML, /Readiness reflects the production artifact set/);
-  assert.match(node("#status-grid").innerHTML, /Service is online/);
-  assert.match(node("#status-grid").innerHTML, /HTTP 200/);
-  assert.match(node("#status-grid").innerHTML, /Database connected/);
-  assert.match(node("#page-content").innerHTML, /id="api-config-form"[\s\S]*Save address/);
-
-  healthResponse = reply({ status: "ok", service: "Inspectra API", database: "disconnected", ai: { status: "ready", ready: true, message: "pipeline ready", categories: ["wood", "cable"] } });
-  await listeners.get("click")[0]({ target: clickTarget({ dataset: { action: "refresh-status" } }) });
-  assert.match(node("#status-grid").innerHTML, /HTTP 200/);
-  assert.match(node("#status-grid").innerHTML, /Degraded mode/);
-
-  healthResponse = reply({ status: "degraded", service: "Inspectra API", database: "disconnected", ai: { status: "not_ready", ready: false, message: "pipeline artifacts missing", categories: [] } }, 503);
-  await listeners.get("click")[0]({ target: clickTarget({ dataset: { action: "refresh-status" } }) });
-  assert.match(node("#status-grid").innerHTML, /Degraded/);
-  assert.match(node("#status-grid").innerHTML, /Database connected|Degraded mode/);
-  assert.match(node("#status-grid").innerHTML, /Disconnected/);
-  assert.match(node("#status-grid").innerHTML, /Decision runtime unavailable/);
-
-  healthResponse = null;
-  await listeners.get("click")[0]({ target: clickTarget({ dataset: { action: "refresh-status" } }) });
-  assert.match(node("#status-grid").innerHTML, /Could not connect to API/);
-  assert.match(node("#status-grid").innerHTML, /Status unavailable/);
-  assert.match(node("#status-grid").innerHTML, /Unknown/);
+  assert.match(node("#page-content").innerHTML, /Backend connection/);
+  assert.match(node("#page-content").innerHTML, /Appearance/);
+  assert.match(node("#page-content").innerHTML, /System status/);
 
   const shell = node(".app-shell");
   mobileViewport = false;

@@ -2,8 +2,9 @@
 
 from fastapi import APIRouter, Depends, Response
 
-from ..dependencies import get_ai_status, get_database_status
+from ..dependencies import get_ai_status, get_app_settings, get_database_status
 from ..schemas.common import HealthResponse
+from ..config import Settings
 
 router = APIRouter(tags=["health"])
 
@@ -18,6 +19,7 @@ def get_health(
     response: Response,
     database: str = Depends(get_database_status),
     ai: dict = Depends(get_ai_status),
+    settings: Settings = Depends(get_app_settings),
 ) -> HealthResponse:
     core_healthy = database == "connected" and ai.get("ready") is True
     localization = ai.get("localization") or {}
@@ -32,6 +34,7 @@ def get_health(
             service="industrial-vision-anomaly-detection",
             database=database,
             ai=ai,
+            upload_max_bytes=settings.max_upload_bytes,
         )
     if localization_degraded:
         # Optional visualization readiness must not invalidate a correct core
@@ -41,10 +44,12 @@ def get_health(
             service="industrial-vision-anomaly-detection",
             database=database,
             ai=ai,
+            upload_max_bytes=settings.max_upload_bytes,
         )
     return HealthResponse(
         status="ok",
         service="industrial-vision-anomaly-detection",
         database=database,
         ai=ai,
+        upload_max_bytes=settings.max_upload_bytes,
     )

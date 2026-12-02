@@ -1,14 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { escapeManagementText, managementMarkup, registryDetailPaths, rollbackRequest, RollbackSubmissionGate, TrainingSubmissionGate } from "../src/training-management.mjs";
+import { activationRequest, candidateFromJob, escapeManagementText, evaluationReceiptPath, managementMarkup, registryDetailPaths, rollbackRequest, RollbackSubmissionGate, TrainingSubmissionGate } from "../src/training-management.mjs";
 
-test("management markup exposes the controlled workflow without embedding credentials", () => {
-  const html = managementMarkup();
-  for (const id of ["management-auth", "management-import", "management-job", "management-evaluation", "management-activation"]) {
-    assert.ok(html.includes(id));
-  }
-  assert.match(html, /not written to browser storage/i);
-  assert.doesNotMatch(html, /localStorage\.setItem|Authorization\s*:\s*["']Bearer/i);
+test("management routes separate dataset, training, model, and settings workflows", () => {
+  assert.match(managementMarkup("datasets"), /management-import/);
+  assert.match(managementMarkup("datasets"), /Imported datasets/);
+  assert.match(managementMarkup("training"), /training-dataset/);
+  assert.match(managementMarkup("training"), /training-submit/);
+  assert.doesNotMatch(managementMarkup("training"), /name="import_id" pattern|name="validation_id" pattern/);
+  assert.match(managementMarkup("models"), /management-evaluation/);
+  const settings = managementMarkup("settings");
+  assert.match(settings, /management-auth/);
+  assert.match(settings, /never saved in browser storage/i);
+  assert.doesNotMatch(settings, /localStorage\.setItem\([^)]*token|Authorization\s*:\s*["']Bearer/i);
+});
+
+test("candidate registration is available only for a verified successful latest attempt", () => {
+  const success = { job_id: "job", state: "SUCCEEDED", attempts: [{ attempt_id: "attempt", worker_execution_id: "634ccadc7d464f8b9a2efe1750dbd5a5", state: "SUCCEEDED", candidate_integrity: "verified", result: { candidate: { candidate_relative_path: "candidates/4fbcae456a5242469ba3f82bded0dcf4", candidate_execution_id: "4fbcae456a5242469ba3f82bded0dcf4", deployment_authorized: false } } }] };
+  assert.deepEqual(candidateFromJob(success), { candidate_reference: "candidates/634ccadc7d464f8b9a2efe1750dbd5a5/candidates/4fbcae456a5242469ba3f82bded0dcf4", job_id: "job", attempt_id: "attempt", manifest_sha256: null });
+  assert.equal(candidateFromJob({ ...success, state: "FAILED" }), null);
+  assert.equal(candidateFromJob({ ...success, attempts: [{ ...success.attempts[0], candidate_integrity: "unresolved" }] }), null);
+  assert.equal(candidateFromJob({ ...success, attempts: [{ ...success.attempts[0], result: { candidate: { candidate_relative_path: "candidates/4fbcae456a5242469ba3f82bded0dcf4", candidate_execution_id: "4fbcae456a5242469ba3f82bded0dcf4", deployment_authorized: true } } }] }), null);
+  assert.equal(candidateFromJob({ ...success, attempts: [{ ...success.attempts[0], result: { candidate: { candidate_relative_path: "candidates/other", candidate_execution_id: "4fbcae456a5242469ba3f82bded0dcf4", deployment_authorized: false } } }] }), null);
+  assert.equal(candidateFromJob({ ...success, attempts: [{ ...success.attempts[0], worker_execution_id: "invalid-worker-id" }] }), null);
 });
 
 test("management text is escaped before inserting into UI markup", () => {
@@ -22,6 +36,12 @@ test("registered model loading requests version details containing integrity and
   assert.throws(() => registryDetailPaths([{ model_id: "cobalt" }]), /identity/);
 });
 
+test("evaluation receipt retrieval is bound to the exact model, version, and well-formed evaluation ID", () => {
+  assert.equal(evaluationReceiptPath("cobalt-micro-model", "v1", "a".repeat(32)), "/evaluations/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?model_id=cobalt-micro-model&version_id=v1");
+  assert.equal(evaluationReceiptPath("cobalt-micro-model", "v1", "../other"), null);
+  assert.equal(evaluationReceiptPath("", "v1", "a".repeat(32)), null);
+});
+
 test("rollback request uses the current active identity for authorization and stale-state protection", () => {
   assert.deepEqual(rollbackRequest({ active: { model_id: "another-model", version_id: "release-2" } }), {
     model_id: "another-model",
@@ -29,6 +49,17 @@ test("rollback request uses the current active identity for authorization and st
     expected_active_model_id: "another-model",
     expected_active_version_id: "release-2",
   });
+});
+
+test("activation request carries the current runtime identity for stale-state protection", () => {
+  assert.deepEqual(activationRequest("next-model", "v3", { active: { model_id: "current-model", version_id: "v2" } }), {
+    model_id: "next-model", version_id: "v3", expected_active_model_id: "current-model", expected_active_version_id: "v2",
+  });
+  assert.deepEqual(activationRequest("next-model", "v3", { active: null }), {
+    model_id: "next-model", version_id: "v3", expected_active_model_id: null, expected_active_version_id: null,
+  });
+  assert.throws(() => activationRequest("next-model", "v3", { active: { model_id: "current-model" } }), /malformed/);
+  assert.throws(() => activationRequest("", "v3", { active: null }), /target model/);
 });
 
 test("rollback request fails closed when active identity is missing or malformed", () => {

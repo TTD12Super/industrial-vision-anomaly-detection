@@ -95,6 +95,17 @@ def get_mvtec_pipeline_service() -> ActiveRuntimeService:
     return get_active_runtime_service()
 
 
+def _public_active_model_version(status: dict[str, object]) -> dict[str, str] | None:
+    active = status.get("active_model_version")
+    if not isinstance(active, dict):
+        return None
+    model_id = active.get("model_id")
+    version_id = active.get("version_id")
+    if not isinstance(model_id, str) or not model_id or not isinstance(version_id, str) or not version_id:
+        return None
+    return {"model_id": model_id, "version_id": version_id}
+
+
 def get_ai_status() -> dict[str, object]:
     pipeline = get_active_runtime_service()
     status = pipeline.status()
@@ -134,6 +145,7 @@ def get_ai_status() -> dict[str, object]:
         "model_id": status.get("model_id"),
         "dataset_id": status.get("dataset_id"),
         "category_count": status.get("category_count", len(status.get("categories", []))),
+        "active_model_version": _public_active_model_version(status),
     }
 
 

@@ -29,6 +29,7 @@ class AIHealth(BaseModel):
     model_id: str | None = None
     dataset_id: str | None = None
     category_count: int | None = None
+    active_model_version: dict[str, str] | None = None
 
 
 class HealthResponse(BaseModel):
@@ -36,6 +37,7 @@ class HealthResponse(BaseModel):
     service: str
     database: str
     ai: AIHealth
+    upload_max_bytes: int | None = None
 
 
 class CategoriesResponse(BaseModel):

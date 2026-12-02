@@ -1,10 +1,11 @@
 # Inspectra frontend
 
-This dependency-free static application uses the existing FastAPI backend. It
-uploads images without requiring a category; the backend classifier routes each
-image using the active verified category inventory. The frontend displays the
-classifier confidence, calibrated category decision, anomaly score, and stored
-visual artifacts when the production pipeline is ready.
+This dependency-free static application uses the existing FastAPI backend. The
+workspace supports single-image inspection, history, managed datasets, training
+jobs, registered models, and settings. Inspection uploads do not require a
+category; the backend routes each image using the active verified inventory.
+Decision confidence, anomaly score, and localization evidence are shown as
+separate values.
 
 ## Run locally
 
@@ -31,10 +32,32 @@ Backend host/port use `APP_HOST` and
 
 Open `http://localhost:5173`. The frontend expects the API at
 `http://localhost:8000` by default. If `APP_PORT` changes, set the matching
-backend address in **System status → Backend API address** (for example
-`http://localhost:8001`). The configured URL is stored in this browser's
-localStorage key `industrialVisionApiBaseUrl`. The frontend script does not
-introduce another API URL configuration source.
+backend address in **Settings → Backend connection** (for example
+`http://localhost:8001`). The API URL is stored in this browser's localStorage
+key `industrialVisionApiBaseUrl`. A management Bearer token is held in page
+memory only and is cleared on disconnect or page close; never paste a token in a
+URL, source file, screenshot, or shared log. Management routes require the
+backend's existing management configuration and local authorization policy.
+
+Use **New inspection** for one image at a time. Product category assignment is
+automatic. **Inspection history** can be filtered by category, dataset, and
+model, and retains older records independently of the currently active model.
+**Datasets** imports a supported ZIP and reports validation separately from
+training eligibility. **Training** submits a managed job and shows its attempts,
+progress, logs, and verified result. **Models** shows registered versions and
+their evaluation receipts; registration does not activate a model. Activation
+requires the backend's exact-version authorization and a separate confirmation.
+Rollback uses the active identity reported by the backend and its stale-state
+check.
+
+Appearance can follow the operating-system preference or be set to light/dark.
+The application provides a responsive compact navigation, visible keyboard
+focus, live status announcements, and reduced-motion-aware transitions. Verify
+screen-reader behavior and target-device breakpoints with the actual deployment.
+
+The health response may include the configured single-image `upload_max_bytes`
+and the active model/version IDs; it never returns tokens or local paths.
+Dataset ZIP limits remain governed by the management importer configuration.
 
 The API reports degraded health until the new pipeline's compatible production
 artifacts and pinned DINOv2 model are available. The API does not create these

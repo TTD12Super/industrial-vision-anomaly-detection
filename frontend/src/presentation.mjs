@@ -13,6 +13,10 @@ export function confidenceLabel(record) {
   return "Unavailable";
 }
 
+export function formatScore(value, digits = 4) {
+  return typeof value === "number" && Number.isFinite(value) ? value.toFixed(digits) : "Not available";
+}
+
 export function modeLabel(mode) {
   const labels = {
     single_category: "Single-category assignment",

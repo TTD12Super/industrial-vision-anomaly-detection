@@ -1,8 +1,13 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from mvtec_system.training_evaluation import (
+    BoundedEvaluationExecutor,
     CandidateEvaluationError,
     EvaluationLimits,
     _metric_or_unavailable,
@@ -40,3 +45,52 @@ def test_evaluation_limits_are_explicit_and_bounded():
     assert EvaluationLimits().maximum_pixel_values == 3_000_000
     with pytest.raises(ValueError):
         EvaluationLimits(maximum_pixel_values=0)
+
+
+def test_bounded_evaluation_executor_reads_verified_persisted_receipt_after_restart(tmp_path: Path):
+    evaluation_id = "a" * 32
+    receipt = {
+        "schema_version": "inspectra-controlled-evaluation-v1",
+        "evaluation_id": evaluation_id,
+        "status": "completed",
+        "candidate": {"deployment_authorized": False},
+        "metrics": {"classification": {"accuracy": 1.0}},
+    }
+    (tmp_path / f"{evaluation_id}.json").write_text(json.dumps(receipt), encoding="utf-8")
+    executor = BoundedEvaluationExecutor(SimpleNamespace(evaluation_root=tmp_path))
+    try:
+        assert executor.get(evaluation_id) == receipt
+    finally:
+        executor.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"evaluation_id": "b" * 32},
+    {"schema_version": "unsupported"},
+    {"candidate": {"deployment_authorized": True}},
+])
+def test_bounded_evaluation_executor_rejects_incompatible_persisted_receipts(tmp_path: Path, change):
+    evaluation_id = "c" * 32
+    receipt = {
+        "schema_version": "inspectra-controlled-evaluation-v1",
+        "evaluation_id": evaluation_id,
+        "status": "completed",
+        "candidate": {"deployment_authorized": False},
+    }
+    receipt.update(change)
+    (tmp_path / f"{evaluation_id}.json").write_text(json.dumps(receipt), encoding="utf-8")
+    executor = BoundedEvaluationExecutor(SimpleNamespace(evaluation_root=tmp_path))
+    try:
+        with pytest.raises(CandidateEvaluationError):
+            executor.get(evaluation_id)
+    finally:
+        executor.close()
+
+
+def test_bounded_evaluation_executor_rejects_missing_persisted_receipt(tmp_path: Path):
+    executor = BoundedEvaluationExecutor(SimpleNamespace(evaluation_root=tmp_path))
+    try:
+        with pytest.raises(CandidateEvaluationError):
+            executor.get("d" * 32)
+    finally:
+        executor.close()

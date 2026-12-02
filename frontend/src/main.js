@@ -2,16 +2,17 @@ import { absoluteUrl, analyzeImage, deleteDetection, getApiBase, getCategories, 
 import { addBatchFiles, processBatch, removeBatchItem } from "./batch.mjs";
 import { renderLocalizationNote, renderResultArtifacts } from "./localization.js";
 import { createCategoryInventory } from "./category-inventory.mjs";
-import { confidenceLabel, modeLabel, renderProvenance, safeMetadata } from "./presentation.mjs";
+import { confidenceLabel, formatScore, modeLabel, renderProvenance, safeMetadata } from "./presentation.mjs";
 import { mountTrainingManagement } from "./training-management.mjs";
 const NAV = [
-  ["dashboard", "Dashboard", "grid"], ["inspect", "Inspect Product", "scan"],
-  ["history", "Inspection History", "clock"], ["categories", "Product Categories", "boxes"], ["status", "System Status", "pulse"],
-  ["training", "Training & Models", "settings"],
+  ["inspect", "New inspection", "scan"], ["history", "Inspection history", "clock"],
+  ["datasets", "Datasets", "boxes"], ["training", "Training", "settings"],
+  ["models", "Models", "grid"], ["settings", "Settings", "pulse"],
 ];
 const PAGE_META = {
-  dashboard: ["Overview", "Inspection dashboard"], inspect: ["New analysis", "Inspect product"],
-  history: ["Records", "Inspection history"], categories: ["Catalog", "Product categories"], status: ["Connectivity", "System status"], training: ["Management", "Training & models"],
+  dashboard: ["Overview", "Inspection dashboard"], inspect: ["Inspect", "New inspection"],
+  history: ["Records", "Inspection history"], categories: ["Runtime", "Categories"], status: ["Settings", "System status"], training: ["Workspace", "Training"],
+  datasets: ["Workspace", "Datasets"], models: ["Workspace", "Models"], settings: ["Workspace", "Settings"],
 };
 const ICONS = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
@@ -41,12 +42,15 @@ const state = {
 };
 const app = document.querySelector("#app");
 const categoryInventory = createCategoryInventory({ getCategories, getHealth });
+let managementCleanup = null;
 
 function icon(name, size = 20) { return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.grid}</svg>`; }
 function esc(value) { return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 function titleCase(value) { return String(value || "").replaceAll("_", " ").replace(/\b\w/g, c => c.toUpperCase()); }
-function score(value) { return Number.isFinite(Number(value)) ? Number(value).toFixed(4) : "—"; }
+function score(value) { return formatScore(value); }
 function dateTime(value) { const date = new Date(value); return Number.isNaN(date.getTime()) ? "—" : new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(date); }
+function duration(value) { return typeof value === "number" && Number.isFinite(value) ? `${value.toLocaleString()} ms` : "Not available"; }
+function preferredTheme() { try { return localStorage.getItem("inspectraTheme") || "system"; } catch { return "system"; } }
 function activeMeta() { return PAGE_META[state.route] || PAGE_META.dashboard; }
 function navLink([route, label, glyph]) { return `<a class="nav-link ${state.route === route ? "active" : ""}" href="#/${route}" aria-label="${label}" title="${label}" ${state.route === route ? 'aria-current="page"' : ""}><span class="nav-icon">${icon(glyph, 18)}</span><span>${label}</span>${state.route === route ? '<span class="nav-active-dot"></span>' : ""}</a>`; }
 function isMobileViewport() { return window.matchMedia?.("(max-width: 760px)").matches ?? false; }
@@ -63,9 +67,10 @@ function shell(content) {
   app.innerHTML = `<div class="app-shell${state.mobileMenuOpen ? " menu-open" : ""}${state.desktopSidebarCollapsed ? " sidebar-collapsed" : ""}">
     <aside class="sidebar${state.mobileMenuOpen ? " sidebar-open" : ""}" id="sidebar" aria-label="Site navigation">
       <button class="mobile-nav-close icon-button" type="button" data-action="close-navigation" aria-label="Close navigation menu">${icon("close")}</button>
-      <a href="#/dashboard" class="brand"><span class="brand-mark">I</span><span class="brand-copy"><b>INSPECTRA</b><small>VISION SYSTEMS</small></span></a>
+      <a href="#/inspect" class="brand"><span class="brand-mark">I</span><span class="brand-copy"><b>INSPECTRA</b><small>VISION SYSTEMS</small></span></a>
       <div class="workspace-label">WORKSPACE</div><nav class="primary-nav" aria-label="Main navigation">${NAV.map(navLink).join("")}</nav>
-      <div class="sidebar-bottom"><div class="sidebar-model"><span class="model-orbit">${icon("pulse", 16)}</span><div><b>Vision engine</b><small>DINOv2 · Exact kNN</small></div><span class="tiny-dot" aria-hidden="true"></span></div><div class="sidebar-foot">Industrial inspection<br/>Continuous anomaly scoring</div></div>
+      <section class="sidebar-recents" aria-label="Recent inspections"><div class="workspace-label">RECENT</div><div id="sidebar-recents"><span class="sidebar-recent-empty">Loading recent inspections…</span></div></section>
+      <div class="sidebar-bottom"><div class="sidebar-model"><div><b>Active runtime</b><small id="active-runtime-label">${esc(state.health?.data?.ai?.active_model_version?.model_id || state.health?.data?.ai?.model_id || "Frozen baseline / unknown")}</small></div></div><div class="sidebar-foot">${state.health?.online ? "Connected to local API" : "API status unavailable"}</div></div>
     </aside><button class="nav-backdrop" type="button" data-action="close-navigation" aria-label="Close navigation menu" tabindex="-1" aria-hidden="true"></button>
     <div class="main-column"><header class="topbar"><button class="mobile-menu icon-button" id="menu-toggle" data-action="menu-toggle" type="button" aria-label="${isMobileViewport() ? (state.mobileMenuOpen ? "Close navigation menu" : "Open navigation menu") : (state.desktopSidebarCollapsed ? "Expand navigation sidebar" : "Collapse navigation sidebar")}" aria-expanded="${isMobileViewport() ? state.mobileMenuOpen : !state.desktopSidebarCollapsed}" aria-controls="sidebar">${icon("menu")}</button><div class="breadcrumb"><span>${eyebrow}</span>${icon("chevron", 14)}<b>${heading}</b></div><div class="topbar-right"><div class="api-indicator ${state.health?.online ? "is-online" : state.health ? "is-offline" : ""}" role="status" aria-live="polite" aria-atomic="true"><span class="status-dot" aria-hidden="true"></span><span class="status-label">${healthLabel(state.health)}</span></div><button class="avatar" title="Industrial Vision workspace">IV</button></div></header>
     <main class="page-content" id="page-content">${content}</main><footer class="app-footer"><span>INDUSTRIAL VISION ANOMALY DETECTION</span><span>Automatic product routing · Calibrated image decision</span></footer></div>
@@ -123,6 +128,16 @@ async function readCategories() {
   return result;
 }
 
+async function refreshRecentSidebar() {
+  const target = document.querySelector("#sidebar-recents");
+  if (!target) return;
+  try {
+    const data = await getDetections({ page: 1, pageSize: 4 });
+    if (!target.isConnected) return;
+    target.innerHTML = data.items.length ? data.items.map(item => `<button class="sidebar-recent" type="button" data-action="view-detection" data-id="${esc(item.prediction_id)}"><span class="sidebar-recent-dot ${item.decision === "DEFECT" ? "defect" : ""}"></span><span><b>${esc(titleCase(item.category))}</b><small>${esc(item.decision || "Historical record")} · ${esc(dateTime(item.created_at))}</small></span></button>`).join("") : '<span class="sidebar-recent-empty">No saved inspections</span>';
+  } catch { if (target.isConnected) target.textContent = "Recent history unavailable"; }
+}
+
 function categoryInventoryState() {
   if (state.categoryStatus === "loading") return "Loading active categories…";
   if (state.categoryStatus === "ready") return `${state.categories.length} active categories${safeMetadata(state.categoryModelId) ? ` · model ${state.categoryModelId.slice(0, 12)}${state.categoryModelId.length > 12 ? "…" : ""}` : ""}`;
@@ -142,11 +157,13 @@ function renderCategoryPageState() {
 }
 
 
+function historyCategoryLabel(item) { return esc(titleCase(item?.category)); }
+
 function detectionRows(items, compact = false, showFullIdentifier = true) {
   if (!items?.length) return emptyBlock("No inspections yet", "Your saved inspection records will appear here after the first analysis.", '<a class="button button-primary button-small" href="#/inspect">Inspect a product</a>');
   return `<div class="table-wrap"><table><thead><tr><th>INSPECTION</th><th>PRODUCT CATEGORY</th><th>DECISION</th><th>ANOMALY SCORE</th><th>PROCESS TIME</th><th>DATE</th><th></th></tr></thead><tbody>${items.map(item => `<tr>
-    <td><div class="inspection-id"><span class="id-mark">${icon("scan", 15)}</span><span><b>${esc(item.prediction_id.slice(0, 8).toUpperCase())}</b>${showFullIdentifier ? `<small>${esc(item.prediction_id)}</small>` : ""}</span></div></td>
-    <td><span class="category-chip">${esc(titleCase(item.category))}</span><small class="record-provenance">${safeMetadata(item.model_id) ? `Model ${esc(item.model_id)}` : "Model identity unavailable"}${safeMetadata(item.dataset_id) ? ` · Dataset ${esc(item.dataset_id)}` : ""}</small></td><td>${item.decision ? `<span class="badge ${item.decision === "DEFECT" ? "badge-danger" : "badge-success"}">${esc(item.decision)}</span>` : '<span class="muted">Legacy record</span>'}</td><td><span class="score-number">${score(item.anomaly_score)}</span></td><td>${Number(item.processing_time_ms || 0).toLocaleString()} <span class="muted">ms</span></td><td>${esc(dateTime(item.created_at))}</td>
+    <td><div class="inspection-id">${item.result?.input_url ? `<img class="history-thumb" src="${esc(absoluteUrl(item.result.input_url))}" alt="" data-image-fallback="Preview unavailable" />` : `<span class="id-mark">${icon("scan", 15)}</span>`}<span><b>${esc(item.prediction_id.slice(0, 8).toUpperCase())}</b>${showFullIdentifier ? `<small>${esc(item.prediction_id)}</small>` : ""}</span></div></td>
+    <td><span class="category-chip">${historyCategoryLabel(item)}</span></td><td>${item.decision ? `<span class="badge ${item.decision === "DEFECT" ? "badge-danger" : "badge-success"}">${esc(item.decision)}</span>` : '<span class="muted">Legacy record</span>'}</td><td><span class="score-number">${score(item.anomaly_score)}</span></td><td>${Number(item.processing_time_ms || 0).toLocaleString()} <span class="muted">ms</span></td><td>${esc(dateTime(item.created_at))}</td>
     <td><button class="row-action" data-action="view-detection" data-id="${esc(item.prediction_id)}" aria-label="${showFullIdentifier ? "View inspection details" : `View inspection ${esc(item.prediction_id.slice(0, 8))} details`}">${icon("chevron", 17)}</button></td>
   </tr>`).join("")}</tbody></table></div>`;
 }
@@ -175,17 +192,30 @@ function renderShellStatus() {
   if (!el || !state.health) return;
   el.className = `api-indicator ${state.health.online ? "is-online" : "is-offline"}`;
   el.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span class="status-label">${healthLabel(state.health)}</span>`;
+  const sidebarStatus = document.querySelector(".sidebar-foot");
+  if (sidebarStatus) sidebarStatus.textContent = state.health.online ? "Connected to local API" : "API status unavailable";
+  const runtime = document.querySelector("#active-runtime-label");
+  if (runtime && state.health.online) {
+    const data = state.health.data?.ai;
+    runtime.textContent = data?.active_model_version?.model_id
+      || (data?.runtime_profile === "frozen_upgrade1" ? "Frozen MVTec baseline" : data?.model_id || "Runtime identity unavailable");
+  }
 }
 
 async function renderInspect(container) {
-  container.innerHTML = `<section class="page-intro"><div><div class="eyebrow"><span class="eyebrow-line"></span>IMAGE ANALYSIS</div><h1>Inspect a product</h1><p>Upload an image; the classifier identifies its category before anomaly scoring.</p></div><div class="protocol-note">${icon("pulse", 16)} Automatic classification · Calibrated decision</div></section>
+  container.innerHTML = `<section class="page-intro"><div><div class="eyebrow"><span class="eyebrow-line"></span>IMAGE INSPECTION</div><h1>What would you like to inspect?</h1><p>Choose one product image. Inspectra identifies its category automatically and applies the active runtime's anomaly decision.</p></div></section>
   <div class="inspect-layout"><section class="panel inspect-form-panel"><div class="panel-heading compact-heading"><div><span class="eyebrow">NEW INSPECTION</span><h2>Analysis input</h2></div></div>
-    <div class="field-label upload-label">Product image(s) <span class="required">*</span></div><div class="dropzone" id="dropzone"><input type="file" id="file-input" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" multiple aria-label="Choose product images" hidden /><span class="upload-illustration">${icon("upload", 23)}</span><b>Drop images here</b><span class="drop-copy">or <button class="browse-button" type="button" data-action="browse-file">browse files</button></span><small>JPG, PNG or WEBP · up to 10 MB each · maximum 10 images</small></div><div id="file-feedback"></div>
-    <button class="button button-primary analyze-button" id="analyze-button" data-action="analyze" disabled>${icon("scan", 17)} Analyze image ${icon("arrow", 16)}</button><p class="privacy-note">Each image is submitted separately. Successful inspections are saved as individual history records.</p>
+    <div class="field-label upload-label">Product image <span class="required">*</span></div><div class="dropzone" id="dropzone"><input type="file" id="file-input" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" aria-label="Choose one product image" hidden /><span class="upload-illustration">${icon("upload", 23)}</span><b>Drop one image here</b><span class="drop-copy">or <button class="browse-button" type="button" data-action="browse-file">browse files</button></span><small id="inspection-upload-limit">JPG, PNG or WEBP · checking configured file-size limit</small></div><div id="file-feedback"></div>
+    <button class="button button-primary analyze-button" id="analyze-button" data-action="analyze" disabled>${icon("scan", 17)} Inspect image ${icon("arrow", 16)}</button><p class="privacy-note">Images are processed by the configured local inspection service. Successful results are saved to history.</p>
   </section><section class="preview-column"><div class="panel preview-panel"><div class="panel-heading compact-heading"><div><span class="eyebrow">IMAGE PREVIEW</span><h2>Input image</h2></div><span class="preview-tag">BEFORE ANALYSIS</span></div><div class="preview-stage" id="preview-stage">${emptyBlock("Image preview", "Choose an image file to preview it here before analysis.")}</div><div class="preview-caption"><span>${icon("image", 15)} Original image</span><span id="preview-dimensions">—</span></div></div><div class="score-explainer"><div><b>Decision interpretation</b><p>The system shows the classifier confidence, continuous anomaly score and category threshold used for the GOOD/DEFECT decision.</p></div></div></section></div>
   <section id="analysis-result" class="analysis-result" aria-live="polite"></section>`;
   renderSelectedFiles();
   if (state.selectedFiles.length > 1 && state.selectedFiles.some(item => item.status !== "waiting")) renderBatchResults();
+  await readHealth();
+  const limit = state.health?.data?.upload_max_bytes;
+  const hint = document.querySelector("#inspection-upload-limit");
+  if (hint) hint.textContent = `JPG, PNG or WEBP${Number.isInteger(limit) ? ` · maximum ${(limit / 1024 / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} MiB` : " · configured size limit enforced by the backend"}`;
+  renderShellStatus();
 }
 
 function renderSelectedFiles() {
@@ -198,13 +228,13 @@ function renderSelectedFiles() {
   if (input) input.disabled = state.submitting;
   if (browse) browse.disabled = state.submitting;
   const files = state.selectedFiles;
-  if (stage) stage.innerHTML = files.length ? `<div class="batch-preview-grid">${files.map((item, index) => `<figure><img src="${esc(item.url)}" alt="Preview of ${esc(item.file.name)}" data-image-fallback="Preview unavailable" /><figcaption>${index + 1}. ${esc(item.file.name)}</figcaption></figure>`).join("")}</div>` : emptyBlock("Image preview", "Choose up to 10 images to preview them here before analysis.");
+  if (stage) stage.innerHTML = files.length ? `<div class="batch-preview-grid"><figure><img src="${esc(files[0].url)}" alt="Preview of ${esc(files[0].file.name)}" data-image-fallback="Preview unavailable" /><figcaption>${esc(files[0].file.name)}</figcaption></figure></div>` : emptyBlock("Image preview", "Choose one image to preview it here before inspection.");
   if (stage) bindImageFallbacks(stage);
-  if (dimensions) dimensions.textContent = files.length ? `${files.length} / 10 selected` : "—";
-  if (feedback) feedback.innerHTML = `${files.map((item, index) => `<div class="batch-file ${item.status === "failed" ? "batch-file-failed" : ""}"><img src="${esc(item.url)}" alt="" data-image-fallback="" /><span class="file-name"><b>${esc(item.file.name)}</b><small>${(item.file.size / 1024 / 1024).toFixed(2)} MB · ${item.status === "waiting" ? "Waiting" : item.status === "processing" ? "Processing" : item.status === "completed" ? "Completed" : "Failed"}</small></span>${item.status === "completed" && item.result?.prediction_id ? `<a class="text-link" href="#/history" title="Inspection ${esc(item.result.prediction_id)}">History</a>` : ""}<button class="icon-button subtle" data-action="remove-file" data-index="${index}" aria-label="Remove ${esc(item.file.name)}" ${state.submitting ? "disabled" : ""}>${icon("close", 17)}</button></div>`).join("")}${state.rejectedFiles.map(item => `<div class="batch-rejected" role="alert"><b>${esc(item.name)}</b><span>${esc(item.reason)}</span></div>`).join("")}${files.length ? `<button class="text-button batch-clear" data-action="clear-file" ${state.submitting ? "disabled" : ""}>Clear selection</button>` : ""}`;
+  if (dimensions) dimensions.textContent = files.length ? "1 image selected" : "—";
+  if (feedback) feedback.innerHTML = `${files.slice(0, 1).map((item, index) => `<div class="batch-file ${item.status === "failed" ? "batch-file-failed" : ""}"><img src="${esc(item.url)}" alt="" data-image-fallback="" /><span class="file-name"><b>${esc(item.file.name)}</b><small>${(item.file.size / 1024 / 1024).toFixed(2)} MB · ${item.status === "waiting" ? "Ready to inspect" : item.status === "processing" ? "Processing" : item.status === "completed" ? "Completed" : "Failed"}</small></span>${item.status === "completed" && item.result?.prediction_id ? `<a class="text-link" href="#/history" title="Inspection ${esc(item.result.prediction_id)}">History</a>` : ""}<button class="icon-button subtle" data-action="remove-file" data-index="${index}" aria-label="Remove ${esc(item.file.name)}" ${state.submitting ? "disabled" : ""}>${icon("close", 17)}</button></div>`).join("")}${state.rejectedFiles.map(item => `<div class="batch-rejected" role="alert"><b>${esc(item.name)}</b><span>${esc(item.reason)}</span></div>`).join("")}${files.length ? `<button class="text-button batch-clear" data-action="clear-file" ${state.submitting ? "disabled" : ""}>Remove selected image</button>` : ""}`;
   if (button) {
     button.disabled = !files.length || state.submitting;
-    button.innerHTML = state.submitting ? '<span class="spinner spinner-light"></span> Processing images…' : files.length > 1 ? `${icon("scan", 17)} Analyze All (${files.length}) ${icon("arrow", 16)}` : `${icon("scan", 17)} Analyze image ${icon("arrow", 16)}`;
+    button.innerHTML = state.submitting ? '<span class="spinner spinner-light"></span> Inspecting image…' : `${icon("scan", 17)} Inspect image ${icon("arrow", 16)}`;
   }
 }
 
@@ -238,7 +268,7 @@ function displayAnalysis(result) {
   if (!target) return;
   if (result.status === "unknown_product_category") {
     const unknownConfidence = Number.isFinite(result.classification_confidence) ? `${(result.classification_confidence * 100).toFixed(1)}%` : result.classifier_mode === "single_category" || result.assigned_category ? "Not applicable" : "Unavailable";
-    target.innerHTML = `<section class="panel result-panel"><div class="panel-heading"><div><span class="eyebrow">IDENTIFICATION INCOMPLETE</span><h2>Product category is unknown</h2></div><span class="badge badge-warning">Not routed</span></div><p>The classifier did not meet its configured confidence requirement, so anomaly scoring was not run and no history record was created.</p><div class="result-meta"><div><span>Classifier prediction</span><b>${esc(result.predicted_category ? titleCase(result.predicted_category) : "Unavailable")}</b></div><div><span>Assigned category</span><b>${esc(result.assigned_category ? titleCase(result.assigned_category) : "Unavailable")}</b></div><div><span>Classifier confidence</span><b>${esc(unknownConfidence)}</b></div><div><span>Processing time</span><b>${Number(result.processing_time_ms || 0).toLocaleString()} ms</b></div></div>${renderProvenance(result)}<div class="inline-alert warning-alert" role="status">${esc(result.reason)}</div><div class="result-actions"><button class="button button-secondary button-small" data-action="new-analysis">Try another image</button></div></section>`;
+    target.innerHTML = `<section class="panel result-panel"><div class="panel-heading"><div><span class="eyebrow">IDENTIFICATION INCOMPLETE</span><h2>Product category is unknown</h2></div><span class="badge badge-warning">Not routed</span></div><p>The classifier did not meet its configured confidence requirement, so anomaly scoring was not run and no history record was created.</p><div class="result-meta"><div><span>Classifier prediction</span><b>${esc(result.predicted_category ? titleCase(result.predicted_category) : "Unavailable")}</b></div><div><span>Assigned category</span><b>${esc(result.assigned_category ? titleCase(result.assigned_category) : "Unavailable")}</b></div><div><span>Classifier confidence</span><b>${esc(unknownConfidence)}</b></div><div><span>Processing time</span><b>${duration(result.processing_time_ms)}</b></div></div>${renderProvenance(result)}<div class="inline-alert warning-alert" role="status">${esc(result.reason)}</div><div class="result-actions"><button class="button button-secondary button-small" data-action="new-analysis">Try another image</button></div></section>`;
     target.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
@@ -246,7 +276,7 @@ function displayAnalysis(result) {
   const isDefect = result.decision === "DEFECT";
   const scoreLabel = result.decision_method === "exact_knn" ? "Exact-kNN anomaly score" : "Image anomaly score";
   const thresholdLabel = result.decision_method === "exact_knn" ? "Exact-kNN image threshold" : "Image-level threshold";
-  target.innerHTML = `<section class="panel result-panel"><div class="panel-heading"><div><span class="eyebrow">ANALYSIS COMPLETE</span><h2>Inspection result</h2></div><span class="badge ${isDefect ? "badge-danger" : "badge-success"}">${esc(result.decision)}</span></div><div class="result-summary"><div class="result-score"><span class="eyebrow">${scoreLabel}</span><b>${score(result.anomaly_score)}</b><small>${thresholdLabel} ${score(result.threshold)}</small></div><div class="result-meta"><div><span>Decision</span><b>${esc(result.decision)}</b></div>${result.decision_method ? `<div><span>Decision method</span><b>${esc(titleCase(result.decision_method))}</b></div>` : ""}<div><span>Processing time</span><b>${Number(result.processing_time_ms).toLocaleString()} ms</b></div><div><span>Inspection ID</span><b class="mono">${esc(result.prediction_id)}</b></div></div></div>${renderProvenance(result)}<div class="result-images">${renderResultArtifacts(result)}</div>${renderLocalizationNote(result)}<div class="result-actions"><a href="#/history" class="text-link">View inspection history ${icon("arrow", 15)}</a><button class="button button-secondary button-small" data-action="new-analysis">New analysis</button></div></section>`;
+  target.innerHTML = `<section class="panel result-panel"><div class="panel-heading"><div><span class="eyebrow">ANALYSIS COMPLETE</span><h2>Inspection result</h2></div><span class="badge ${isDefect ? "badge-danger" : "badge-success"}">${esc(result.decision)}</span></div><div class="result-summary"><div class="result-score"><span class="eyebrow">${scoreLabel}</span><b>${score(result.anomaly_score)}</b><small>${thresholdLabel} ${score(result.threshold)}</small></div><div class="result-meta"><div><span>Decision</span><b>${esc(result.decision)}</b></div><div><span>Product category</span><b>${esc(titleCase(result.category))}</b></div><div><span>Classifier confidence</span><b>${esc(confidenceLabel(result))}</b></div>${result.decision_method ? `<div><span>Decision method</span><b>${esc(titleCase(result.decision_method))}</b></div>` : ""}<div><span>Processing time</span><b>${duration(result.processing_time_ms)}</b></div><div><span>Inspection ID</span><b class="mono">${esc(result.prediction_id)}</b></div></div></div>${renderProvenance(result)}<div class="result-images">${renderResultArtifacts(result)}</div>${renderLocalizationNote(result)}<div class="result-actions"><a href="#/history" class="text-link">View inspection history ${icon("arrow", 15)}</a><button class="button button-secondary button-small" data-action="new-analysis">New inspection</button></div></section>`;
   bindImageFallbacks(target);
   target.scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -262,7 +292,7 @@ async function loadHistory() {
   body.innerHTML = loadingBlock("Loading inspection records…");
   try {
     const data = await getDetections({ page: state.historyPage, pageSize: 10, category: state.filterCategory, datasetId: state.filterDatasetId, modelId: state.filterModelId, minScore: state.minScore, maxScore: state.maxScore, sortOrder: state.sortOrder });
-    state.history = data; state.historyError = ""; body.innerHTML = detectionRows(data.items, false, false);
+    state.history = data; state.historyError = ""; body.innerHTML = detectionRows(data.items, false, false); bindImageFallbacks(body);
     const pager = document.querySelector("#history-pagination");
     if (pager) pager.innerHTML = `<div class="pagination"><span>Showing ${data.total ? (data.page - 1) * data.page_size + 1 : 0}–${Math.min(data.page * data.page_size, data.total)} of ${data.total.toLocaleString()} records</span><div><button class="button button-secondary button-small" data-action="history-prev" ${data.page <= 1 ? "disabled" : ""}>Previous</button><span class="page-number">Page ${data.page} / ${Math.max(1, Math.ceil(data.total / data.page_size))}</span><button class="button button-secondary button-small" data-action="history-next" ${data.page * data.page_size >= data.total ? "disabled" : ""}>Next</button></div></div>`;
   } catch (error) {
@@ -336,17 +366,21 @@ async function openDetection(id, opener) {
 }
 
 async function route() {
-  const requested = location.hash.replace(/^#\/?/, "");
-  state.route = NAV.some(([key]) => key === requested) ? requested : "dashboard";
+  managementCleanup?.(); managementCleanup = null;
+  const requested = location.hash.replace(/^#\/?/, "") || "inspect";
+  state.route = [...NAV.map(([key]) => key), "dashboard", "categories", "status"].includes(requested) ? requested : "inspect";
+  if (state.route !== "inspect" && state.selectedFiles.length) { clearSelectedFiles(); state.analysis = null; }
   if (!location.hash || requested !== state.route) history.replaceState(null, "", `#/${state.route}`);
+  if (document.documentElement) document.documentElement.dataset.theme = preferredTheme();
   shell('<div class="route-loading">Loading workspace…</div>');
   const container = document.querySelector("#page-content");
   if (state.route === "dashboard") await renderDashboard(container);
   else if (state.route === "inspect") await renderInspect(container);
   else if (state.route === "history") await renderHistory(container);
   else if (state.route === "categories") await renderCategories(container);
-  else if (state.route === "training") mountTrainingManagement(container);
+  else if (["training", "datasets", "models", "settings", "status"].includes(state.route)) managementCleanup = mountTrainingManagement(container, state.route);
   else await renderStatus(container);
+  await refreshRecentSidebar();
   renderModal(state.modal);
 }
 
@@ -414,9 +448,16 @@ document.addEventListener("submit", async event => {
 
 function addSelectedFiles(files) {
   if (state.submitting) return;
-  const selection = addBatchFiles(state.selectedFiles, files, file => URL.createObjectURL(file));
-  state.selectedFiles = selection.items;
-  state.rejectedFiles = selection.rejected;
+  for (const item of state.selectedFiles) URL.revokeObjectURL(item.url);
+  const source = Array.from(files || []);
+  const selection = addBatchFiles([], source.slice(0, 1), file => URL.createObjectURL(file));
+  const extra = source.slice(1).map(file => ({ name: file.name, reason: "Inspect one image per request. Choose one file at a time." }));
+  const limit = state.health?.data?.upload_max_bytes;
+  const accepted = limit && selection.items[0]?.file.size > limit ? [] : selection.items;
+  if (!accepted.length && selection.items[0]) URL.revokeObjectURL(selection.items[0].url);
+  state.selectedFiles = accepted;
+  state.rejectedFiles = [...selection.rejected, ...extra];
+  if (limit && selection.items[0]?.file.size > limit) state.rejectedFiles.push({ name: selection.items[0].file.name, reason: `Image exceeds the configured ${(limit / 1024 / 1024).toFixed(1)} MiB upload limit.` });
   state.file = state.selectedFiles[0]?.file || null;
   state.previewUrl = state.selectedFiles[0]?.url || "";
   state.analysis = null;
@@ -445,11 +486,17 @@ async function submitAnalysis() {
   if (!state.selectedFiles.length || state.submitting) return;
   if (state.selectedFiles.length > 1) return submitBatch();
   state.file = state.selectedFiles[0].file;
+  const uploadLimit = state.health?.data?.upload_max_bytes;
+  if (Number.isInteger(uploadLimit) && state.file.size > uploadLimit) {
+    const target = document.querySelector("#analysis-result");
+    if (target) target.innerHTML = errorPanel(`This image exceeds the configured ${(uploadLimit / 1024 / 1024).toFixed(1)} MiB upload limit.`);
+    return;
+  }
   state.submitting = true;
   renderSelectedFiles();
   const button = document.querySelector("#analyze-button"); if (button) { button.disabled = true; button.innerHTML = '<span class="spinner spinner-light"></span> Analyzing image…'; }
   const target = document.querySelector("#analysis-result"); if (target) target.innerHTML = `<div class="analysis-progress">${loadingBlock("Uploading image and identifying the product…")}<small>The classifier routes the image to its category detector before scoring.</small></div>`;
-  try { state.analysis = await analyzeImage(state.file); displayAnalysis(state.analysis); }
+  try { state.analysis = await analyzeImage(state.file); displayAnalysis(state.analysis); await refreshRecentSidebar(); }
   catch (error) { if (target) target.innerHTML = errorPanel(error.message); }
   finally { state.submitting = false; renderSelectedFiles(); }
 }
@@ -506,6 +553,17 @@ document.addEventListener("keydown", event => {
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
 });
 window.addEventListener("hashchange", () => { if (state.modal) closeModal(false); if (state.mobileMenuOpen) setMobileMenu(false, false); route(); });
+window.addEventListener("inspectra:runtime-changed", async () => {
+  await readHealth();
+  const runtime = document.querySelector("#active-runtime-label");
+  if (runtime) runtime.textContent = state.health?.data?.ai?.active_model_version?.model_id || state.health?.data?.ai?.model_id || "Runtime identity unavailable";
+  renderShellStatus();
+  await readCategories();
+});
+window.addEventListener("inspectra:health-refresh", async () => {
+  await readHealth();
+  renderShellStatus();
+});
 window.addEventListener("resize", () => {
   if (!isMobileViewport() && state.mobileMenuOpen) setMobileMenu(false, false);
   else syncNavigationToggle();

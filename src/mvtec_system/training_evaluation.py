@@ -435,7 +435,21 @@ class BoundedEvaluationExecutor:
         with self._lock:
             future = self._futures.get(evaluation_id)
         if future is None:
-            raise CandidateEvaluationError("evaluation identifier is unavailable")
+            root = self.evaluator.evaluation_root.resolve(strict=True)
+            receipt_path = root / f"{evaluation_id}.json"
+            if (receipt_path.is_symlink()
+                    or (hasattr(Path, "is_junction") and receipt_path.is_junction())
+                    or not receipt_path.is_file()
+                    or not receipt_path.resolve(strict=True).is_relative_to(root)):
+                raise CandidateEvaluationError("evaluation identifier is unavailable")
+            receipt = _read_json(receipt_path)
+            if (receipt.get("schema_version") != "inspectra-controlled-evaluation-v1"
+                    or receipt.get("evaluation_id") != evaluation_id
+                    or receipt.get("status") != "completed"
+                    or not isinstance(receipt.get("candidate"), dict)
+                    or receipt["candidate"].get("deployment_authorized") is not False):
+                raise CandidateEvaluationError("persisted evaluation receipt is incompatible")
+            return receipt
         if not future.done():
             return {"evaluation_id": evaluation_id, "status": "running" if future.running() else "queued"}
         try:

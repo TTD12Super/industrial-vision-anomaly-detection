@@ -33,6 +33,50 @@ def _train(root: Path, categories=("widget",), samples=2) -> Path:
     return root
 
 
+def test_validation_lock_contends_across_independent_processes(tmp_path: Path) -> None:
+    import sys
+
+    import_root = tmp_path / "managed-import"
+    import_root.mkdir()
+    ready = tmp_path / "lock-ready"
+    source_root = Path(__file__).resolve().parents[3]
+    child_code = r'''import sys, time
+from pathlib import Path
+from mvtec_system.data.managed_validation import _validation_lock
+root, ready = map(Path, sys.argv[1:3])
+with _validation_lock(root):
+    ready.write_text("held", encoding="ascii")
+    sys.stdin.readline()
+'''
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(source_root / "src"), str(source_root))), PYTHONDONTWRITEBYTECODE="1")
+    owner = subprocess.Popen([sys.executable, "-c", child_code, str(import_root), str(ready)], stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env, shell=False)
+    try:
+        deadline = __import__("time").monotonic() + 15
+        while not ready.exists() and owner.poll() is None and __import__("time").monotonic() < deadline:
+            __import__("time").sleep(0.02)
+        assert ready.exists(), owner.stderr.read() if owner.poll() is not None else "lock owner did not start"
+        contender_code = r'''import sys
+from pathlib import Path
+from mvtec_system.data.managed_validation import _validation_lock, ManagedValidationError
+try:
+    with _validation_lock(Path(sys.argv[1])): pass
+except ManagedValidationError as exc:
+    sys.exit(17 if exc.code == "VALIDATION_IN_PROGRESS" else 18)
+sys.exit(0)
+'''
+        contender = subprocess.run([sys.executable, "-c", contender_code, str(import_root)], env=env,
+                                   capture_output=True, text=True, timeout=15, shell=False)
+        assert contender.returncode == 17, contender.stderr or contender.stdout
+    finally:
+        if owner.stdin:
+            owner.stdin.write("\n")
+            owner.stdin.flush()
+            owner.stdin.close()
+        owner.wait(timeout=15)
+    assert owner.returncode == 0
+
+
 def _import(source: Path, managed: Path, *, kind="folder", profile="train_only_anomaly"):
     return import_dataset(DatasetImportRequest(source, kind, managed, profile))
 
@@ -358,14 +402,17 @@ def test_managed_validation_receipt_junction_redirection_fails_closed(tmp_path):
     sentinel = outside / "sentinel.txt"
     sentinel.write_text("keep", encoding="utf-8")
     junction = imported.import_root / "validation_receipts"
-    completed = subprocess.run(
-        ["cmd.exe", "/c", "mklink", "/J", str(junction), str(outside)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if completed.returncode != 0:
-        pytest.skip("Host did not permit a synthetic junction fixture.")
+    if os.name == "nt":
+        completed = subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(junction), str(outside)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            pytest.skip("Host did not permit a synthetic junction fixture.")
+    else:
+        junction.symlink_to(outside, target_is_directory=True)
     try:
         result = _validate(tmp_path / "managed", imported)
         assert result.state == "FAILED"
@@ -373,8 +420,10 @@ def test_managed_validation_receipt_junction_redirection_fails_closed(tmp_path):
         assert sentinel.read_text(encoding="utf-8") == "keep"
         assert not list(outside.glob("*.json"))
     finally:
-        if os.path.isjunction(junction):
+        if hasattr(os.path, "isjunction") and os.path.isjunction(junction):
             junction.rmdir()
+        elif junction.is_symlink():
+            junction.unlink()
 
 
 def test_abandoned_validating_attempt_is_reconciled_as_failed(tmp_path):

@@ -15,6 +15,9 @@ class TestHealth(BackendTestCase):
                 "service": "industrial-vision-anomaly-detection",
                 "database": "connected",
                 "upload_max_bytes": 10 * 1024 * 1024,
+                "admin_access_mode": "local",
+                "management_enabled": False,
+                "deployment_mode": "trusted_local",
                 "ai": {"status": "ready", "ready": True, "message": "test pipeline ready", "categories": ["bottle"]},
             },
         )
@@ -30,6 +33,9 @@ class TestHealth(BackendTestCase):
                 "service": "industrial-vision-anomaly-detection",
                 "database": "disconnected",
                 "upload_max_bytes": 10 * 1024 * 1024,
+                "admin_access_mode": "local",
+                "management_enabled": False,
+                "deployment_mode": "trusted_local",
                 "ai": {"status": "ready", "ready": True, "message": "test pipeline ready", "categories": ["bottle"]},
             },
         )

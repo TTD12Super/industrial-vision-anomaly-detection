@@ -38,6 +38,9 @@ class HealthResponse(BaseModel):
     database: str
     ai: AIHealth
     upload_max_bytes: int | None = None
+    admin_access_mode: str = "local"
+    management_enabled: bool = False
+    deployment_mode: str = "trusted_local"
 
 
 class CategoriesResponse(BaseModel):

@@ -29,7 +29,8 @@ def get_detector_service() -> DetectorService:
 
 @lru_cache(maxsize=1)
 def get_storage() -> FileStorage:
-    return FileStorage(root=get_settings().predictions_dir)
+    settings = get_settings()
+    return FileStorage(root=settings.predictions_dir, max_image_pixels=settings.max_image_pixels)
 
 
 @lru_cache(maxsize=1)

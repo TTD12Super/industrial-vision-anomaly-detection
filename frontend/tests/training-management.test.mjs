@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activationRequest, candidateFromJob, escapeManagementText, evaluationReceiptPath, managementMarkup, registryDetailPaths, rollbackRequest, RollbackSubmissionGate, TrainingSubmissionGate } from "../src/training-management.mjs";
+import { activationRequest, adminUiMode, candidateFromJob, escapeManagementText, evaluationReceiptPath, managementMarkup, mountTrainingManagement, registryDetailPaths, rollbackRequest, RollbackSubmissionGate, TrainingSubmissionGate } from "../src/training-management.mjs";
 
 test("management routes separate dataset, training, model, and settings workflows", () => {
   assert.match(managementMarkup("datasets"), /management-import/);
@@ -13,6 +13,93 @@ test("management routes separate dataset, training, model, and settings workflow
   assert.match(settings, /management-auth/);
   assert.match(settings, /never saved in browser storage/i);
   assert.doesNotMatch(settings, /localStorage\.setItem\([^)]*token|Authorization\s*:\s*["']Bearer/i);
+});
+
+test("production Settings displays the effective same-origin API address as read-only", () => {
+  globalThis.location = new URL("https://lamkhang.site");
+  globalThis.document = { querySelector: () => ({ content: "auto" }) };
+  globalThis.localStorage = { getItem() { throw new Error("production must ignore browser storage"); } };
+  const settings = managementMarkup("settings");
+  assert.match(settings, /name="api"[^>]*readonly aria-readonly="true"/);
+  assert.match(settings, /API address is automatically configured for this deployment/);
+});
+
+test("administrator Settings remains local by default and requires explicit protected HTTPS backend mode remotely", () => {
+  assert.equal(adminUiMode({ hostname: "localhost", protocol: "http:" }), "local");
+  assert.equal(adminUiMode({ hostname: "127.0.0.1", protocol: "http:" }), "local");
+  assert.equal(adminUiMode({ hostname: "127.999.1.1", protocol: "http:" }), "disabled");
+  assert.equal(adminUiMode({ hostname: "lamkhang.site", protocol: "https:", adminAccessMode: "local", managementEnabled: true }), "disabled");
+  assert.equal(adminUiMode({ hostname: "lamkhang.site", protocol: "https:", adminAccessMode: "protected_https", managementEnabled: false }), "disabled");
+  assert.equal(adminUiMode({ hostname: "staging.example.test", protocol: "https:", adminAccessMode: "protected_https", managementEnabled: true }), "protected_https");
+  assert.equal(adminUiMode({ hostname: "staging.example.test", protocol: "http:", adminAccessMode: "protected_https", managementEnabled: true }), "disabled");
+});
+
+test("Settings authorization uses memory only, clears rejected credentials, and ignores stale connects after Disconnect", async () => {
+  const originals = Object.fromEntries(["location", "document", "localStorage", "fetch", "window", "FormData"].map(key => [key, globalThis[key]]));
+  let statusMode = "success", releaseStatus, statusCalls = 0, storageWrites = 0, observedAuthorization = "";
+  globalThis.location = new URL("http://localhost:5173");
+  globalThis.document = { querySelector: selector => selector === 'meta[name="inspectra-api-mode"]' ? { content: "same-origin" } : null };
+  globalThis.localStorage = { getItem: () => null, setItem: () => { storageWrites += 1; } };
+  globalThis.window = { dispatchEvent() {} };
+  globalThis.FormData = class { constructor(form) { this.form = form; } [Symbol.iterator]() { return Object.entries(this.form.values)[Symbol.iterator](); } };
+  globalThis.fetch = async (url, options = {}) => {
+    if (String(url).endsWith("/api/health")) return new Response(JSON.stringify({ status: "ok", service: "test", database: "connected", upload_max_bytes: 1024, admin_access_mode: "protected_https", management_enabled: true, ai: { status: "ready", ready: true, categories: [] } }), { status: 200, headers: { "content-type": "application/json" } });
+    statusCalls += 1; observedAuthorization = options.headers?.Authorization || "";
+    if (statusMode === "pending") return await new Promise(resolve => { releaseStatus = resolve; });
+    const accepted = statusMode === "success";
+    return new Response(JSON.stringify(accepted ? { configured: true, namespace: "test" } : { detail: "Administrator authorization is required." }), { status: accepted ? 200 : 401, headers: { "content-type": "application/json" } });
+  };
+
+  const makeContainer = () => {
+    const elements = new Map();
+    const get = key => { if (!elements.has(key)) elements.set(key, { value: "", textContent: "", innerHTML: "", hidden: false, disabled: false, isConnected: true, addEventListener() {} }); return elements.get(key); };
+    const form = get("form"); form.id = "management-auth"; form.values = { api: "http://localhost:5173", token: "synthetic-test-administrator-credential-123456" }; form.elements = { api: get("api"), token: get("token") };
+    const status = get("status"), token = form.elements.token, api = form.elements.api, theme = get("theme"), controls = get("controls"), message = get("message"), system = get("system");
+    return { isConnected: true, innerHTML: "", listeners: {}, addEventListener(name, callback) { this.listeners[name] = callback; }, removeEventListener() {}, querySelector(selector) { return ({ '#management-auth [name="api"]': api, '#management-auth [name="token"]': token, "#management-auth": form, "#theme-choice": theme, "#admin-access-controls": controls, "#admin-access-message": message, "#management-status": status, "#management-system-status": system })[selector] || null; }, querySelectorAll() { return []; }, form, status, token, controls, message, system };
+  };
+  const click = async (container, action) => { const button = { dataset: { management: action }, disabled: false, isConnected: true }; await container.listeners.click({ target: { closest: () => button } }); };
+  let dispose;
+  try {
+    let container = makeContainer(); dispose = mountTrainingManagement(container, "settings");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await container.listeners.submit({ preventDefault() {}, target: container.form });
+    assert.equal(container.status.textContent, "Connected · namespace test");
+    assert.equal(observedAuthorization, `Bearer ${container.form.values.token}`);
+    assert.equal(container.token.value, "");
+    assert.equal(storageWrites, 0);
+    await click(container, "disconnect");
+    assert.match(container.status.textContent, /Disconnected/);
+    assert.equal(container.token.value, "");
+    const priorStatusCalls = statusCalls;
+    await click(container, "refresh-status");
+    assert.equal(statusCalls, priorStatusCalls, "disconnected status refresh does not use the old credential");
+    dispose(); container.isConnected = false;
+
+    statusMode = "rejected"; container = makeContainer(); dispose = mountTrainingManagement(container, "settings");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await container.listeners.submit({ preventDefault() {}, target: container.form });
+    assert.equal(container.status.textContent, "Administrator credential was rejected.");
+    assert.equal(container.token.value, "");
+    assert.equal(storageWrites, 0);
+    dispose(); container.isConnected = false;
+
+    statusMode = "pending"; container = makeContainer(); dispose = mountTrainingManagement(container, "settings");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const pendingConnect = container.listeners.submit({ preventDefault() {}, target: container.form });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await click(container, "disconnect");
+    releaseStatus(new Response(JSON.stringify({ configured: true, namespace: "test" }), { status: 200, headers: { "content-type": "application/json" } }));
+    await pendingConnect;
+    assert.match(container.status.textContent, /Disconnected/);
+    assert.equal(container.token.value, "");
+    const beforeRefresh = statusCalls;
+    await click(container, "refresh-status");
+    assert.equal(statusCalls, beforeRefresh, "a late successful response cannot restore the disconnected session");
+    assert.equal(storageWrites, 0);
+  } finally {
+    dispose?.();
+    for (const [key, value] of Object.entries(originals)) { if (value === undefined) delete globalThis[key]; else globalThis[key] = value; }
+  }
 });
 
 test("candidate registration is available only for a verified successful latest attempt", () => {

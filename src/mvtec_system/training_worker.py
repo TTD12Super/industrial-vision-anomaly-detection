@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -303,8 +304,132 @@ def _win_kernel():
 
 
 def _mutex_name(namespace: Path) -> str:
-    identity = str(namespace.resolve(strict=False)).casefold().encode("utf-8")
-    return "Local\\InspectraTrainingWorker-" + hashlib.sha256(identity).hexdigest()[:32]
+    identity_text = str(namespace.resolve(strict=False))
+    if os.name == "nt":
+        identity_text = identity_text.casefold()
+    identity = identity_text.encode("utf-8")
+    digest = hashlib.sha256(identity).hexdigest()[:32]
+    return "Local\\InspectraTrainingWorker-" + digest if os.name == "nt" else str(namespace / (".inspectra-training-" + digest + ".lock"))
+
+
+class _NamespaceLock:
+    """Kernel-backed cross-process namespace lock (named mutex or flock)."""
+    def __init__(self, handle: Any, *, windows: bool) -> None:
+        self.handle = handle
+        self.windows = windows
+        self.owned = False
+
+    @classmethod
+    def create(cls, name: str) -> "_NamespaceLock":
+        if os.name == "nt":
+            _, _, kernel = _win_kernel()
+            handle = kernel.CreateMutexW(None, False, name)
+            if not handle:
+                raise WorkerError("WORKER_LOCK_FAILED", "Worker namespace mutex could not be created.")
+            return cls(handle, windows=True)
+        import fcntl
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(name, flags, 0o600)
+        opened = os.fstat(fd)
+        try:
+            named = os.stat(name, follow_symlinks=False)
+        except OSError:
+            os.close(fd)
+            raise
+        if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(named.st_mode)
+                or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
+            os.close(fd)
+            raise WorkerError("UNSAFE_WORKER_STORAGE", "Worker namespace lock is not a regular file.")
+        return cls(fd, windows=False)
+
+    def acquire(self, timeout_seconds: float = 0) -> bool:
+        if self.windows:
+            _, _, kernel = _win_kernel()
+            milliseconds = 0xFFFFFFFF if timeout_seconds < 0 else int(timeout_seconds * 1000)
+            result = kernel.WaitForSingleObject(self.handle, milliseconds)
+            self.owned = result in (0, 0x80)
+            return self.owned
+        import fcntl
+        deadline = None if timeout_seconds < 0 else time.monotonic() + timeout_seconds
+        while True:
+            try:
+                fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.owned = True
+                return True
+            except BlockingIOError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
+
+    def release(self) -> bool:
+        if not self.owned:
+            return False
+        if self.windows:
+            _, _, kernel = _win_kernel()
+            ok = bool(kernel.ReleaseMutex(self.handle))
+        else:
+            import fcntl
+            fcntl.flock(self.handle, fcntl.LOCK_UN)
+            ok = True
+        self.owned = False
+        return ok
+
+    def close(self) -> None:
+        if self.handle is None:
+            return
+        self.release()
+        if self.windows:
+            _, _, kernel = _win_kernel()
+            kernel.CloseHandle(self.handle)
+        else:
+            os.close(self.handle)
+        self.handle = None
+
+
+class _PosixProcessGroup:
+    """Identity-checked session termination; no unrelated PID is signalled."""
+    memory_limit_enforced = False
+
+    def __init__(self, process: subprocess.Popen[Any], identity: dict[str, Any]) -> None:
+        self.process = process
+        self.identity = identity
+
+    def terminate(self, exit_code: int = 137) -> None:
+        import signal
+        pid = self.process.pid
+        if _identity_is_alive(self.identity) is not True or os.getpgid(pid) != pid:
+            raise WorkerError("PROCESS_OWNERSHIP_UNRESOLVED", "Worker session ownership could not be confirmed; no process was signalled.")
+        os.killpg(pid, signal.SIGTERM)
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        # The session leader can exit on SIGTERM while one of its children
+        # ignores it. The original process group remains allocated while any
+        # member exists, so its PGID cannot be reused while it is still live.
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            raise WorkerError("PROCESS_TERMINATION_TIMEOUT", "Owned worker session did not exit after SIGKILL.") from exc
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        raise WorkerError("PROCESS_TERMINATION_TIMEOUT", "Owned worker session still has members after SIGKILL.")
+
+    def close(self) -> None:
+        return
 
 
 class _WindowsJob:
@@ -360,6 +485,11 @@ class _WindowsJob:
 
 
 def _process_identity(process: subprocess.Popen[Any]) -> dict[str, Any]:
+    if os.name != "nt":
+        identity = _posix_process_identity(process.pid)
+        if identity is None:
+            raise WorkerError("PROCESS_IDENTITY_UNAVAILABLE", "Worker process creation identity could not be read.")
+        return identity | {"worker_execution_id": None}
     ctypes, wintypes, kernel = _win_kernel()
     class FileTime(ctypes.Structure):
         _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
@@ -381,6 +511,20 @@ def _process_identity(process: subprocess.Popen[Any]) -> dict[str, Any]:
 
 def _identity_is_alive(identity: dict[str, Any] | None) -> bool | None:
     """Return None when identity cannot be established; never trust PID alone."""
+    if os.name != "nt":
+        if not isinstance(identity, dict) or type(identity.get("pid")) is not int or type(identity.get("start_ticks")) is not int or not isinstance(identity.get("boot_id"), str):
+            return None
+        try:
+            if Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip() != identity["boot_id"]:
+                return False
+            current = _posix_process_identity(identity["pid"])
+            if current is None or current["start_ticks"] != identity["start_ticks"]:
+                return False
+            return True
+        except PermissionError:
+            return None
+        except OSError:
+            return None
     if not isinstance(identity, dict) or type(identity.get("pid")) is not int or type(identity.get("creation_filetime")) is not int:
         return None
     ctypes, wintypes, kernel = _win_kernel()
@@ -410,6 +554,11 @@ def _identity_is_alive(identity: dict[str, Any] | None) -> bool | None:
 
 
 def _current_process_identity() -> dict[str, Any]:
+    if os.name != "nt":
+        identity = _posix_process_identity(os.getpid())
+        if identity is None:
+            raise WorkerError("SUPERVISOR_IDENTITY_UNAVAILABLE", "Supervisor process creation identity could not be read.")
+        return identity
     ctypes, wintypes, kernel = _win_kernel()
     class FileTime(ctypes.Structure):
         _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
@@ -425,6 +574,15 @@ def _current_process_identity() -> dict[str, Any]:
 
 
 def _working_set(process_handle: Any) -> int | None:
+    if os.name != "nt":
+        try:
+            status = Path(f"/proc/{int(process_handle)}/status").read_text(encoding="ascii")
+            for line in status.splitlines():
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            return None
+        return None
     try:
         import ctypes
         from ctypes import wintypes
@@ -435,6 +593,23 @@ def _working_set(process_handle: Any) -> int | None:
         fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]; fn.restype = wintypes.BOOL
         return int(counter.WorkingSetSize) if fn(process_handle, ctypes.byref(counter), counter.cb) else None
     except (AttributeError, OSError, ImportError):
+        return None
+
+
+def _posix_process_identity(pid: int) -> dict[str, Any] | None:
+    """Linux process identity bound to boot and /proc start ticks (PID reuse safe)."""
+    if os.name == "nt":
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        # comm is parenthesized and may itself contain spaces or parentheses.
+        close = raw.rfind(")")
+        fields_after_comm = raw[close + 2:].split()
+        start_ticks = int(fields_after_comm[19])  # proc stat field 22
+        executable = os.readlink(f"/proc/{pid}/exe")
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        return {"pid": pid, "start_ticks": start_ticks, "boot_id": boot_id, "executable": executable}
+    except (OSError, ValueError, IndexError):
         return None
 
 
@@ -470,7 +645,8 @@ def _tree_size_bounded(root: Path, limit: int) -> tuple[int, bool]:
 
 
 def _controlled_environment(repo: Path) -> dict[str, str]:
-    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE"}
+    allowed = ({"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE"}
+               if os.name == "nt" else {"PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE", "VIRTUAL_ENV", "LD_LIBRARY_PATH"})
     env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
     env.update({"PYTHONPATH": os.pathsep.join((str(repo / "src"), str(repo))), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "GIT_TERMINAL_PROMPT": "0", "OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2"})
     return env
@@ -510,9 +686,9 @@ def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) ->
     if start.get("worker_execution_id") != worker_id or start.get("request_fingerprint") != request.request_fingerprint:
         return 78
     mutex_name = bootstrap["mutex_name"]
-    ctypes, wintypes, kernel = _win_kernel()
-    handle = kernel.OpenMutexW(0x00100001, False, mutex_name)  # SYNCHRONIZE | MUTEX_MODIFY_STATE
-    if not handle:
+    try:
+        lock = _NamespaceLock.create(mutex_name)
+    except (OSError, WorkerError):
         return 78
     event_path = execution_dir / "events.jsonl"
     sequence = 0
@@ -522,11 +698,14 @@ def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) ->
         return _write_event(event_path, {"schema_version": "inspectra-training-worker-event-v1", "worker_execution_id": worker_id, "sequence": sequence, "event_type": event_type, "timestamp_utc": _utc(), **data}, int(bootstrap["maximum_event_bytes"]))
     try:
         emit("ready_for_lock")
-        wait_result = kernel.WaitForSingleObject(handle, int(float(bootstrap["startup_timeout_seconds"]) * 1000))
-        if wait_result != 0:  # WAIT_OBJECT_0; abandoned parent lock fails closed.
-            emit("lock_acquisition_failed", wait_result=int(wait_result))
+        if not lock.acquire(float(bootstrap["startup_timeout_seconds"])):
+            emit("lock_acquisition_failed")
             return 78
         emit("mutex_acquired")
+        supervisor_identity = _read_json(execution_dir / "execution_state.json").get("supervisor_identity")
+        if _identity_is_alive(supervisor_identity) is not True:
+            emit("supervisor_ownership_lost")
+            return 78
         emit("worker_started", child_pid=os.getpid(), request_fingerprint=request.request_fingerprint)
         candidate_root = Path(bootstrap["candidate_root"]).resolve(strict=False)
         managed_root = Path(bootstrap["managed_root"]).resolve(strict=True)
@@ -550,7 +729,9 @@ def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) ->
             raise WorkerError("VALIDATION_IDENTITY_CHANGED", "Child currentness gate differs from the immutable submitted request.")
         def stage_callback(evt: TrainingStageEvent) -> None:
             emit("stage", orchestrator_execution_id=evt.execution_id, stage=evt.stage.value, status=evt.status, timestamp_utc=evt.timestamp_utc, elapsed_seconds=evt.elapsed_seconds, processed_items=evt.processed_items, total_items=evt.total_items, message=(evt.message or "")[:512], failure_code=evt.failure_code)
-        result = orchestrator.execute(TrainingRequest(request.import_id, request.validation_id, request.training_config), event_callback=stage_callback, stop_requested=stop_path.exists)
+        def stop_requested() -> bool:
+            return stop_path.exists() or _identity_is_alive(supervisor_identity) is not True
+        result = orchestrator.execute(TrainingRequest(request.import_id, request.validation_id, request.training_config), event_callback=stage_callback, stop_requested=stop_requested)
         candidate = None
         if result.status == "passed" and result.candidate_relative_path:
             candidate = result.candidate_relative_path
@@ -559,8 +740,7 @@ def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) ->
         emit("worker_result_written", orchestrator_execution_id=result.execution_id, orchestration_status=result.status, candidate_relative_path=candidate)
         return 0 if result.status == "passed" else 2
     finally:
-        kernel.ReleaseMutex(handle) if False else None  # The child mutex is released by thread/process exit.
-        kernel.CloseHandle(handle)
+        lock.close()
 
 
 class WorkerSupervisor:
@@ -569,16 +749,25 @@ class WorkerSupervisor:
         self.config = config
         self._active: dict[str, TrainingWorkerHandle] = {}
         self._lock = threading.RLock()
-        self._namespace_id = hashlib.sha256(str(Path(config.worker_root).resolve(strict=False)).casefold().encode()).hexdigest()[:24]
+        namespace = str(Path(config.worker_root).resolve(strict=False))
+        if os.name == "nt": namespace = namespace.casefold()
+        self._namespace_id = hashlib.sha256(namespace.encode()).hexdigest()[:24]
 
     def _validate_roots(self) -> tuple[Path, Path, Path, Path, tuple[Path, ...]]:
+        if os.name != "nt" and self.config.os_process_memory_limit_bytes is not None:
+            raise WorkerError(
+                "UNSUPPORTED_PROCESS_MEMORY_LIMIT",
+                "OS-enforced per-process memory limits are unavailable for the POSIX worker backend.",
+            )
         repo = Path(__file__).resolve().parents[2]
         worker = Path(self.config.worker_root).expanduser().absolute()
         managed = Path(self.config.managed_root).expanduser().absolute()
         cache = Path(self.config.torch_hub_cache).expanduser().absolute()
         python = Path(self.config.python_executable).expanduser().resolve(strict=True)
         protected = tuple(Path(x).expanduser().resolve(strict=True) for x in self.config.protected_roots)
-        if not python.is_file() or python.name.casefold() not in {"python.exe", "python"}:
+        interpreter_name = python.name.casefold()
+        valid_interpreter = interpreter_name in {"python.exe", "python"} if os.name == "nt" else (interpreter_name == "python" or interpreter_name.startswith("python3"))
+        if not python.is_file() or not valid_interpreter:
             raise WorkerError("INVALID_PYTHON_EXECUTABLE", "Configured worker interpreter is not a Python executable.")
         for root in (worker, managed, cache, *protected):
             current = root
@@ -642,8 +831,6 @@ class WorkerSupervisor:
             raise WorkerError("UNRESOLVED_PREVIOUS_EXECUTION", "An earlier worker execution is unresolved; no new worker was launched.")
 
     def launch(self, import_id: str, validation_id: str, training_config: TrainingConfig | None = None, *, worker_execution_id: str | None = None) -> "TrainingWorkerHandle":
-        if os.name != "nt":
-            raise WorkerError("UNSUPPORTED_PLATFORM", "This worker supervisor is verified only on Windows.")
         training = training_config or TrainingConfig(batch_size=2)
         worker_root, managed, cache, python, protected = self._validate_roots()
         worker_root.mkdir(parents=True, exist_ok=True)
@@ -671,28 +858,22 @@ class WorkerSupervisor:
         fingerprint = _fingerprint(payload)
         request = TrainingWorkerRequest.from_dict(payload | {"request_fingerprint": fingerprint})
         namespace_mutex = _mutex_name(worker_root)
-        ctypes, wintypes, kernel = _win_kernel()
-        mutex = kernel.CreateMutexW(None, False, namespace_mutex)
-        if not mutex: raise WorkerError("WORKER_LOCK_FAILED", "Worker namespace mutex could not be created.")
-        acquired = False
-        wait_result = kernel.WaitForSingleObject(mutex, 0)
-        if wait_result == 0: acquired = True
-        elif wait_result == 0x80: acquired = True  # WAIT_ABANDONED; previous owner died.
-        else:
-            kernel.CloseHandle(mutex)
+        mutex = _NamespaceLock.create(namespace_mutex)
+        acquired = mutex.acquire(0)
+        if not acquired:
+            mutex.close()
             raise WorkerError("WORKER_BUSY", "Another worker owns this trusted worker namespace.")
         try:
             self._assert_namespace_reconciled(worker_root)
         except Exception:
-            kernel.ReleaseMutex(mutex)
-            kernel.CloseHandle(mutex)
+            mutex.close()
             raise
         execution_dir = worker_root / "executions" / worker_id
         request_path = execution_dir / "request.json"
         bootstrap_path = execution_dir / "bootstrap.json"
         start_path = execution_dir / "start.json"
         state_path = execution_dir / "execution_state.json"
-        job: _WindowsJob | None = None
+        job: _WindowsJob | _PosixProcessGroup | None = None
         process: subprocess.Popen[Any] | None = None
         state: dict[str, Any] | None = None
         try:
@@ -714,20 +895,25 @@ class WorkerSupervisor:
             _write_json_exclusive(bootstrap_path, bootstrap)
             state = {"schema_version": STATE_SCHEMA, "worker_execution_id": worker_id, "request_fingerprint": fingerprint, "namespace_id": self._namespace_id, "state": "STARTING", "started_at_utc": _utc(), "updated_at_utc": _utc(), "supervisor_identity": _current_process_identity(), "process_identity": None, "latest_stage": None, "child_exit_code": None, "candidate": None, "error": None, "resource_summary": {"samples": 0, "max_working_set_bytes_observed": None, "monitoring_enforced_memory_ceiling": self.config.maximum_observed_working_set_bytes is not None, "os_memory_limit_enforced": self.config.os_process_memory_limit_bytes is not None}}
             _atomic_json(state_path, state)
-            job = _WindowsJob(self.config.os_process_memory_limit_bytes)
+            if os.name == "nt":
+                job = _WindowsJob(self.config.os_process_memory_limit_bytes)
             argv = [str(python), "-m", "mvtec_system.training_worker", "--request", str(request_path), "--bootstrap", str(bootstrap_path), "--start", str(start_path)]
             process = self._spawn(argv, repo=Path(__file__).resolve().parents[2], env=_controlled_environment(Path(__file__).resolve().parents[2]))
             identity = _process_identity(process) | {"worker_execution_id": worker_id}
-            job.assign(process._handle)
+            if os.name == "nt":
+                assert isinstance(job, _WindowsJob)
+                job.assign(process._handle)
+            else:
+                job = _PosixProcessGroup(process, identity)
             state["process_identity"] = identity; state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
-            _atomic_json(start_path, {"worker_execution_id": worker_id, "request_fingerprint": fingerprint, "assigned_to_job_object": True, "started_at_utc": _utc()})
+            _atomic_json(start_path, {"worker_execution_id": worker_id, "request_fingerprint": fingerprint, "ownership_backend": "windows_job_object" if os.name == "nt" else "posix_session", "started_at_utc": _utc()})
             handle = TrainingWorkerHandle(self, request, execution_dir, candidate, process, job, mutex, identity)
             # Parent keeps the mutex until the child signals that it is waiting for it.
             startup_deadline = time.monotonic() + self.config.startup_timeout_seconds
             while time.monotonic() < startup_deadline:
                 events = handle.read_events()
                 if any(x.get("event_type") == "ready_for_lock" for x in events):
-                    if not kernel.ReleaseMutex(mutex): raise WorkerError("WORKER_LOCK_RELEASE_FAILED", "Parent could not transfer the namespace lock to the child.")
+                    if not mutex.release(): raise WorkerError("WORKER_LOCK_RELEASE_FAILED", "Parent could not transfer the namespace lock to the child.")
                     acquired = False
                 if any(x.get("event_type") == "worker_started" for x in events):
                     state["state"] = "RUNNING"; state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
@@ -735,6 +921,7 @@ class WorkerSupervisor:
                     return handle
                 if process.poll() is not None: break
                 time.sleep(min(0.05, self.config.monitor_interval_seconds))
+            assert job is not None
             self._terminate_owned(handle=None, process=process, job=job)
             state["state"] = "FAILED"; state["child_exit_code"] = process.poll(); state["error"] = {"code": "STARTUP_HANDSHAKE_FAILED", "message": "Worker did not complete its ownership handshake before the startup deadline."}; state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
             raise WorkerError("STARTUP_HANDSHAKE_FAILED", "Worker failed its bounded startup handshake.")
@@ -755,17 +942,18 @@ class WorkerSupervisor:
                     state["error"] = {"code": getattr(exc, "code", "WORKER_LAUNCH_FAILED"), "message": getattr(exc, "message", "Worker process could not be safely launched.")[:512]}
                     state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
                 except OSError: pass
-            if acquired:
-                kernel.ReleaseMutex(mutex)
-            kernel.CloseHandle(mutex)
+            mutex.close()
             if job is not None: job.close()
             raise
 
     def _spawn(self, argv: list[str], *, repo: Path, env: dict[str, str]) -> subprocess.Popen[Any]:
-        return subprocess.Popen(argv, cwd=str(repo), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
+        kwargs: dict[str, Any] = {"cwd": str(repo), "env": env, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "shell": False, "close_fds": True}
+        if os.name == "nt": kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else: kwargs["start_new_session"] = True
+        return subprocess.Popen(argv, **kwargs)
 
     @staticmethod
-    def _terminate_owned(handle: "TrainingWorkerHandle | None", process: subprocess.Popen[Any], job: _WindowsJob) -> None:
+    def _terminate_owned(handle: "TrainingWorkerHandle | None", process: subprocess.Popen[Any], job: _WindowsJob | _PosixProcessGroup) -> None:
         if process.poll() is None:
             job.terminate(137)
             try: process.wait(timeout=10)
@@ -788,24 +976,16 @@ class WorkerSupervisor:
         This is worker-level recovery only. It never retries training, deletes
         staging, grants deployment authorization, or invents a child exit code.
         """
-        if os.name != "nt":
-            raise WorkerError("UNSUPPORTED_PLATFORM", "Worker reconciliation is verified only on Windows.")
         _safe_id(worker_execution_id, "worker execution ID")
         worker_root = Path(self.config.worker_root).expanduser().resolve(strict=True)
         executions = worker_root / "executions"
         if not executions.is_dir() or executions.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(executions)):
             raise WorkerError("UNSAFE_WORKER_STORAGE", "Worker execution storage is missing or redirected.")
         directory = _execution_directory(worker_root, worker_execution_id)
-        _, _, kernel = _win_kernel()
-        mutex = kernel.CreateMutexW(None, False, _mutex_name(worker_root))
-        if not mutex:
-            raise WorkerError("WORKER_LOCK_FAILED", "Worker namespace mutex could not be opened for reconciliation.")
-        acquired = False
+        mutex = _NamespaceLock.create(_mutex_name(worker_root))
         try:
-            wait_result = kernel.WaitForSingleObject(mutex, 0)
-            if wait_result not in (0, 0x80):
+            if not mutex.acquire(0):
                 raise WorkerError("WORKER_BUSY", "Another supervisor or worker still owns this namespace.")
-            acquired = True
             state_path = directory / "execution_state.json"
             request_path = directory / "request.json"
             if not state_path.is_file() or not request_path.is_file():
@@ -878,7 +1058,8 @@ class WorkerSupervisor:
                     and isinstance(state.get("error"), dict)
                     and state["error"].get("code") == "OPERATOR_RECONCILED_INTERRUPTED"):
                 return self._receipt_from_state(directory, state)
-            if candidate is not None and orchestration_matches:
+            if (candidate is not None and orchestration_matches and state.get("child_exit_code") == 0
+                    and old_state in _ACTIVE_STATES):
                 stored_candidate = state.get("candidate")
                 if stored_candidate is not None and not isinstance(stored_candidate, dict):
                     raise WorkerError("STATE_CANDIDATE_MISMATCH", "Stored candidate state is malformed.")
@@ -892,6 +1073,11 @@ class WorkerSupervisor:
                     # child_exit_code deliberately remains whatever was durably recorded;
                     # reconciliation does not infer or manufacture a zero exit code.
                     _atomic_json(state_path, state)
+                return self._receipt_from_state(directory, state)
+
+            if candidate is not None and orchestration_matches and type(state.get("child_exit_code")) is int and state.get("child_exit_code") != 0:
+                state.update({"state": "FAILED", "candidate": None, "error": {"code": "CHILD_EXIT_STATUS_FAILED", "message": "A complete candidate receipt cannot override a failed child process exit status."}, "updated_at_utc": _utc()})
+                _atomic_json(state_path, state)
                 return self._receipt_from_state(directory, state)
 
             if old_state == "SUCCEEDED":
@@ -923,9 +1109,7 @@ class WorkerSupervisor:
                 _atomic_json(state_path, state)
             return self._receipt_from_state(directory, state)
         finally:
-            if acquired:
-                kernel.ReleaseMutex(mutex)
-            kernel.CloseHandle(mutex)
+            mutex.close()
 
     def resolve_interrupted(self, worker_execution_id: str) -> WorkerExecutionReceipt:
         """Explicitly close a stopped, result-less execution without claiming success.
@@ -940,16 +1124,10 @@ class WorkerSupervisor:
             raise WorkerError("INTERRUPTION_NOT_RESOLVABLE", "Execution does not meet the explicit interrupted-reconciliation contract.")
         worker_root = Path(self.config.worker_root).expanduser().resolve(strict=True)
         directory = _execution_directory(worker_root, worker_execution_id)
-        _, _, kernel = _win_kernel()
-        mutex = kernel.CreateMutexW(None, False, _mutex_name(worker_root))
-        if not mutex:
-            raise WorkerError("WORKER_LOCK_FAILED", "Worker namespace mutex could not be opened for explicit reconciliation.")
-        acquired = False
+        mutex = _NamespaceLock.create(_mutex_name(worker_root))
         try:
-            wait_result = kernel.WaitForSingleObject(mutex, 0)
-            if wait_result not in (0, 0x80):
+            if not mutex.acquire(0):
                 raise WorkerError("WORKER_BUSY", "Another supervisor or worker still owns this namespace.")
-            acquired = True
             state_path = directory / "execution_state.json"
             request_path = directory / "request.json"
             state = _read_json(state_path)
@@ -985,9 +1163,7 @@ class WorkerSupervisor:
             _atomic_json(state_path, state)
             return self._receipt_from_state(directory, state)
         finally:
-            if acquired:
-                kernel.ReleaseMutex(mutex)
-            kernel.CloseHandle(mutex)
+            mutex.close()
 
     def _receipt_from_state(self, directory: Path, state: dict[str, Any]) -> WorkerExecutionReceipt:
         result = _read_json(directory / "result.json") if (directory / "result.json").exists() else None
@@ -1106,7 +1282,7 @@ def _verify_candidate_for_request(
 
 
 class TrainingWorkerHandle:
-    def __init__(self, supervisor: WorkerSupervisor, request: TrainingWorkerRequest, execution_dir: Path, candidate_root: Path, process: subprocess.Popen[Any], job: _WindowsJob, mutex: Any, identity: dict[str, Any]) -> None:
+    def __init__(self, supervisor: WorkerSupervisor, request: TrainingWorkerRequest, execution_dir: Path, candidate_root: Path, process: subprocess.Popen[Any], job: _WindowsJob | _PosixProcessGroup, mutex: _NamespaceLock, identity: dict[str, Any]) -> None:
         self.supervisor = supervisor; self.request = request; self.execution_dir = execution_dir; self.candidate_root = candidate_root
         self.process = process; self.job = job; self.mutex = mutex; self.identity = identity
         self._last_sequence = 0; self._event_offset = 0; self._events: list[dict[str, Any]] = []
@@ -1152,10 +1328,10 @@ class TrainingWorkerHandle:
         with self._lock:
             if self._finished: return self._finished
             self.read_events()
-            ws=_working_set(self.process._handle)
+            ws=_working_set(self.process._handle if os.name == "nt" else self.process.pid)
             self._resource_samples+=1
             if ws is not None: self._max_ws=max(self._max_ws or 0,ws)
-            self._update_state(resource_summary={"samples":self._resource_samples,"latest_working_set_bytes":ws,"max_working_set_bytes_observed":self._max_ws,"measurement":"sampled Windows working set; not continuous peak RSS","os_memory_limit_enforced":self.job.memory_limit_enforced})
+            self._update_state(resource_summary={"samples":self._resource_samples,"latest_working_set_bytes":ws,"max_working_set_bytes_observed":self._max_ws,"measurement":"sampled process working set/RSS; not continuous peak memory","os_memory_limit_enforced":self.job.memory_limit_enforced})
             elapsed=time.monotonic()-self._start_monotonic
             stop_path=self.execution_dir/"stop.request"
             if self.process.poll() is None and elapsed >= self.supervisor.config.execution_timeout_seconds and not stop_path.exists():
@@ -1224,8 +1400,12 @@ class TrainingWorkerHandle:
         valid=False
         try: candidate=self._verify_candidate(result) if result is not None else self._verify_candidate(None)
         except WorkerError as exc: error={"code":exc.code,"message":exc.message}
-        if valid := bool(candidate):
+        if valid := bool(candidate) and exit_code == 0 and not forced:
             state_name="SUCCEEDED"
+        elif candidate is not None:
+            candidate=None
+            state_name="FAILED"
+            error=error or {"code":"CHILD_EXIT_STATUS_FAILED","message":"A complete candidate receipt cannot override a failed or missing child process exit status."}
         elif forced:
             state_name="UNRESOLVED"
             error=error or {"code":"FORCED_TERMINATION_UNRESOLVED","message":"Worker was forcibly terminated; candidate state could not be proven complete."}
@@ -1242,21 +1422,13 @@ class TrainingWorkerHandle:
         state.update({"state":state_name,"candidate":candidate,"error":error,"updated_at_utc":_utc()})
         _atomic_json(self._state_path,state)
         self.job.close()
-        try: self._win_release_if_owned()
-        finally:
-            _,_,kernel=_win_kernel(); kernel.CloseHandle(self.mutex)
+        self.mutex.close()
         self._finished=self.supervisor._receipt_from_state(self.execution_dir,state)
         with self.supervisor._lock: self.supervisor._active.pop(self.worker_execution_id,None)
         return self._finished
 
     def _verify_candidate(self, result: dict[str, Any] | None) -> dict[str, Any] | None:
         return _verify_candidate_for_request(self.request, self.candidate_root, result)
-
-    def _win_release_if_owned(self) -> None:
-        _,_,kernel=_win_kernel()
-        # If parent still owns it (e.g. child died before lock transfer), release.
-        if kernel.ReleaseMutex(self.mutex): return
-
 
 def _execution_directory(worker_root: Path, worker_id: str) -> Path:
     _safe_id(worker_id, "worker execution ID")

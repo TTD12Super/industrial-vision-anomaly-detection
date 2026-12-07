@@ -139,8 +139,7 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   const historyMarkup = node("#history-content").innerHTML;
   assert.match(historyMarkup, /A12BC34D/);
   assert.match(historyMarkup, /Archived Custom Part/);
-  assert.match(historyMarkup, /model-archive-a/);
-  assert.match(historyMarkup, /model-archive-b/);
+  assert.equal((historyMarkup.match(/data-action="view-detection"/g) || []).length, 2);
   assert.doesNotMatch(historyMarkup, /Category unavailable/);
   assert.doesNotMatch(historyMarkup, new RegExp(`<small>${predictionId}</small>`));
   assert.match(historyMarkup, new RegExp(`data-id="${predictionId}"`));

@@ -114,7 +114,7 @@ class DetectionService:
             # Validates the bytes are a decodable image before inference.
             try:
                 input_path = self.storage.save_upload(prediction_id, tmp_path)
-            except (OSError, ValueError) as exc:
+            except Exception as exc:
                 raise ValueError("Invalid image data.") from exc
 
             try:

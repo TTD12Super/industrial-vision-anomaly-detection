@@ -82,14 +82,16 @@ class BackendTestCase(unittest.TestCase):
         detector_service=None,
         pipeline=None,
         max_upload_size_mb: int = 10,
+        max_image_pixels: int = 40_000_000,
         db_status: str = "connected",
     ) -> tuple[TestClient, FileStorage, tempfile.TemporaryDirectory]:
         tmp = tempfile.TemporaryDirectory()
-        storage = FileStorage(root=Path(tmp.name) / "predictions")
+        storage = FileStorage(root=Path(tmp.name) / "predictions", max_image_pixels=max_image_pixels)
         settings = Settings(
             bank_dir=Path(tmp.name) / "banks",
             predictions_dir=Path(tmp.name) / "predictions",
             max_upload_size_mb=max_upload_size_mb,
+            max_image_pixels=max_image_pixels,
         )
         detectors = detector_service or MockDetectorService()
         # REAL repository code backed by an in-memory fake collection:

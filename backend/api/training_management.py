@@ -4,11 +4,12 @@ from dataclasses import dataclass
 import hmac, json, re, tempfile
 from pathlib import Path
 from typing import Any
-from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 from backend.config import get_settings
+from backend.security.access import require_admin_identity
 
-router = APIRouter(prefix="/api/v3", tags=["training-management"])
+router = APIRouter(prefix="/api/v3", tags=["training-management"], dependencies=[Depends(require_admin_identity)])
 _ID = re.compile(r"^[0-9a-f]{32}$")
 _COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$")
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -101,7 +102,7 @@ def management_status(request: Request, authorization: str | None = Header(defau
     svc = _services(request)
     return {"configured": True, "namespace": svc.training_jobs.namespace,
             "activation": svc.activation.status() if svc.activation else None,
-            "authentication": "server-configured bearer; local deployment scope"}
+            "authentication": "server-configured bearer"}
 
 @router.post("/datasets/import")
 async def import_dataset_api(request: Request, source_type: str = Form(...), profile: str = Form(...),

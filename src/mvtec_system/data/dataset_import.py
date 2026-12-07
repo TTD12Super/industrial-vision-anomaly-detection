@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import math
@@ -32,6 +33,7 @@ from .dataset_spec import (
     validate_category_name,
     validate_dataset,
 )
+from ..portable_fs import atomic_rename_noreplace
 
 IMPORT_SCHEMA = "inspectra-dataset-import-v1"
 _BLOCK = 1024 * 1024
@@ -634,7 +636,14 @@ def import_dataset(request: DatasetImportRequest) -> DatasetImportResult:
             if _is_reparse_or_link(control_dir) or not control_dir.is_dir():
                 raise DatasetImportError("INVALID_MANAGED_ROOT", "Managed storage contains an unsafe control directory.")
         else:
-            control_dir.mkdir()
+            try:
+                control_dir.mkdir()
+            except FileExistsError:
+                # Another independent importer may have created this control
+                # directory after our existence check. Accept only the same
+                # safe directory shape; do not follow a racing link/reparse.
+                if _is_reparse_or_link(control_dir) or not control_dir.is_dir():
+                    raise DatasetImportError("INVALID_MANAGED_ROOT", "Managed storage contains an unsafe control directory.")
     if any(_is_reparse_or_link(path) for path in (stage_parent, final_parent, failure_parent)):
         raise DatasetImportError("INVALID_MANAGED_ROOT", "Managed storage contains a redirected control directory.")
 
@@ -684,14 +693,13 @@ def import_dataset(request: DatasetImportRequest) -> DatasetImportResult:
         )
         _write_json_exclusive(stage / "import_manifest.json", manifest.to_dict())
         with _IMPORT_LOCK:
-            if final.exists():
-                raise DatasetImportError("DESTINATION_CONFLICT", "Generated import destination already exists.")
-            if os.name != "nt":
-                raise DatasetImportError("ATOMIC_PROMOTION_UNAVAILABLE", "No verified no-replace directory promotion is available on this platform.")
             try:
-                os.rename(stage, final)
+                atomic_rename_noreplace(stage, final)
             except FileExistsError as exc:
                 raise DatasetImportError("DESTINATION_CONFLICT", "Generated import destination already exists.") from exc
+            except OSError as exc:
+                code = "CROSS_FILESYSTEM_PUBLICATION" if exc.errno == errno.EXDEV else "ATOMIC_PROMOTION_UNAVAILABLE"
+                raise DatasetImportError(code, "Staged import could not be atomically published on this filesystem.") from exc
         final_content = final / "content"
         _verify_records(final_content, records, request.limits)
         selected = root_result.get("selected_relative_root")

@@ -8,25 +8,79 @@
 
 const DEFAULT_API_BASE = "http://localhost:8000";
 const API_SETTING_KEY = "industrialVisionApiBaseUrl";
+const API_MODE_META = 'meta[name="inspectra-api-mode"]';
 
-export function getApiBase() {
-  try { return (localStorage.getItem(API_SETTING_KEY) || DEFAULT_API_BASE).replace(/\/$/, ""); }
-  catch { return DEFAULT_API_BASE; }
-}
-
-function invalidApiBase() {
-  const error = new Error("Enter a complete API base URL using HTTP or HTTPS, without a query or fragment.");
+function invalidApiBase(message = "Enter a complete API base URL using HTTP or HTTPS, without credentials, a query, or a fragment.") {
+  const error = new Error(message);
   error.kind = "configuration";
   return error;
 }
 
+function isLoopback(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  const ipv4 = host.split(".").map(Number);
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1"
+    || (ipv4.length === 4 && ipv4[0] === 127 && ipv4.every(part => Number.isInteger(part) && part >= 0 && part <= 255));
+}
+
+function pageLocation() {
+  try {
+    const parsed = new URL(globalThis.location?.origin);
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.origin === "null") return null;
+    return parsed;
+  } catch { return null; }
+}
+
+function deploymentMode() {
+  try {
+    const configured = globalThis.document?.querySelector?.(API_MODE_META)?.content?.trim().toLowerCase();
+    return configured || "auto";
+  } catch { return "auto"; }
+}
+
+function storedApiBase() {
+  try {
+    const value = globalThis.localStorage?.getItem(API_SETTING_KEY);
+    return value ? validateApiBase(value) : DEFAULT_API_BASE;
+  } catch { return DEFAULT_API_BASE; }
+}
+
+function apiConfiguration() {
+  const mode = deploymentMode();
+  const page = pageLocation();
+  if (mode !== "auto" && mode !== "same-origin") throw invalidApiBase("The deployment API mode is invalid.");
+  if (mode === "same-origin") {
+    if (!page) throw invalidApiBase("Same-origin API mode requires an HTTP or HTTPS page.");
+    return { base: page.origin, automatic: true };
+  }
+  if (page && page.protocol === "https:" && !isLoopback(page.hostname)) {
+    return { base: page.origin, automatic: true };
+  }
+  if (page && !isLoopback(page.hostname)) {
+    throw invalidApiBase("This page must use HTTPS for API access. Use localhost for local development.");
+  }
+  const base = storedApiBase();
+  if (page?.protocol === "https:" && new URL(base).protocol !== "https:") {
+    throw invalidApiBase("An HTTPS page requires an HTTPS API address or same-origin deployment mode.");
+  }
+  return { base, automatic: false };
+}
+
+export function getApiBase() {
+  return apiConfiguration().base;
+}
+
+export function isApiBaseAutomatic() {
+  return apiConfiguration().automatic;
+}
+
 function validateApiBase(value) {
-  const clean = String(value ?? "").trim().replace(/\/$/, "");
+  const clean = String(value ?? "").trim().replace(/\/+$/, "");
   let parsed;
   try { parsed = new URL(clean); }
   catch { throw invalidApiBase(); }
   const authority = /^https?:\/\/([^/?#]+)/i.exec(clean)?.[1];
-  if (!authority || !/^https?:\/\//i.test(clean) || !["http:", "https:"].includes(parsed.protocol) || !parsed.hostname || clean.includes("?") || clean.includes("#")) {
+  if (!authority || !/^https?:\/\//i.test(clean) || !["http:", "https:"].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password || clean.includes("?") || clean.includes("#")) {
     throw invalidApiBase();
   }
   return clean;
@@ -34,30 +88,90 @@ function validateApiBase(value) {
 
 export function saveApiBase(value) {
   const clean = validateApiBase(value);
-  localStorage.setItem(API_SETTING_KEY, clean);
+  const config = apiConfiguration();
+  if (config.automatic) {
+    if (clean !== config.base) throw invalidApiBase("The API address is managed automatically for this deployment.");
+    return config.base;
+  }
+  globalThis.localStorage.setItem(API_SETTING_KEY, clean);
   return clean;
 }
 
-export function absoluteUrl(path) {
+function normalizedApiUrl(path) {
+  const value = String(path ?? "");
+  const endpointPath = value.split(/[?#]/, 1)[0];
+  if (!/^\/api(?:\/|$)/.test(value) || value.startsWith("//") || endpointPath.includes("//") || endpointPath.startsWith("/api/api/") || value.includes("\\") || /[\u0000-\u001f]/.test(value)) {
+    throw invalidApiBase("The API endpoint path is invalid.");
+  }
+  const base = validateApiBase(getApiBase());
+  const url = new URL(value.replace(/^\/+/, ""), `${base}/`);
+  if (url.origin !== new URL(base).origin) throw invalidApiBase("The API endpoint must remain on the configured API origin.");
+  return url;
+}
+
+export function apiUrl(path) {
+  return normalizedApiUrl(path).toString();
+}
+
+export async function fetchApi(path, options = {}) {
+  const target = normalizedApiUrl(path);
+  const page = pageLocation();
+  const headers = new Headers(options.headers || {});
+  if (headers.has("authorization")) {
+    if (!page) throw invalidApiBase("Administrator credentials cannot be sent when the page origin is unavailable.");
+    if (target.origin !== page.origin) {
+      const sameLoopback = target.protocol === page.protocol && isLoopback(target.hostname) && isLoopback(page.hostname);
+      if (!sameLoopback) throw invalidApiBase("Administrator credentials may only be sent to this origin or a loopback development API.");
+    }
+  }
+  return fetch(target.toString(), { ...options, credentials: "same-origin", redirect: "error" });
+}
+
+const DETECTION_RESOURCE_PATH = /^\/api\/detections\/([0-9a-f]{32})\/(input|heatmap|overlay)$/;
+
+/** Resolve only canonical application-owned detection resources. */
+export function resolveResourceUrl(path) {
   if (!path) return "";
   try {
     const base = validateApiBase(getApiBase());
     const value = String(path).trim();
-    const candidate = /^[a-z][a-z\d+.-]*:/i.test(value)
-      ? new URL(value)
-      : new URL(value.replace(/^\/+/, ""), `${base}/`);
-    if (!["http:", "https:"].includes(candidate.protocol)) return "";
-    return candidate.toString();
+    if (!value || value.startsWith("//") || value.includes("\\") || /[\u0000-\u001f]/.test(value)) return "";
+    const baseUrl = new URL(base);
+    const isAbsolute = /^[a-z][a-z\d+.-]*:/i.test(value);
+    const rawPath = isAbsolute ? value.match(/^https?:\/\/[^/?#]*(\/[^?#]*)?/i)?.[1] || "/" : value;
+    if (/(?:^|\/)\.{1,2}(?:\/|$)/.test(rawPath) || /%(?:2e|2f|5c)/i.test(rawPath)) return "";
+    let pathname;
+    if (isAbsolute) {
+      const candidate = new URL(value);
+      if (!["http:", "https:"].includes(candidate.protocol) || candidate.username || candidate.password || candidate.search || candidate.hash) return "";
+      const isLegacyLoopback = isLoopback(candidate.hostname);
+      if (candidate.origin !== baseUrl.origin && !isLegacyLoopback) return "";
+      pathname = candidate.pathname;
+      const prefix = baseUrl.pathname.replace(/\/+$/, "");
+      if (prefix && pathname.startsWith(`${prefix}/`)) pathname = pathname.slice(prefix.length);
+    } else {
+      if (value.includes("?") || value.includes("#")) return "";
+      const candidate = new URL(value.replace(/^\/+/, ""), `${base}/`);
+      pathname = candidate.pathname;
+      const prefix = baseUrl.pathname.replace(/\/+$/, "");
+      if (prefix && pathname.startsWith(`${prefix}/`)) pathname = pathname.slice(prefix.length);
+    }
+    if (!DETECTION_RESOURCE_PATH.test(pathname)) return "";
+    const route = pathname.replace(/^\/+/, "");
+    return new URL(route, `${base}/`).toString();
   }
   catch { return ""; }
 }
 
+// Kept as the existing frontend helper name; resource URLs now have a narrow contract.
+export const absoluteUrl = resolveResourceUrl;
+
 async function request(path, options = {}) {
-  const base = validateApiBase(getApiBase());
   let response;
   try {
-    response = await fetch(`${base}${path}`, options);
-  } catch {
+    response = await fetchApi(path, options);
+  } catch (error) {
+    if (error.kind === "configuration") throw error;
     throw new Error("Could not connect to the API. Check the address and whether the backend is running.");
   }
   const contentType = response.headers.get("content-type") || "";
@@ -179,8 +293,9 @@ export function getDetections({ page = 1, pageSize = 10, category = "", datasetI
 
 /** @returns {Promise<DetectionSummary>} */
 export function getDetection(id) { return request(`/api/detections/${encodeURIComponent(id)}`).then(data => requireDetection(data, true)); }
-export function deleteDetection(id) {
-  return request(`/api/detections/${encodeURIComponent(id)}`, { method: "DELETE" }).then(data => {
+export function deleteDetection(id, adminCredential = "") {
+  const headers = adminCredential ? { Authorization: `Bearer ${adminCredential}` } : {};
+  return request(`/api/detections/${encodeURIComponent(id)}`, { method: "DELETE", headers }).then(data => {
     requireString(data.message); requireString(data.prediction_id);
     return data;
   });

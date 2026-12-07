@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from starlette.responses import JSONResponse
+from starlette.formparsers import MultiPartException
 
 
 class DatasetImportRequestLimitMiddleware:
@@ -45,4 +46,33 @@ class DatasetImportRequestLimitMiddleware:
                 "detail": "Multipart request exceeds configured dataset limits."
             })(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+        received_bytes = 0
+        response_started = False
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal received_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > self.max_request_bytes:
+                    scope.setdefault("state", {})["inspectra_body_limit_exceeded"] = True
+                    raise _RequestTooLarge("Multipart request exceeds configured dataset limits.")
+            return message
+
+        async def tracked_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _RequestTooLarge:
+            if not response_started:
+                await JSONResponse(status_code=413, content={
+                    "detail": "Multipart request exceeds configured dataset limits."
+                })(scope, receive, send)
+
+
+class _RequestTooLarge(MultiPartException):
+    """Internal sentinel used to stop an oversized streamed request."""

@@ -12,3 +12,4 @@ fastapi
 uvicorn
 python-multipart
 pymongo
+PyJWT[crypto]>=2.10,<3

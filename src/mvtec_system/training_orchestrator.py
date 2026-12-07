@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import traceback
 import time
@@ -39,6 +40,7 @@ from .data.managed_validation import (
     require_current_training_dataset,
 )
 from .training import TrainingConfig, TrainingResult, create_training_spec, prepare_training
+from .portable_fs import atomic_rename_noreplace
 
 
 class TrainingStage(StrEnum):
@@ -250,7 +252,28 @@ def _reject_redirected_path(path: Path) -> None:
 
 def _system_memory() -> dict[str, int]:
     if os.name != "nt":
-        raise TrainingOrchestrationError("UNSUPPORTED_PLATFORM", "Training candidate publication is verified on Windows only.")
+        if not sys.platform.startswith("linux"):
+            raise TrainingOrchestrationError("UNSUPPORTED_PLATFORM", "Training resource probing is supported only on Windows and Linux.")
+        try:
+            values = {}
+            for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+                key, _, value = line.partition(":")
+                if key in {"MemTotal", "MemAvailable"}:
+                    values[key] = int(value.strip().split()[0]) * 1024
+            total = values["MemTotal"]
+            available = values["MemAvailable"]
+            limit, current = _linux_cgroup_memory()
+            if limit is not None:
+                total = min(total, limit)
+                if current is not None:
+                    available = min(available, max(0, limit - current))
+            if total <= 0:
+                raise ValueError("nonpositive memory total")
+            available = min(total, max(0, available))
+            return {"total_physical_bytes": total, "available_physical_bytes": available,
+                    "memory_load_percent": int((total - available) * 100 / total)}
+        except (OSError, KeyError, ValueError, IndexError) as exc:
+            raise TrainingOrchestrationError("RESOURCE_PROBE_FAILED", "Linux physical and cgroup memory status could not be read.") from exc
 
     import ctypes
 
@@ -270,8 +293,47 @@ def _system_memory() -> dict[str, int]:
     return {"total_physical_bytes": int(status.ullTotalPhys), "available_physical_bytes": int(status.ullAvailPhys), "memory_load_percent": int(status.dwMemoryLoad)}
 
 
+def _linux_cgroup_memory() -> tuple[int | None, int | None]:
+    """Return an effective Linux cgroup memory limit and current usage, if set."""
+    if not sys.platform.startswith("linux"):
+        return None, None
+    cgroup = Path("/sys/fs/cgroup")
+    relative = ""
+    try:
+        rows = Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
+        v2 = next((row.split("::", 1)[1] for row in rows if row.startswith("0::")), None)
+        if v2 is not None:
+            cgroup = cgroup / v2.lstrip("/")
+            limit_path, current_path = cgroup / "memory.max", cgroup / "memory.current"
+        else:
+            row = next((row for row in rows if ":memory:" in row), None)
+            if row is None:
+                return None, None
+            relative = row.rsplit(":", 1)[1].lstrip("/")
+            cgroup = Path("/sys/fs/cgroup/memory") / relative
+            limit_path, current_path = cgroup / "memory.limit_in_bytes", cgroup / "memory.usage_in_bytes"
+        raw_limit = limit_path.read_text(encoding="ascii").strip()
+        raw_current = current_path.read_text(encoding="ascii").strip()
+        limit = None if raw_limit == "max" else int(raw_limit)
+        current = int(raw_current)
+        if limit is not None and limit >= 2**60:
+            limit = None  # cgroup v1 uses a very large sentinel for unlimited.
+        return limit, current
+    except (OSError, ValueError):
+        # A missing controller means the host memory reading remains the bound.
+        return None, None
+
+
 def _process_working_set() -> int | None:
     if os.name != "nt":
+        if not sys.platform.startswith("linux"):
+            return None
+        try:
+            for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            return None
         return None
     try:
         import ctypes
@@ -582,7 +644,7 @@ class TrainingOrchestrator:
                 raise TrainingOrchestrationError("OUTPUT_COLLISION", "Generated execution output already exists.")
             stage_root.mkdir()
             if os.stat(stage_root).st_dev != os.stat(final_root).st_dev:
-                raise TrainingOrchestrationError("CROSS_VOLUME_PROMOTION_UNSUPPORTED", "Staging and candidates must share a filesystem for Windows promotion.")
+                raise TrainingOrchestrationError("CROSS_VOLUME_PROMOTION_UNSUPPORTED", "Staging and candidates must share a filesystem for atomic publication.")
             state = {"execution_id": execution_id, "status": "in_progress", "deployment_authorized": False, "started_at_utc": _utc(), "stage": None}
             _write_json_exclusive(stage_root / "execution_state.json", state)
 
@@ -739,9 +801,12 @@ class TrainingOrchestrator:
                     torch.set_num_threads(previous_threads)
                 except (RuntimeError, OSError) as exc:
                     warnings.append({"code": "THREAD_LIMIT_RESTORE_FAILED", "message": f"Could not restore the prior PyTorch thread limit ({type(exc).__name__})."})
-            if final_candidate.exists():
-                raise TrainingOrchestrationError("OUTPUT_COLLISION", "Final candidate destination already exists.")
-            os.rename(stage_root, final_candidate)
+            try:
+                atomic_rename_noreplace(stage_root, final_candidate)
+            except FileExistsError as exc:
+                raise TrainingOrchestrationError("OUTPUT_COLLISION", "Final candidate destination already exists.") from exc
+            except OSError as exc:
+                raise TrainingOrchestrationError("CANDIDATE_PUBLICATION_FAILED", "Verified candidate could not be atomically published on this filesystem.") from exc
             stage_root = None
             event(current_stage, "completed", started=started, message="Both bundles and candidate receipt verified and promoted.")
             return TrainingExecutionResult(execution_id, "passed", "complete", final_candidate.relative_to(candidate_root).as_posix(), request.import_id, request.validation_id, gate["dataset_spec_fingerprint"], mode, mapping, tuple(events), warnings=tuple(warnings), duration_seconds=time.perf_counter() - execution_started, artifact_manifest_sha256=artifact_manifest_sha256, resource_measurements=resource_report)

@@ -4,8 +4,9 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from ..dependencies import get_active_runtime_service
 from ..schemas.common import CategoriesResponse
+from ..security.access import require_operator
 
-router = APIRouter(tags=["categories"])
+router = APIRouter(tags=["categories"], dependencies=[Depends(require_operator)])
 
 
 @router.get("/api/categories", response_model=CategoriesResponse, summary="List categories")

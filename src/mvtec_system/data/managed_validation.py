@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ import time
 import unicodedata
 import uuid
 from typing import Any, Iterator, Literal
+
+from ..portable_fs import atomic_write_noreplace
 
 from .dataset_import import (
     IMPORT_SCHEMA,
@@ -373,27 +376,17 @@ def _atomic_write_exclusive(path: Path, data: bytes) -> None:
         raise ManagedValidationError("UNSAFE_RECEIPT_STORAGE", "Validation receipt storage is redirected.")
     if path.exists() or _is_reparse_or_link(path):
         raise ManagedValidationError("RECEIPT_COLLISION", "A validation record with this identity already exists.")
-    if os.name != "nt":
-        raise ManagedValidationError("ATOMIC_PUBLICATION_UNAVAILABLE", "Receipt publication is only verified on Windows.")
-    temp = path.parent / f".stage-{uuid.uuid4().hex}.tmp"
     try:
-        with temp.open("xb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.rename(temp, path)
+        atomic_write_noreplace(path, data)
         if path.read_bytes() != data:
             raise ManagedValidationError("RECEIPT_READBACK_FAILED", "Published validation record failed readback verification.")
     except ManagedValidationError:
         raise
+    except FileExistsError as exc:
+        raise ManagedValidationError("RECEIPT_COLLISION", "A validation record with this identity already exists.") from exc
     except OSError as exc:
-        raise ManagedValidationError("RECEIPT_PUBLICATION_FAILED", "Validation record could not be safely published.") from exc
-    finally:
-        try:
-            if temp.exists() and not _is_reparse_or_link(temp):
-                temp.unlink()
-        except OSError:
-            pass
+        code = "CROSS_FILESYSTEM_PUBLICATION" if exc.errno == errno.EXDEV else "RECEIPT_PUBLICATION_FAILED"
+        raise ManagedValidationError(code, "Validation record could not be atomically published.") from exc
 
 
 def _validation_dir(import_root: Path, name: str, *, create: bool = False) -> Path:
@@ -417,23 +410,39 @@ def _validation_dir(import_root: Path, name: str, *, create: bool = False) -> Pa
 
 @contextmanager
 def _validation_lock(import_root: Path) -> Iterator[None]:
-    if os.name != "nt":
-        raise ManagedValidationError("VALIDATION_LOCK_UNAVAILABLE", "Cross-process validation locking is only verified on Windows.")
     lock_path = import_root / ".validation.lock"
     if _is_reparse_or_link(lock_path):
         raise ManagedValidationError("UNSAFE_VALIDATION_LOCK", "Validation lock path is unsafe.")
     try:
-        import msvcrt
-        handle = lock_path.open("a+b")
-        if lock_path.stat().st_size == 0:
-            handle.write(b"0")
-            handle.flush()
-        handle.seek(0)
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError as exc:
-            handle.close()
-            raise ManagedValidationError("VALIDATION_IN_PROGRESS", "Another validation attempt holds this import lock.") from exc
+        if os.name == "nt":
+            import msvcrt
+            handle = lock_path.open("a+b")
+            if lock_path.stat().st_size == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                handle.close()
+                raise ManagedValidationError("VALIDATION_IN_PROGRESS", "Another validation attempt holds this import lock.") from exc
+        elif os.name == "posix":
+            import fcntl
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o600)
+            handle = os.fdopen(fd, "r+b", buffering=0)
+            if not os.path.isfile(lock_path) or _is_reparse_or_link(lock_path):
+                handle.close()
+                raise ManagedValidationError("UNSAFE_VALIDATION_LOCK", "Validation lock path is unsafe.")
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                handle.close()
+                if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                    raise ManagedValidationError("VALIDATION_IN_PROGRESS", "Another validation attempt holds this import lock.") from exc
+                raise
+        else:
+            raise ManagedValidationError("VALIDATION_LOCK_UNAVAILABLE", "Cross-process validation locking is unsupported on this platform.")
     except ManagedValidationError:
         raise
     except OSError as exc:
@@ -443,7 +452,13 @@ def _validation_lock(import_root: Path) -> Iterator[None]:
     finally:
         try:
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
             handle.close()
 
@@ -471,8 +486,6 @@ def _write_attempt(
     if path.exists():
         # Attempt state is service-owned; replace through an adjacent temp file.
         temp = attempts / f".stage-{uuid.uuid4().hex}.tmp"
-        if os.name != "nt":
-            raise ManagedValidationError("ATOMIC_PUBLICATION_UNAVAILABLE", "Attempt state publication is only verified on Windows.")
         try:
             with temp.open("xb") as handle:
                 handle.write(data); handle.flush(); os.fsync(handle.fileno())

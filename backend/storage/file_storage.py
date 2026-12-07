@@ -7,6 +7,7 @@ import shutil
 import os
 import tempfile
 import uuid
+import warnings
 from pathlib import Path
 
 _PREDICTION_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
@@ -41,8 +42,9 @@ class FileStorage:
             └── result.json
     """
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, *, max_image_pixels: int = 40_000_000) -> None:
         self.root = Path(root)
+        self.max_image_pixels = max_image_pixels
         self.root.mkdir(parents=True, exist_ok=True)
 
     def prediction_dir(self, prediction_id: str) -> Path:
@@ -56,9 +58,14 @@ class FileStorage:
             raise RuntimeError("Pillow is required to store uploaded images.") from exc
         destination = self.prediction_dir(prediction_id)
         destination.mkdir(parents=True, exist_ok=True)
-        with Image.open(source) as image:
-            image.load()
-            rgb = image.convert("RGB")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(source) as image:
+                width, height = image.size
+                if width < 1 or height < 1 or width > 8192 or height > 8192 or width * height > self.max_image_pixels:
+                    raise ValueError("Image dimensions exceed the supported upload limit.")
+                image.load()
+                rgb = image.convert("RGB")
         output = destination / "input.png"
         rgb.save(output, "PNG")
         return output
@@ -131,8 +138,22 @@ class FileStorage:
         """Resolve a stored artifact or raise ``FileNotFoundError`` (-> 404)."""
         if kind not in _ALLOWED_KINDS:
             raise FileNotFoundError(f"Unknown artifact kind: {kind}.")
-        path = self.prediction_dir(prediction_id) / _ALLOWED_KINDS[kind]
-        if not path.is_file():
+        root = self.root.resolve(strict=True)
+        directory = self.prediction_dir(prediction_id)
+        try:
+            resolved_directory = directory.resolve(strict=True)
+            path = (directory / _ALLOWED_KINDS[kind]).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise FileNotFoundError("Prediction artifact not found.") from exc
+        # A prediction directory or artifact may have been replaced with a
+        # symlink. Serve only a regular file directly within this prediction's
+        # resolved directory, which itself must remain an immediate child of the
+        # configured storage root.
+        if (
+            resolved_directory != root / prediction_id
+            or path.parent != resolved_directory
+            or not path.is_file()
+        ):
             raise FileNotFoundError(f"Prediction not found: {prediction_id}.")
         return path
 

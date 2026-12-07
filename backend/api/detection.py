@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings
 from ..database.mongodb import DatabaseUnavailableError
@@ -34,6 +36,9 @@ from ..services.active_runtime_service import ActiveRuntimeUnavailable
 from ..services.detector_service import BankNotAvailableError, ModelNotAvailableError
 from ..services.mvtec_pipeline_service import PipelineNotReadyError
 from ..storage.file_storage import FileStorage
+from ..storage.file_storage import validate_prediction_id
+from ..security.access import acquire_inference_slot, require_admin_identity, require_operator
+from ..config import get_settings
 
 try:
     from pymongo.errors import PyMongoError
@@ -45,7 +50,7 @@ except ImportError:  # pragma: no cover - fallback when driver is missing
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(tags=["detection"])
+router = APIRouter(tags=["detection"], dependencies=[Depends(require_operator)])
 
 _MEDIA_TYPES = {"input": "image/png", "heatmap": "image/png", "overlay": "image/png"}
 
@@ -69,15 +74,19 @@ async def detect_anomaly(
     service: DetectionService = Depends(get_detection_service),
     settings: Settings = Depends(get_app_settings),
 ) -> DetectionResponse | UnknownDetectionResponse:
-    data = await file.read()
+    data = await file.read(settings.max_upload_bytes + 1)
+    if len(data) > settings.max_upload_bytes:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds the configured limit.")
     try:
-        result = service.run_detection(
-            category=(category or "").strip(),
-            data=data,
-            filename=file.filename,
-            content_type=file.content_type,
-            max_bytes=settings.max_upload_bytes,
-        )
+        slot = acquire_inference_slot(settings.max_concurrent_inference)
+        try:
+            result = await run_in_threadpool(partial(
+                service.run_detection,
+                category=(category or "").strip(), data=data, filename=file.filename,
+                content_type=file.content_type, max_bytes=settings.max_upload_bytes,
+            ))
+        finally:
+            slot.release()
     except UploadTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
@@ -173,8 +182,14 @@ def get_detection(
 )
 def delete_detection(
     prediction_id: str,
+    authorization: str | None = Header(default=None),
+    _identity=Depends(require_admin_identity),
     service: DetectionService = Depends(get_detection_service),
 ) -> DeleteDetectionResponse:
+    settings = get_settings()
+    if settings.deployment_mode == "protected_cloud":
+        from .training_management import _admin
+        _admin(authorization)
     try:
         deleted_id = service.delete_detection(prediction_id)
     except LookupError as exc:
@@ -200,6 +215,12 @@ def get_artifact(
     storage: FileStorage = Depends(get_storage),
     repository=Depends(get_optional_repository),
 ) -> FileResponse:
+    try:
+        validate_prediction_id(prediction_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Prediction or artifact not found.") from exc
+    if kind not in _MEDIA_TYPES:
+        raise HTTPException(status_code=404, detail="Prediction or artifact not found.")
     if repository is not None:
         try:
             if not repository.exists(prediction_id):
@@ -208,9 +229,13 @@ def get_artifact(
             raise
         except (PyMongoError, DatabaseUnavailableError) as exc:
             # Degraded mode (DB down): fall back to filesystem-only serving.
-            logger.warning("History lookup failed for %s (%s); serving from disk.", prediction_id, type(exc).__name__)
+            logger.warning("History lookup failed for prediction artifact (%s); serving from disk.", type(exc).__name__)
     try:
         path = storage.get_file(prediction_id, kind)
     except (FileNotFoundError, ValueError) as exc:
-        raise HTTPException(status_code=404, detail="Prediction not found.") from exc
-    return FileResponse(path, media_type=_MEDIA_TYPES[kind])
+        raise HTTPException(status_code=404, detail="Prediction or artifact not found.") from exc
+    return FileResponse(
+        path,
+        media_type=_MEDIA_TYPES[kind],
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )

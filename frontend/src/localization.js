@@ -1,8 +1,8 @@
-import { absoluteUrl } from "./api.js";
+import { resolveResourceUrl } from "./api.js";
 
-function figure(url, label, alt) {
+function figure(url, label, alt, { allowBlob = false } = {}) {
   if (typeof url !== "string" || !url.trim()) return "";
-  const safeUrl = absoluteUrl(url);
+  const safeUrl = allowBlob && url.startsWith("blob:") ? url : resolveResourceUrl(url);
   if (!safeUrl) return "";
   return `<figure><div class="result-image-wrap"><img src="${escapeHtml(safeUrl)}" alt="${escapeHtml(alt)}" data-image-fallback="${escapeHtml(label)} unavailable" /></div><figcaption><b>${escapeHtml(label)}</b></figcaption></figure>`;
 }
@@ -27,7 +27,7 @@ export function renderResultArtifacts(result, { fallbackInputUrl = "" } = {}) {
     images.push(figure(links.overlay_url, "Legacy overlay", "Legacy anomaly overlay"));
   }
   if (!links.input_url && fallbackInputUrl) {
-    images[0] = `<figure><div class="result-image-wrap"><img src="${escapeHtml(fallbackInputUrl)}" alt="Selected input image" data-image-fallback="Input image unavailable" /></div><figcaption><b>Input image</b></figcaption></figure>`;
+    images[0] = figure(fallbackInputUrl, "Input image", "Selected input image", { allowBlob: true });
   }
   return images.filter(Boolean).join("");
 }

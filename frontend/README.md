@@ -39,6 +39,16 @@ memory only and is cleared on disconnect or page close; never paste a token in a
 URL, source file, screenshot, or shared log. Management routes require the
 backend's existing management configuration and local authorization policy.
 
+The frontend reads the static `inspectra-api-mode` meta setting in
+`index.html`. In `auto` mode (the default), a non-loopback HTTPS site uses its
+own origin for API calls, independent of old browser-specific API URL values.
+Loopback development continues to use the saved URL or defaults to
+`http://localhost:8000`, so a separate frontend/backend port still works. Set
+the meta value to `same-origin` in a local reverse-proxy deployment to route API
+calls back through that local origin. This deployment-controlled setting takes
+precedence over localStorage; production same-origin resolution takes
+precedence over saved values. Automatic mode does not erase old settings.
+
 Use **New inspection** for one image at a time. Product category assignment is
 automatic. **Inspection history** can be filtered by category, dataset, and
 model, and retains older records independently of the currently active model.

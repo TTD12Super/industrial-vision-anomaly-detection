@@ -280,9 +280,9 @@ def test_failed_promotion_cleans_only_owned_stage(tmp_path, monkeypatch):
     managed = tmp_path / "managed"
     outside = tmp_path / "keep.txt"
     outside.write_text("untouched")
-    def fail_rename(*args):
+    def fail_publication(*args):
         raise OSError("injected promotion failure")
-    monkeypatch.setattr("mvtec_system.data.dataset_import.os.rename", fail_rename)
+    monkeypatch.setattr("mvtec_system.data.dataset_import.atomic_rename_noreplace", fail_publication)
     with pytest.raises(DatasetImportError):
         import_dataset(_request(source, managed))
     assert not list((managed / ".staging").glob("*"))
@@ -305,16 +305,68 @@ def test_destination_creation_race_fails_without_replacing_existing(tmp_path, mo
     source = _train_dataset(tmp_path / "source", ("a",))
     managed = tmp_path / "managed"
     import mvtec_system.data.dataset_import as importer
-    actual_rename = importer.os.rename
-    def create_then_rename(src, dst):
+    actual_publish = importer.atomic_rename_noreplace
+    def create_then_publish(src, dst):
         Path(dst).mkdir()
         (Path(dst) / "keep.txt").write_text("raced")
-        return actual_rename(src, dst)
-    monkeypatch.setattr(importer.os, "rename", create_then_rename)
+        return actual_publish(src, dst)
+    monkeypatch.setattr(importer, "atomic_rename_noreplace", create_then_publish)
     with pytest.raises(DatasetImportError):
         import_dataset(_request(source, managed))
     target = next((managed / "imports").iterdir())
     assert (target / "keep.txt").read_text() == "raced"
+    assert not list((managed / ".staging").glob("*"))
+
+
+def test_concurrent_import_processes_publish_distinct_complete_datasets(tmp_path):
+    source = _train_dataset(tmp_path / "source", ("a",))
+    managed = tmp_path / "managed"
+    ready = [tmp_path / "import-ready-a", tmp_path / "import-ready-b"]
+    go = tmp_path / "import-go"
+    child_code = r'''import json, sys, time
+from pathlib import Path
+from mvtec_system.data.dataset_import import DatasetImportRequest, import_dataset
+source, managed, ready, go = map(Path, sys.argv[1:5])
+ready.write_text("ready", encoding="ascii")
+while not go.exists(): time.sleep(.005)
+result = import_dataset(DatasetImportRequest(source, "folder", managed, "train_only_anomaly"))
+print(json.dumps({"status": result.status, "import_id": result.import_id}))
+'''
+    source_root = Path(__file__).resolve().parents[3]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(source_root / "src"), str(source_root))), PYTHONDONTWRITEBYTECODE="1")
+    processes = [
+        subprocess.Popen([sys.executable, "-c", child_code, str(source), str(managed), str(ready_path), str(go)],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, shell=False)
+        for ready_path in ready
+    ]
+    try:
+        deadline = __import__("time").monotonic() + 30
+        while not all(path.exists() for path in ready) and __import__("time").monotonic() < deadline:
+            if any(process.poll() is not None for process in processes):
+                break
+            __import__("time").sleep(.02)
+        assert all(path.exists() for path in ready), "concurrent import processes did not reach the start gate"
+        go.write_text("go", encoding="ascii")
+        results = [process.communicate(timeout=45) for process in processes]
+    finally:
+        go.touch(exist_ok=True)
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+    payloads = []
+    for process, (stdout, stderr) in zip(processes, results):
+        assert process.returncode == 0, stderr
+        payloads.append(json.loads(stdout.strip()))
+    import_ids = [payload["import_id"] for payload in payloads]
+    assert len(set(import_ids)) == 2
+    for payload in payloads:
+        assert payload["status"] == "completed"
+        import_root = managed / "imports" / payload["import_id"]
+        manifest = json.loads((import_root / "import_manifest.json").read_text(encoding="utf-8"))
+        assert manifest["import_status"] == "completed"
+        assert (import_root / "content" / "a" / "train" / "good" / "sample.png").is_file()
     assert not list((managed / ".staging").glob("*"))
 
 

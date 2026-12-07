@@ -73,3 +73,25 @@ def test_dataset_import_request_limit_does_not_change_other_routes_or_methods():
         result = _run(scope)
         assert result["app"] == 1
         assert next(m["status"] for m in result["sent"] if m["type"] == "http.response.start") == 204
+
+
+def test_dataset_import_actual_stream_bytes_are_limited_even_with_false_small_length():
+    import asyncio
+    calls = {"app": 0, "sent": []}
+    messages = iter([
+        {"type": "http.request", "body": b"a" * 700, "more_body": True},
+        {"type": "http.request", "body": b"b" * 400, "more_body": True},
+    ])
+    async def receive(): return next(messages)
+    async def app(_scope, _receive, _send):
+        calls["app"] += 1
+        while (await _receive()).get("more_body"):
+            pass
+        await _send({"type": "http.response.start", "status": 204, "headers": []})
+        await _send({"type": "http.response.body", "body": b""})
+    async def send(message): calls["sent"].append(message)
+    scope = _scope(headers=[(b"content-length", b"100")])
+    asyncio.run(DatasetImportRequestLimitMiddleware(app, max_request_bytes=1024)(scope, receive, send))
+    start = next(item for item in calls["sent"] if item["type"] == "http.response.start")
+    assert calls["app"] == 1
+    assert start["status"] == 413

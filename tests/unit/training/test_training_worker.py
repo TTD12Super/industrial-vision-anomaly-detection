@@ -23,6 +23,9 @@ from mvtec_system.training_worker import (
     _fingerprint,
     _identity_is_alive,
     _process_identity,
+    _working_set,
+    _controlled_environment,
+    _PosixProcessGroup,
     inspect_worker,
     _mutex_name,
     _read_json,
@@ -76,6 +79,19 @@ def test_worker_request_rejects_mutation_and_unsafe_fields(change):
     else: payload["expected_import_content_fingerprint"] = "0" * 64
     with pytest.raises(WorkerError):
         TrainingWorkerRequest.from_dict(payload)
+
+
+def test_child_environment_is_allowlisted_and_configures_explicit_python_paths(monkeypatch, tmp_path):
+    repo = tmp_path / "repository with spaces"
+    monkeypatch.setenv("PATH", "controlled-search-path")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture-secret-must-not-propagate")
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-token-must-not-propagate")
+    child_env = _controlled_environment(repo)
+    assert child_env["PATH"] == "controlled-search-path"
+    assert child_env["PYTHONPATH"] == os.pathsep.join((str(repo / "src"), str(repo)))
+    assert child_env["PYTHONIOENCODING"] == "utf-8"
+    assert "AWS_SECRET_ACCESS_KEY" not in child_env
+    assert "GITHUB_TOKEN" not in child_env
 
 
 def test_json_duplicate_fields_are_rejected(tmp_path: Path):
@@ -144,7 +160,10 @@ def _recovery_fixture(tmp_path: Path, monkeypatch, *, state_name="RUNNING"):
     execution = worker_root / "executions" / request.worker_execution_id
     execution.mkdir(parents=True)
     (execution / "request.json").write_text(json.dumps(request.to_dict()), encoding="utf-8")
-    namespace_id = hashlib.sha256(str(worker_root.resolve()).casefold().encode()).hexdigest()[:24]
+    namespace_text = str(worker_root.resolve())
+    if os.name == "nt":
+        namespace_text = namespace_text.casefold()
+    namespace_id = hashlib.sha256(namespace_text.encode()).hexdigest()[:24]
     state = {
         "schema_version": STATE_SCHEMA,
         "worker_execution_id": request.worker_execution_id,
@@ -339,6 +358,7 @@ def test_reconcile_stale_dead_owner_does_not_infer_success(tmp_path, monkeypatch
     assert receipt.child_exit_code is None
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process-open error handling is Windows-specific")
 @pytest.mark.parametrize(("win_error", "expected"), [(5, None), (87, False)])
 def test_process_identity_open_error_is_not_mistaken_for_death(monkeypatch, win_error, expected):
     import mvtec_system.training_worker as module
@@ -489,6 +509,114 @@ def test_pid_reuse_creation_identity_mismatch_is_not_live():
     finally:
         child.terminate()
         child.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX procfs process identity is Linux-specific")
+def test_posix_process_identity_checks_start_ticks_and_boot_id():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        identity = _process_identity(child)
+        assert identity["pid"] == child.pid
+        assert isinstance(identity["start_ticks"], int)
+        assert isinstance(identity["boot_id"], str)
+        assert _identity_is_alive(identity) is True
+        assert _identity_is_alive(identity | {"start_ticks": identity["start_ticks"] + 1}) is False
+        assert _identity_is_alive(identity | {"boot_id": "mismatched-boot"}) is False
+    finally:
+        child.kill()
+        child.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux procfs RSS is Linux-specific")
+def test_posix_rss_probe_and_unsupported_os_memory_cap(tmp_path):
+    assert isinstance(_working_set(os.getpid()), int)
+    assert _working_set(0x7FFFFFFF) is None
+    supervisor = WorkerSupervisor(
+        WorkerSupervisorConfig(
+            worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+            torch_hub_cache=tmp_path / "cache", protected_roots=(),
+            os_process_memory_limit_bytes=1024,
+        )
+    )
+    with pytest.raises(WorkerError) as error:
+        supervisor._validate_roots()
+    assert error.value.code == "UNSUPPORTED_PROCESS_MEMORY_LIMIT"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process identity is Linux-specific")
+def test_posix_process_group_refuses_mismatched_identity_without_signaling(tmp_path):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    identity = _process_identity(child)
+    group = _PosixProcessGroup(child, identity | {"start_ticks": identity["start_ticks"] + 1})
+    try:
+        with pytest.raises(WorkerError, match="ownership could not be confirmed"):
+            group.terminate()
+        assert child.poll() is None
+    finally:
+        child.kill()
+        child.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX subprocess session options are Linux-specific")
+def test_posix_spawn_preserves_unicode_and_whitespace_argv(tmp_path):
+    directory = tmp_path / "spaced snow 雪"
+    directory.mkdir()
+    supervisor = WorkerSupervisor(
+        WorkerSupervisorConfig(
+            worker_root=directory / "workers", managed_root=directory / "managed",
+            torch_hub_cache=directory / "cache", protected_roots=(),
+        )
+    )
+    argument = str(directory / "argument with spaces ☃.txt")
+    output_file = directory / "argv result.json"
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    code = "import json,sys; open(sys.argv[1],'w',encoding='utf-8').write(json.dumps(sys.argv[2:]))"
+    process = supervisor._spawn([sys.executable, "-c", code, str(output_file), argument], repo=directory, env=env)
+    process.wait(timeout=5)
+    assert process.returncode == 0
+    assert json.loads(output_file.read_text(encoding="utf-8")) == [argument]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups are Linux-specific")
+def test_posix_process_group_termination_kills_children_that_ignore_sigterm(tmp_path):
+    pid_file = tmp_path / "child pid 雪だるま.txt"
+    child_code = (
+        "import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "open(os.environ['CHILD_PID_FILE'],'w').write(str(os.getpid())); time.sleep(30)"
+    )
+    leader_code = (
+        "import os,subprocess,sys,time; "
+        "subprocess.Popen([sys.executable,'-c',sys.argv[1]],env=os.environ.copy()); time.sleep(30)"
+    )
+    env = dict(os.environ, CHILD_PID_FILE=str(pid_file))
+    leader = subprocess.Popen(
+        [sys.executable, "-c", leader_code, child_code], env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    group = _PosixProcessGroup(leader, _process_identity(leader))
+    try:
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert pid_file.exists(), "fixture child did not start"
+        child_pid = int(pid_file.read_text(encoding="utf-8"))
+        group.terminate()
+        assert leader.poll() is not None
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                state = Path(f"/proc/{child_pid}/stat").read_text(encoding="ascii").split(") ", 1)[1][0]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("owned child remained active after process-group termination")
+    finally:
+        if leader.poll() is None:
+            group.terminate()
 
 
 def test_wait_returns_unresolved_when_process_has_exited():

@@ -35,6 +35,11 @@ ENV_KEYS = frozenset({
     "PREDICTIONS_DIR", "MONGODB_URI", "MONGODB_DATABASE", "MONGODB_COLLECTION",
     "MONGODB_TIMEOUT_MS", "INSPECTRA_PYTHON", "INSPECTRA_FRONTEND_HOST",
     "INSPECTRA_FRONTEND_PORT", "INSPECTRA_ADMIN_TOKEN",
+    "INSPECTRA_ADMIN_ACCESS_MODE",
+    "INSPECTRA_DEPLOYMENT_MODE", "INSPECTRA_ACCESS_ISSUER", "INSPECTRA_ACCESS_AUDIENCE",
+    "INSPECTRA_ACCESS_OPERATOR_EMAILS", "INSPECTRA_ACCESS_ADMIN_EMAILS",
+    "INSPECTRA_ALLOWED_BROWSER_ORIGINS", "INSPECTRA_MAX_CONCURRENT_INFERENCE",
+    "INSPECTRA_MAX_IMAGE_PIXELS",
     "INSPECTRA_TRAINING_MANAGEMENT_ENABLED", "INSPECTRA_TRAINING_MANAGEMENT_ROOT",
     "INSPECTRA_TRAINING_DINO_CACHE_DIR", "INSPECTRA_TRAINING_NAMESPACE",
     "INSPECTRA_TRAINING_DISPATCH_POLL_MS", "INSPECTRA_TRAINING_ACTIVATION_ALLOWLIST",
@@ -198,7 +203,7 @@ def _cors_origins(raw: str) -> list[str]:
     origins = [item.strip() for item in raw.split(",") if item.strip()]
     for origin in origins:
         if origin == "*":
-            continue
+            raise ConfigurationError("Credentialed CORS cannot use a wildcard origin.")
         try:
             parsed = urlsplit(origin)
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
@@ -211,7 +216,7 @@ def _cors_origins(raw: str) -> list[str]:
 
 @dataclass(frozen=True)
 class Settings:
-    app_host: str = "0.0.0.0"
+    app_host: str = "127.0.0.1"
     app_port: int = 8000
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:5173"])
     max_upload_size_mb: int = 10
@@ -231,6 +236,15 @@ class Settings:
     frontend_port: int = 5173
     python_executable: str | None = None
     training_admin_token: str | None = field(default=None, repr=False)
+    training_admin_access_mode: str = "local"
+    deployment_mode: str = "trusted_local"
+    access_issuer: str | None = None
+    access_audience: str | None = field(default=None, repr=False)
+    access_operator_emails: tuple[str, ...] = ()
+    access_admin_emails: tuple[str, ...] = ()
+    allowed_browser_origins: tuple[str, ...] = ()
+    max_concurrent_inference: int = 1
+    max_image_pixels: int = 40_000_000
     training_management_enabled: bool = False
     training_management_root: Path | None = None
     training_dino_cache_dir: Path | None = None
@@ -284,11 +298,11 @@ def build_settings(
             return default
         return values[name]
 
-    host = _validate_host(text("APP_HOST", "0.0.0.0"), "APP_HOST")
+    host = _validate_host(text("APP_HOST", "127.0.0.1"), "APP_HOST")
     front_host = _validate_host(text("INSPECTRA_FRONTEND_HOST", "localhost"), "INSPECTRA_FRONTEND_HOST")
     port = _positive_int(text("APP_PORT", "8000"), "APP_PORT", 65535)
     front_port = _positive_int(text("INSPECTRA_FRONTEND_PORT", "5173"), "INSPECTRA_FRONTEND_PORT", 65535)
-    max_upload = _positive_int(text("MAX_UPLOAD_SIZE_MB", "10"), "MAX_UPLOAD_SIZE_MB")
+    max_upload = _positive_int(text("MAX_UPLOAD_SIZE_MB", "10"), "MAX_UPLOAD_SIZE_MB", 128)
     for key in (
         "INSPECTRA_DATASET_IMPORT_MAX_ARCHIVE_MB",
         "INSPECTRA_DATASET_IMPORT_MAX_FILE_MB",
@@ -338,10 +352,58 @@ def build_settings(
     admin_token = values.get("INSPECTRA_ADMIN_TOKEN")
     if admin_token is not None and (len(admin_token) < 32 or any(ord(ch) < 33 or ord(ch) > 126 for ch in admin_token)):
         raise ConfigurationError("INSPECTRA_ADMIN_TOKEN must be at least 32 printable non-space ASCII characters.")
+    admin_access_mode = text("INSPECTRA_ADMIN_ACCESS_MODE", "local").strip().lower()
+    if admin_access_mode not in {"local", "protected_https"}:
+        raise ConfigurationError("INSPECTRA_ADMIN_ACCESS_MODE must be 'local' or 'protected_https'.")
     enabled_raw = text("INSPECTRA_TRAINING_MANAGEMENT_ENABLED", "false").strip().lower()
     if enabled_raw not in {"true", "false"}:
         raise ConfigurationError("INSPECTRA_TRAINING_MANAGEMENT_ENABLED must be 'true' or 'false'.")
     management_enabled = enabled_raw == "true"
+    if admin_access_mode == "protected_https" and not management_enabled:
+        raise ConfigurationError("protected_https administrator access requires INSPECTRA_TRAINING_MANAGEMENT_ENABLED=true.")
+    deployment_mode = text("INSPECTRA_DEPLOYMENT_MODE", "trusted_local").strip().lower()
+    if deployment_mode not in {"trusted_local", "protected_cloud"}:
+        raise ConfigurationError("INSPECTRA_DEPLOYMENT_MODE must be 'trusted_local' or 'protected_cloud'.")
+    if deployment_mode == "trusted_local" and host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ConfigurationError("trusted_local mode must bind APP_HOST to a loopback address.")
+    if deployment_mode == "protected_cloud" and host not in {"0.0.0.0", "::"}:
+        raise ConfigurationError("protected_cloud must bind APP_HOST to the private container interface; keep the backend port unpublished.")
+    access_issuer = text("INSPECTRA_ACCESS_ISSUER", "").strip().rstrip("/") or None
+    access_audience = text("INSPECTRA_ACCESS_AUDIENCE", "").strip() or None
+    def identity_list(name: str) -> tuple[str, ...]:
+        raw = text(name, "[]")
+        try:
+            values = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ConfigurationError(f"{name} must be a JSON array of email addresses.") from exc
+        if not isinstance(values, list) or any(not isinstance(item, str) or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", item) for item in values):
+            raise ConfigurationError(f"{name} must be a JSON array of email addresses.")
+        normalized = tuple(item.strip().lower() for item in values)
+        if len(set(normalized)) != len(normalized):
+            raise ConfigurationError(f"{name} must not contain duplicate email addresses.")
+        return normalized
+    access_operator_emails = identity_list("INSPECTRA_ACCESS_OPERATOR_EMAILS")
+    access_admin_emails = identity_list("INSPECTRA_ACCESS_ADMIN_EMAILS")
+    if not set(access_admin_emails).issubset(access_operator_emails):
+        raise ConfigurationError("Every INSPECTRA_ACCESS_ADMIN_EMAILS identity must also be an operator.")
+    if deployment_mode == "protected_cloud":
+        if admin_access_mode != "protected_https":
+            raise ConfigurationError("protected_cloud requires INSPECTRA_ADMIN_ACCESS_MODE=protected_https.")
+        if not access_issuer or not access_audience or not access_operator_emails or not access_admin_emails:
+            raise ConfigurationError("protected_cloud requires Access issuer, audience, operator identities, and administrator identities.")
+        parsed_issuer = urlsplit(access_issuer)
+        if parsed_issuer.scheme != "https" or not parsed_issuer.hostname or parsed_issuer.path or parsed_issuer.query or parsed_issuer.fragment:
+            raise ConfigurationError("INSPECTRA_ACCESS_ISSUER must be an HTTPS origin.")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,256}", access_audience):
+            raise ConfigurationError("INSPECTRA_ACCESS_AUDIENCE has an invalid format.")
+    origins_raw = text("INSPECTRA_ALLOWED_BROWSER_ORIGINS", "")
+    browser_origins = tuple(_cors_origins(origins_raw)) if origins_raw else ()
+    if deployment_mode == "protected_cloud" and not browser_origins:
+        raise ConfigurationError("protected_cloud requires INSPECTRA_ALLOWED_BROWSER_ORIGINS for same-origin mutation checks.")
+    if deployment_mode == "protected_cloud" and set(browser_origins) != set(cors):
+        raise ConfigurationError("protected_cloud requires CORS_ORIGINS to exactly match INSPECTRA_ALLOWED_BROWSER_ORIGINS.")
+    max_concurrent_inference = _positive_int(text("INSPECTRA_MAX_CONCURRENT_INFERENCE", "1"), "INSPECTRA_MAX_CONCURRENT_INFERENCE", 4)
+    max_image_pixels = _positive_int(text("INSPECTRA_MAX_IMAGE_PIXELS", "40000000"), "INSPECTRA_MAX_IMAGE_PIXELS", 100_000_000)
     management_root = None
     dino_cache = None
     namespace = text("INSPECTRA_TRAINING_NAMESPACE", "inspectra-local")
@@ -400,7 +462,12 @@ def build_settings(
         predictions_dir=predictions_path, mongodb_uri=mongo_uri, mongodb_database=db,
         mongodb_collection=collection, mongodb_timeout_ms=mongo_timeout,
         frontend_host=front_host, frontend_port=front_port, python_executable=python,
-        training_admin_token=admin_token, training_management_enabled=management_enabled,
+        training_admin_token=admin_token, training_admin_access_mode=admin_access_mode,
+        deployment_mode=deployment_mode, access_issuer=access_issuer, access_audience=access_audience,
+        access_operator_emails=access_operator_emails, access_admin_emails=access_admin_emails,
+        allowed_browser_origins=browser_origins, max_concurrent_inference=max_concurrent_inference,
+        max_image_pixels=max_image_pixels,
+        training_management_enabled=management_enabled,
         training_management_root=management_root, training_dino_cache_dir=dino_cache,
         training_namespace=namespace, training_dispatch_poll_ms=dispatch_poll_ms,
         training_activation_allowlist=tuple(bindings), env_file=selected_file, sources=sources,
@@ -441,6 +508,15 @@ def configuration_diagnostics(settings: Settings | None = None) -> dict[str, obj
             "INSPECTRA_FRONTEND_PORT": {"value": cfg.frontend_port, "source": cfg.sources.get("INSPECTRA_FRONTEND_PORT", "safe_default")},
             "INSPECTRA_PYTHON": {"value": "configured" if cfg.python_executable else None, "source": cfg.sources.get("INSPECTRA_PYTHON", "safe_default")},
             "INSPECTRA_ADMIN_TOKEN": {"value": "configured; redacted" if cfg.training_admin_token else None, "source": cfg.sources.get("INSPECTRA_ADMIN_TOKEN", "safe_default")},
+            "INSPECTRA_ADMIN_ACCESS_MODE": {"value": cfg.training_admin_access_mode, "source": cfg.sources.get("INSPECTRA_ADMIN_ACCESS_MODE", "safe_default")},
+            "INSPECTRA_DEPLOYMENT_MODE": {"value": cfg.deployment_mode, "source": cfg.sources.get("INSPECTRA_DEPLOYMENT_MODE", "safe_default")},
+            "INSPECTRA_ACCESS_ISSUER": {"value": cfg.access_issuer, "source": cfg.sources.get("INSPECTRA_ACCESS_ISSUER", "safe_default")},
+            "INSPECTRA_ACCESS_AUDIENCE": {"value": "configured; redacted" if cfg.access_audience else None, "source": cfg.sources.get("INSPECTRA_ACCESS_AUDIENCE", "safe_default")},
+            "INSPECTRA_ACCESS_OPERATOR_EMAILS": {"value": len(cfg.access_operator_emails), "source": cfg.sources.get("INSPECTRA_ACCESS_OPERATOR_EMAILS", "safe_default")},
+            "INSPECTRA_ACCESS_ADMIN_EMAILS": {"value": len(cfg.access_admin_emails), "source": cfg.sources.get("INSPECTRA_ACCESS_ADMIN_EMAILS", "safe_default")},
+            "INSPECTRA_ALLOWED_BROWSER_ORIGINS": {"value": list(cfg.allowed_browser_origins), "source": cfg.sources.get("INSPECTRA_ALLOWED_BROWSER_ORIGINS", "safe_default")},
+            "INSPECTRA_MAX_CONCURRENT_INFERENCE": {"value": cfg.max_concurrent_inference, "source": cfg.sources.get("INSPECTRA_MAX_CONCURRENT_INFERENCE", "safe_default")},
+            "INSPECTRA_MAX_IMAGE_PIXELS": {"value": cfg.max_image_pixels, "source": cfg.sources.get("INSPECTRA_MAX_IMAGE_PIXELS", "safe_default")},
         },
         "readiness": {
             "exact_knn_path_exists": cfg.exact_knn_artifact_dir.is_dir(),

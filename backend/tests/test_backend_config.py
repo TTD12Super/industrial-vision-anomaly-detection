@@ -20,13 +20,14 @@ class BackendConfigurationTests(unittest.TestCase):
 
     def test_safe_defaults_and_relative_paths_are_repository_relative(self):
         settings = build_settings({}, project_root=self.root)
-        self.assertEqual(settings.app_host, "0.0.0.0")
+        self.assertEqual(settings.app_host, "127.0.0.1")
         self.assertEqual(settings.app_port, 8000)
         self.assertEqual(settings.localization_method, "disabled")
         self.assertEqual(settings.exact_knn_artifact_dir, (self.root / "artifacts/production/mvtec_ad_candidate_20261126T153603Z").resolve())
         self.assertEqual(settings.patchcore_localization_artifact_dir, (self.root / "artifacts/production/patchcore_localization").resolve())
         self.assertEqual(settings.predictions_dir, (self.root / "artifacts/predictions").resolve())
         self.assertFalse(settings.training_management_enabled)
+        self.assertEqual(settings.training_admin_access_mode, "local")
         self.assertIsNone(settings.training_management_root)
         self.assertEqual(settings.max_upload_bytes, 10 * 1024 * 1024)
         self.assertEqual(settings.dataset_import_max_archive_bytes, settings.max_upload_bytes)
@@ -70,18 +71,72 @@ class BackendConfigurationTests(unittest.TestCase):
                     build_settings({key: value}, project_root=self.root)
 
     def test_training_management_requires_explicit_isolated_configuration(self):
+        management_root = self.root.parent / "inspectra-isolated-management"
+        dino_cache = self.root.parent / "inspectra-model-cache" / "dinov2"
         with self.assertRaisesRegex(ConfigurationError, "requires INSPECTRA_ADMIN_TOKEN"):
             build_settings({"INSPECTRA_TRAINING_MANAGEMENT_ENABLED": "true"}, project_root=self.root)
         configured = build_settings({
             "INSPECTRA_TRAINING_MANAGEMENT_ENABLED": "true",
             "INSPECTRA_ADMIN_TOKEN": "x" * 40,
-            "INSPECTRA_TRAINING_MANAGEMENT_ROOT": "D:/inspectra-isolated-management",
-            "INSPECTRA_TRAINING_DINO_CACHE_DIR": "C:/model-cache/dinov2",
+            "INSPECTRA_TRAINING_MANAGEMENT_ROOT": str(management_root),
+            "INSPECTRA_TRAINING_DINO_CACHE_DIR": str(dino_cache),
             "INSPECTRA_TRAINING_NAMESPACE": "closure-test",
         }, project_root=self.root)
         self.assertTrue(configured.training_management_enabled)
-        self.assertEqual(configured.training_management_root, Path("D:/inspectra-isolated-management"))
+        self.assertEqual(configured.training_management_root, management_root.resolve())
         self.assertEqual(configured.training_namespace, "closure-test")
+
+    def test_protected_https_admin_mode_is_explicit_and_fails_closed(self):
+        with self.assertRaisesRegex(ConfigurationError, "must be 'local' or 'protected_https'"):
+            build_settings({"INSPECTRA_ADMIN_ACCESS_MODE": "https"}, project_root=self.root)
+        with self.assertRaisesRegex(ConfigurationError, "protected_https.*requires INSPECTRA_TRAINING_MANAGEMENT_ENABLED"):
+            build_settings({"INSPECTRA_ADMIN_ACCESS_MODE": "protected_https"}, project_root=self.root)
+        management_root = self.root.parent / "inspectra-protected-management"
+        dino_cache = self.root.parent / "inspectra-protected-cache" / "dinov2"
+        configured = build_settings({
+            "INSPECTRA_ADMIN_ACCESS_MODE": "protected_https",
+            "INSPECTRA_TRAINING_MANAGEMENT_ENABLED": "true",
+            "INSPECTRA_ADMIN_TOKEN": "x" * 40,
+            "INSPECTRA_TRAINING_MANAGEMENT_ROOT": str(management_root),
+            "INSPECTRA_TRAINING_DINO_CACHE_DIR": str(dino_cache),
+        }, project_root=self.root)
+        self.assertEqual(configured.training_admin_access_mode, "protected_https")
+        self.assertTrue(configured.training_management_enabled)
+        diagnostic = configuration_diagnostics(configured)
+        self.assertEqual(diagnostic["settings"]["INSPECTRA_ADMIN_ACCESS_MODE"]["value"], "protected_https")
+        self.assertEqual(diagnostic["settings"]["INSPECTRA_ADMIN_TOKEN"]["value"], "configured; redacted")
+
+    def test_protected_cloud_requires_explicit_identity_and_same_origin_configuration(self):
+        base = {
+            "APP_HOST": "0.0.0.0", "INSPECTRA_DEPLOYMENT_MODE": "protected_cloud",
+            "INSPECTRA_ADMIN_ACCESS_MODE": "protected_https", "INSPECTRA_TRAINING_MANAGEMENT_ENABLED": "true",
+            "INSPECTRA_ADMIN_TOKEN": "x" * 40,
+            "INSPECTRA_TRAINING_MANAGEMENT_ROOT": str(self.root.parent / "cloud-management"),
+            "INSPECTRA_TRAINING_DINO_CACHE_DIR": str(self.root.parent / "cloud-cache"),
+            "INSPECTRA_ACCESS_ISSUER": "https://inspectra.cloudflareaccess.com",
+            "INSPECTRA_ACCESS_AUDIENCE": "abcdefgh12345678",
+            "INSPECTRA_ACCESS_OPERATOR_EMAILS": '["operator@example.test","admin@example.test"]',
+            "INSPECTRA_ACCESS_ADMIN_EMAILS": '["admin@example.test"]',
+            "INSPECTRA_ALLOWED_BROWSER_ORIGINS": "https://inspectra.example",
+            "CORS_ORIGINS": "https://inspectra.example",
+        }
+        cloud = build_settings(base, project_root=self.root)
+        self.assertEqual(cloud.deployment_mode, "protected_cloud")
+        self.assertEqual(cloud.access_admin_emails, ("admin@example.test",))
+        for change, message in [
+            ({"INSPECTRA_ACCESS_AUDIENCE": ""}, "Access issuer, audience"),
+            ({"INSPECTRA_ACCESS_ADMIN_EMAILS": '["other@example.test"]'}, "must also be an operator"),
+            ({"CORS_ORIGINS": "*"}, "wildcard"),
+            ({"INSPECTRA_ALLOWED_BROWSER_ORIGINS": "https://other.example"}, "match INSPECTRA_ALLOWED_BROWSER_ORIGINS"),
+        ]:
+            with self.subTest(change=change), self.assertRaisesRegex(ConfigurationError, message):
+                build_settings(base | change, project_root=self.root)
+
+    def test_trusted_local_rejects_non_loopback_bind_and_cors_wildcard(self):
+        with self.assertRaisesRegex(ConfigurationError, "loopback"):
+            build_settings({"APP_HOST": "0.0.0.0"}, project_root=self.root)
+        with self.assertRaisesRegex(ConfigurationError, "wildcard"):
+            build_settings({"CORS_ORIGINS": "*"}, project_root=self.root)
 
     def test_training_activation_allowlist_binds_exact_hashes(self):
         binding = {"model_id":"custom-model", "version_id":"v1",

@@ -1,6 +1,8 @@
-import { getApiBase, saveApiBase } from "./api.js";
+import { fetchApi, getApiBase, isApiBaseAutomatic, saveApiBase } from "./api.js";
 
 let adminToken = "";
+export function getAdminCredential() { return adminToken; }
+export function clearAdminCredential() { adminToken = ""; }
 const readTheme = () => { try { return localStorage.getItem("inspectraTheme") || "system"; } catch { return "system"; } };
 const escapeManagementText = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 export { escapeManagementText };
@@ -62,15 +64,20 @@ export function candidateFromJob(job) {
 export function formatMetric(value, digits = 3) { return Number.isFinite(value) ? value.toFixed(digits) : "Not available"; }
 export function statusLabel(value) { return String(value || "UNKNOWN").replaceAll("_", " ").toLowerCase().replace(/\b\w/g, c => c.toUpperCase()); }
 
-async function api(path, { method = "GET", body, form, signal } = {}) {
-  if (!adminToken) { const error = new Error("Connect as a local administrator in Settings to use management controls."); error.status = 401; throw error; }
-  const headers = { Authorization: `Bearer ${adminToken}` };
+async function api(path, { method = "GET", body, form, signal } = {}, credential = adminToken) {
+  if (!credential) { const error = new Error("Connect with an administrator credential in Settings to use management controls."); error.status = 401; throw error; }
+  const headers = { Authorization: `Bearer ${credential}` };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let response;
-  try { response = await fetch(`${getApiBase()}/api/v3${path}`, { method, headers, body: body === undefined ? form : JSON.stringify(body), signal }); }
+  try { response = await fetchApi(`/api/v3${path}`, { method, headers, body: body === undefined ? form : JSON.stringify(body), signal }); }
   catch (error) { if (error.name === "AbortError") throw error; throw new Error("Could not reach the management API. Check the backend connection in Settings."); }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (response.status === 401 && credential === adminToken) {
+      adminToken = "";
+      const input = globalThis.document?.querySelector?.('#management-auth [name="token"]');
+      if (input) input.value = "";
+    }
     const detail = data.detail;
     const message = typeof detail === "string" ? detail : detail?.message;
     const error = new Error(message || `Management request failed (HTTP ${response.status}).`);
@@ -83,11 +90,21 @@ const option = (value, label, selected = false) => `<option value="${esc(value)}
 const stateBadge = value => `<span class="badge ${/SUCCEEDED|completed|verified|ready|active/i.test(value || "") ? "badge-success" : /FAILED|error|rejected|unavailable/i.test(value || "") ? "badge-danger" : /RUNNING|STARTING|queued|pending/i.test(value || "") ? "badge-info" : "badge-neutral"}">${esc(statusLabel(value))}</span>`;
 const notice = (id, text = "") => `<div class="management-message" id="${id}" role="status" aria-live="polite">${esc(text)}</div>`;
 const header = (title, description, action = "") => `<header class="page-intro management-page-heading"><div><h1>${esc(title)}</h1><p>${esc(description)}</p></div>${action}</header>`;
+export function adminUiMode({ hostname = globalThis.location?.hostname || "", protocol = globalThis.location?.protocol || "", adminAccessMode, managementEnabled } = {}) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const ipv4 = host.split(".").map(Number);
+  const ipv4Loopback = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) && ipv4[0] === 127
+    && ipv4.every(part => Number.isInteger(part) && part >= 0 && part <= 255);
+  const loopback = host === "localhost" || host.endsWith(".localhost") || host === "::1" || ipv4Loopback;
+  if (loopback) return "local";
+  if (protocol === "https:" && adminAccessMode === "protected_https" && managementEnabled === true) return "protected_https";
+  return "disabled";
+}
 const connectNudge = () => adminToken ? "" : `<div class="management-notice" role="note">Management actions require an explicit local administrator connection. <a class="text-link" href="#/settings">Open Settings</a>.</div>`;
 
 export function managementMarkup(route = "training") {
   if (route === "settings" || route === "status") return `${header("Settings", "Backend connection, administrator access and appearance.")}
-    <section class="management-card"><h2>Backend connection</h2><form id="management-auth" class="management-form-grid"><label class="management-field">API base URL<input class="form-control" name="api" type="url" autocomplete="url" required></label><label class="management-field">Local administrator token<input class="form-control" name="token" type="password" autocomplete="new-password" minlength="32" required></label><div class="management-actions"><button class="button button-primary" type="submit">Connect securely</button><button class="button button-secondary" type="button" data-management="disconnect">Disconnect</button></div></form><p class="management-help">The token stays in page memory and is cleared when disconnected or the page is closed. It is never saved in browser storage.</p>${notice("management-status", adminToken ? "Connected; verifying management service…" : "Not connected.")}</section>
+    <section class="management-card"><h2>Backend connection</h2><form id="management-auth" class="management-form-grid"><label class="management-field">API base URL<input class="form-control" name="api" type="url" autocomplete="url" ${isApiBaseAutomatic() ? "readonly aria-readonly=\"true\"" : ""} required></label>${isApiBaseAutomatic() ? '<p class="management-help full-row">API address is automatically configured for this deployment.</p>' : ""}<p id="admin-access-message" class="management-help full-row" role="status" aria-live="polite">${adminUiMode() === "local" ? "Trusted-local administrator access." : "Checking the backend administrator mode…"}</p><div id="admin-access-controls" class="full-row" ${adminUiMode() === "local" ? "" : "hidden"}><label class="management-field">Administrator token<input class="form-control" name="token" type="password" autocomplete="new-password" minlength="32" required></label><div class="management-actions"><button class="button button-primary" type="submit">Connect securely</button><button class="button button-secondary" type="button" data-management="disconnect">Disconnect</button></div><p class="management-help">The token stays in page memory and is cleared when disconnected or the page is closed. It is never saved in browser storage.</p></div></form>${notice("management-status", adminToken ? "Connected; verifying management service…" : "Not connected.")}</section>
     <section class="management-card"><h2>Appearance</h2><label class="management-field">Theme<select class="form-control" id="theme-choice"><option value="system">Use system setting</option><option value="light">Light</option><option value="dark">Dark</option></select></label></section>
     <section class="management-card"><div class="management-card-heading"><div><h2>System status</h2><p>Reported by the current backend.</p></div><button class="button button-secondary" data-management="refresh-status">Refresh</button></div><div id="management-system-status" class="management-summary">Connect to load live status.</div></section>`;
   if (route === "datasets") return `${header("Datasets", "Import a dataset, review its inventory and validate eligibility.")}${connectNudge()}
@@ -112,24 +129,35 @@ const jobItems = result => Array.isArray(result?.items) ? result.items : [];
 const dateLabel = value => { const date = new Date(value || ""); return Number.isNaN(date.valueOf()) ? "Date unavailable" : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date); };
 
 export function mountTrainingManagement(container, route = "training") {
-  let apiController = null, pollTimer = null, selectedDataset = null, selectedValidation = null, selectedJob = null, currentModels = [], jobRecords = [], datasetDetails = new Map(), validationByImport = new Map();
+  let apiController = null, pollTimer = null, authorizationAttempt = 0, selectedDataset = null, selectedValidation = null, selectedJob = null, currentModels = [], jobRecords = [], datasetDetails = new Map(), validationByImport = new Map();
   const submitGate = new TrainingSubmissionGate();
   const rollbackGate = new RollbackSubmissionGate();
   container.innerHTML = managementMarkup(route);
-  const request = (path, options = {}) => api(path, { ...options, signal: apiController?.signal });
+  const request = (path, options = {}, credential = adminToken) => api(path, { ...options, signal: apiController?.signal }, credential);
   const alive = () => container.isConnected;
+  function setAdminUiMode(mode) {
+    const controls = container.querySelector("#admin-access-controls");
+    const message = container.querySelector("#admin-access-message");
+    if (!controls || !message) return;
+    controls.hidden = mode === "disabled";
+    if (mode === "local") message.textContent = "Trusted-local administrator access is available. A valid server-configured token is required.";
+    else if (mode === "protected_https") message.textContent = "Protected HTTPS administrator access is enabled by backend deployment configuration. A valid server-configured token is required.";
+    else message.textContent = "Remote administrator access is disabled. The backend must explicitly enable protected_https mode over HTTPS, with management enabled.";
+  }
   function stopPolling() { if (pollTimer) clearInterval(pollTimer); pollTimer = null; }
   async function loadSettingsStatus() {
     const system = container.querySelector("#management-system-status"); if (system) system.textContent = "Checking backend…";
     try {
-      const health = await fetch(`${getApiBase()}/api/health`).then(async res => ({ ok: res.ok, status: res.status, data: await res.json() }));
+      const health = await fetchApi("/api/health").then(async res => ({ ok: res.ok, status: res.status, data: await res.json() }));
       window.dispatchEvent(new Event("inspectra:health-refresh"));
       if (!alive()) return;
+      setAdminUiMode(adminUiMode({ adminAccessMode: health.data.admin_access_mode, managementEnabled: health.data.management_enabled }));
       if (system) system.innerHTML = `<div class="management-detail-grid"><div><span>API</span><b>${health.ok || health.status === 503 ? "Reachable" : "Unavailable"}</b></div><div><span>Database</span><b>${esc(health.data.database || "Not reported")}</b></div><div><span>Decision runtime</span><b>${health.data.ai?.ready ? "Ready" : "Unavailable"}</b></div><div><span>Active model</span><b>${esc(health.data.ai?.active_model_version ? `${health.data.ai.active_model_version.model_id} · ${health.data.ai.active_model_version.version_id}` : health.data.ai?.model_id || "Not reported")}</b></div><div><span>Active categories</span><b>${Number.isInteger(health.data.ai?.category_count) ? health.data.ai.category_count : (health.data.ai?.categories || []).length || "Not reported"}</b></div><div><span>Image upload limit</span><b>${Number.isInteger(health.data.upload_max_bytes) ? `${(health.data.upload_max_bytes / 1024 / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} MiB` : "Not reported"}</b></div></div>`;
-    } catch { txt(system, "Backend health could not be reached. Check the API address."); }
+    } catch { txt(system, "Backend health could not be reached. Check the API address."); setAdminUiMode("disabled"); }
     if (!adminToken) return;
-    try { const status = await request("/management/status"); txt(container.querySelector("#management-status"), `Connected · namespace ${status.namespace || "available"}`); }
-    catch (error) { txt(container.querySelector("#management-status"), error.message); adminToken = ""; }
+    const attempt = authorizationAttempt;
+    try { const status = await request("/management/status"); if (attempt === authorizationAttempt && alive()) txt(container.querySelector("#management-status"), `Connected · namespace ${status.namespace || "available"}`); }
+    catch (error) { if (attempt === authorizationAttempt) { txt(container.querySelector("#management-status"), error.message); adminToken = ""; } }
   }
   function renderDatasetList(items) {
     const list = container.querySelector("#management-datasets"); if (list) list.innerHTML = items.length ? items.map(item => `<article class="management-row-card"><div class="management-row-main"><b>${esc(item.display_name || `Dataset ${shortId(item.import_id)}`)}</b><span>${esc(item.profile || "Profile unavailable")} · ${Number(item.file_count || 0)} files</span><small class="mono">${esc(item.import_id)}</small></div><div class="management-row-side">${stateBadge(item.status || "imported")}<button class="button button-secondary button-small" data-management="dataset-select" data-id="${esc(item.import_id)}">Details</button></div></article>`).join("") : `<div class="management-empty">No imported datasets are available yet.</div>`; }
@@ -247,7 +275,7 @@ export function mountTrainingManagement(container, route = "training") {
     const button = event.target.closest("[data-management]"); if (!button) return;
     const action = button.dataset.management; button.disabled = true;
     try {
-      if (action === "disconnect") { adminToken = ""; txt(container.querySelector("#management-status"), "Disconnected. The in-memory token was cleared."); }
+      if (action === "disconnect") { authorizationAttempt += 1; adminToken = ""; const input = container.querySelector('#management-auth [name="token"]'); if (input) input.value = ""; txt(container.querySelector("#management-status"), "Disconnected. The in-memory token was cleared."); }
       if (action === "refresh-status") await loadSettingsStatus();
       if (action === "datasets-refresh") await loadDatasets();
       if (action === "dataset-select") await selectDataset(button.dataset.id);
@@ -292,9 +320,21 @@ export function mountTrainingManagement(container, route = "training") {
     event.preventDefault();
     try {
       if (event.target.id === "management-auth") {
-        const values = formValues(event.target), clean = saveApiBase(values.api); event.target.elements.api.value = clean; adminToken = values.token;
-        try { const result = await request("/management/status"); txt(container.querySelector("#management-status"), `Connected · namespace ${result.namespace || "available"}`); event.target.elements.token.value = ""; window.dispatchEvent(new Event("inspectra:health-refresh")); await initializeRouteData(); }
-        catch (error) { adminToken = ""; txt(container.querySelector("#management-status"), error.message); }
+        const values = formValues(event.target), clean = saveApiBase(values.api); event.target.elements.api.value = clean;
+        const token = String(values.token || ""), attempt = ++authorizationAttempt;
+        txt(container.querySelector("#management-status"), "Checking administrator authorization…");
+        try {
+          const result = await request("/management/status", {}, token);
+          if (attempt !== authorizationAttempt || !alive()) return;
+          adminToken = token;
+          txt(container.querySelector("#management-status"), `Connected · namespace ${result.namespace || "available"}`);
+          event.target.elements.token.value = ""; window.dispatchEvent(new Event("inspectra:health-refresh")); await initializeRouteData();
+        } catch (error) {
+          if (attempt !== authorizationAttempt || !alive()) return;
+          adminToken = ""; event.target.elements.token.value = "";
+          const message = error.status === 401 ? "Administrator credential was rejected." : error.status === 403 ? "Administrator access is forbidden by the backend." : error.status === 503 ? "Administrator management is disabled or not configured on the backend." : error.message;
+          txt(container.querySelector("#management-status"), message);
+        }
       }
       if (event.target.id === "management-import") {
         const form = event.target, file = form.elements.archive.files?.[0]; if (!file) throw new Error("Choose one ZIP dataset archive.");

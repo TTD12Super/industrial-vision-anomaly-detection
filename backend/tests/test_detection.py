@@ -7,6 +7,10 @@ loading any model.
 """
 
 import numpy as np
+import os
+import tempfile
+import unittest
+from pathlib import Path
 
 from backend.services.detection_service import DetectionService
 from backend.services.detector_service import DetectorService
@@ -15,6 +19,17 @@ from .helpers import BackendTestCase, make_png_bytes
 
 
 class TestDetectValidation(BackendTestCase):
+    def test_excessive_decoded_pixels_rejected_before_inference_and_saved_output(self):
+        import io
+        from PIL import Image
+        buffer = io.BytesIO()
+        Image.new("RGB", (101, 101), "red").save(buffer, format="PNG")
+        client, storage, _ = self.make_client(max_image_pixels=10_000)
+        response = client.post("/api/detect", files={"file": ("oversized.png", buffer.getvalue(), "image/png")})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["detail"], "Invalid image data.")
+        self.assertEqual(list(storage.root.iterdir()), [])
+
     def test_invalid_category_returns_400(self):
         client, _, _ = self.make_client()
         response = client.post(
@@ -97,6 +112,9 @@ class TestDetectSuccessMock(BackendTestCase):
             artifact = client.get(body["result"][key])
             self.assertEqual(artifact.status_code, 200)
             self.assertEqual(artifact.headers["content-type"], "image/png")
+            self.assertEqual(artifact.headers["cache-control"], "private, no-store")
+            self.assertEqual(artifact.headers["x-content-type-options"], "nosniff")
+            self.assertEqual(artifact.content, storage.get_file(prediction_id, key.removesuffix("_url")).read_bytes())
         # Metadata persisted alongside artifacts.
         self.assertTrue((storage.prediction_dir(prediction_id) / "result.json").is_file())
 
@@ -200,6 +218,44 @@ class TestFileStorage(BackendTestCase):
             validate_prediction_id("../escape")
         with self.assertRaises(ValueError):
             storage.save_rgb_array(prediction_id, "input", array)
+
+    def test_artifact_route_rejects_malformed_ids_without_echoing_path_data(self):
+        client, _, _ = self.make_client()
+        response = client.get("/api/detections/%2e%2e%2fsecret/input")
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("secret", response.text)
+        self.assertNotIn(str(Path.home()), response.text)
+
+    @unittest.skipIf(os.name == "nt", "symlink escape verification requires native Linux filesystem semantics")
+    def test_storage_rejects_symlinked_artifacts_and_prediction_directories(self):
+        _, storage, temporary = self.make_client()
+        from backend.storage.file_storage import new_prediction_id
+
+        prediction_id = new_prediction_id()
+        prediction_dir = storage.prediction_dir(prediction_id)
+        prediction_dir.mkdir()
+        outside = Path(temporary.name) / "outside.png"
+        outside.write_bytes(b"private fixture")
+        (prediction_dir / "input.png").symlink_to(outside)
+        with self.assertRaises(FileNotFoundError):
+            storage.get_file(prediction_id, "input")
+
+        (prediction_dir / "input.png").unlink()
+        prediction_dir.rmdir()
+        other_id = new_prediction_id()
+        other_prediction = storage.prediction_dir(other_id)
+        other_prediction.mkdir()
+        (other_prediction / "input.png").write_bytes(b"private fixture")
+        prediction_dir.symlink_to(other_prediction, target_is_directory=True)
+        with self.assertRaises(FileNotFoundError):
+            storage.get_file(prediction_id, "input")
+        prediction_dir.unlink()
+        external_dir = Path(temporary.name) / "outside-prediction"
+        external_dir.mkdir()
+        (external_dir / "input.png").write_bytes(b"outside fixture")
+        prediction_dir.symlink_to(external_dir, target_is_directory=True)
+        with self.assertRaises(FileNotFoundError):
+            storage.get_file(prediction_id, "input")
 
 
 class TestDetectorServicePaths(BackendTestCase):

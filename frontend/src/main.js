@@ -1,9 +1,9 @@
-import { absoluteUrl, analyzeImage, deleteDetection, getApiBase, getCategories, getDetection, getDetections, getHealth, saveApiBase } from "./api.js";
+import { absoluteUrl, analyzeImage, deleteDetection, getApiBase, getCategories, getDetection, getDetections, getHealth, isApiBaseAutomatic, saveApiBase } from "./api.js";
 import { addBatchFiles, processBatch, removeBatchItem } from "./batch.mjs";
 import { renderLocalizationNote, renderResultArtifacts } from "./localization.js";
 import { createCategoryInventory } from "./category-inventory.mjs";
 import { confidenceLabel, formatScore, modeLabel, renderProvenance, safeMetadata } from "./presentation.mjs";
-import { mountTrainingManagement } from "./training-management.mjs";
+import { clearAdminCredential, getAdminCredential, mountTrainingManagement } from "./training-management.mjs";
 const NAV = [
   ["inspect", "New inspection", "scan"], ["history", "Inspection history", "clock"],
   ["datasets", "Datasets", "boxes"], ["training", "Training", "settings"],
@@ -158,11 +158,17 @@ function renderCategoryPageState() {
 
 
 function historyCategoryLabel(item) { return esc(titleCase(item?.category)); }
+function historyPreview(item) {
+  const url = absoluteUrl(item?.result?.input_url);
+  return url
+    ? `<img class="history-thumb" src="${esc(url)}" alt="" data-image-fallback="Preview unavailable" />`
+    : `<span class="id-mark" role="img" aria-label="Preview unavailable">${icon("scan", 15)}</span>`;
+}
 
 function detectionRows(items, compact = false, showFullIdentifier = true) {
   if (!items?.length) return emptyBlock("No inspections yet", "Your saved inspection records will appear here after the first analysis.", '<a class="button button-primary button-small" href="#/inspect">Inspect a product</a>');
   return `<div class="table-wrap"><table><thead><tr><th>INSPECTION</th><th>PRODUCT CATEGORY</th><th>DECISION</th><th>ANOMALY SCORE</th><th>PROCESS TIME</th><th>DATE</th><th></th></tr></thead><tbody>${items.map(item => `<tr>
-    <td><div class="inspection-id">${item.result?.input_url ? `<img class="history-thumb" src="${esc(absoluteUrl(item.result.input_url))}" alt="" data-image-fallback="Preview unavailable" />` : `<span class="id-mark">${icon("scan", 15)}</span>`}<span><b>${esc(item.prediction_id.slice(0, 8).toUpperCase())}</b>${showFullIdentifier ? `<small>${esc(item.prediction_id)}</small>` : ""}</span></div></td>
+    <td><div class="inspection-id">${historyPreview(item)}<span><b>${esc(item.prediction_id.slice(0, 8).toUpperCase())}</b>${showFullIdentifier ? `<small>${esc(item.prediction_id)}</small>` : ""}</span></div></td>
     <td><span class="category-chip">${historyCategoryLabel(item)}</span></td><td>${item.decision ? `<span class="badge ${item.decision === "DEFECT" ? "badge-danger" : "badge-success"}">${esc(item.decision)}</span>` : '<span class="muted">Legacy record</span>'}</td><td><span class="score-number">${score(item.anomaly_score)}</span></td><td>${Number(item.processing_time_ms || 0).toLocaleString()} <span class="muted">ms</span></td><td>${esc(dateTime(item.created_at))}</td>
     <td><button class="row-action" data-action="view-detection" data-id="${esc(item.prediction_id)}" aria-label="${showFullIdentifier ? "View inspection details" : `View inspection ${esc(item.prediction_id.slice(0, 8))} details`}">${icon("chevron", 17)}</button></td>
   </tr>`).join("")}</tbody></table></div>`;
@@ -312,7 +318,11 @@ async function renderCategories(container) {
 }
 
 async function renderStatus(container) {
-  container.innerHTML = `<section class="page-intro"><div><div class="eyebrow"><span class="eyebrow-line"></span>SYSTEM</div><h1>System status</h1><p>Health and connection details reported by the backend.</p></div><button class="button button-secondary" data-action="refresh-status">${icon("refresh", 16)} Refresh status</button></section><section class="status-section"><div class="status-section-heading"><span class="eyebrow">SERVICE HEALTH</span><h2>API and database</h2></div><div class="status-list" id="status-grid">${loadingBlock("Checking API, database and AI pipeline health…")}</div></section><section class="status-section config-section"><div class="status-section-heading"><span class="eyebrow">API CONFIGURATION</span><h2>Backend address</h2></div><form id="api-config-form" class="api-config-form"><label for="api-base">API base URL</label><div class="api-config-row"><input id="api-base" class="form-control" type="url" value="${esc(getApiBase())}" placeholder="http://localhost:8000" /><button class="button button-primary button-small" type="submit">Save address</button></div><small>This address is stored in this browser only. No credentials are stored.</small><div id="api-config-message" aria-live="polite"></div></form></section><section class="status-section model-section"><div class="status-section-heading"><span class="eyebrow">MODEL INFORMATION</span><h2>Inference pipeline</h2></div><div class="status-note"><b>Classifier, router and anomaly detector</b><p>Readiness reflects the production artifact set and pinned DINOv2 model reported by the API.</p></div><div class="status-note"><b>Detection history</b><p>Successful classified inspections are saved with score, decision and artifact links. Unknown products are not stored as completed inspections.</p></div></section>`;
+  const automaticApi = isApiBaseAutomatic();
+  const apiConfiguration = automaticApi
+    ? `<div class="api-config-automatic"><b>Automatic · same-origin</b><small>API requests use this page’s origin. No browser-specific API address is required.</small></div>`
+    : `<form id="api-config-form" class="api-config-form"><label for="api-base">API base URL</label><div class="api-config-row"><input id="api-base" class="form-control" type="url" value="${esc(getApiBase())}" placeholder="http://localhost:8000" /><button class="button button-primary button-small" type="submit">Save address</button></div><small>This address is stored in this browser only. No credentials are stored.</small><div id="api-config-message" aria-live="polite"></div></form>`;
+  container.innerHTML = `<section class="page-intro"><div><div class="eyebrow"><span class="eyebrow-line"></span>SYSTEM</div><h1>System status</h1><p>Health and connection details reported by the backend.</p></div><button class="button button-secondary" data-action="refresh-status">${icon("refresh", 16)} Refresh status</button></section><section class="status-section"><div class="status-section-heading"><span class="eyebrow">SERVICE HEALTH</span><h2>API and database</h2></div><div class="status-list" id="status-grid">${loadingBlock("Checking API, database and AI pipeline health…")}</div></section><section class="status-section config-section"><div class="status-section-heading"><span class="eyebrow">API CONFIGURATION</span><h2>Backend address</h2></div>${apiConfiguration}</section><section class="status-section model-section"><div class="status-section-heading"><span class="eyebrow">MODEL INFORMATION</span><h2>Inference pipeline</h2></div><div class="status-note"><b>Classifier, router and anomaly detector</b><p>Readiness reflects the production artifact set and pinned DINOv2 model reported by the API.</p></div><div class="status-note"><b>Detection history</b><p>Successful classified inspections are saved with score, decision and artifact links. Unknown products are not stored as completed inspections.</p></div></section>`;
   await refreshStatusContent();
 }
 
@@ -348,6 +358,10 @@ function renderModal(record) {
   const thresholdLabel = record.decision_method === "exact_knn" ? "Exact-kNN image threshold" : "Stored image threshold";
   const decisionContext = record.threshold == null ? "Legacy record · no image threshold stored" : `${thresholdLabel} ${score(record.threshold)}`;
   mount.innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="detail-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-header"><div><span class="eyebrow">INSPECTION RECORD</span><h2 id="modal-title">${esc(titleCase(record.category))}</h2></div><button class="icon-button" data-action="close-modal" aria-label="Close dialog">${icon("close", 19)}</button></div><div class="modal-score"><span>EXACT-KNN ANOMALY SCORE</span><b>${score(record.anomaly_score)}</b><small>${decisionContext}</small></div><div class="modal-detail-grid"><div><span>Inspection ID</span><b class="mono">${esc(record.prediction_id)}</b></div><div><span>Created</span><b>${esc(dateTime(record.created_at))}</b></div><div><span>Processing time</span><b>${Number(record.processing_time_ms || 0).toLocaleString()} ms</b></div>${record.decision ? `<div><span>Decision</span><b>${esc(record.decision)}</b></div>` : ""}${record.decision_method ? `<div><span>Decision method</span><b>${esc(titleCase(record.decision_method))}</b></div>` : ""}</div>${renderProvenance(record)}<div class="modal-artifacts">${renderResultArtifacts(record)}</div>${renderLocalizationNote(record)}<div id="delete-message"></div><div class="modal-actions"><button class="button button-danger button-small" data-action="delete-detection" data-id="${esc(record.prediction_id)}">${icon("trash", 15)} Delete record</button><button class="button button-secondary button-small" data-action="close-modal">Close</button></div></section></div>`;
+  if (state.health?.data?.deployment_mode === "protected_cloud" && !getAdminCredential()) {
+    mount.querySelector("[data-action='delete-detection']")?.remove();
+    mount.querySelector(".modal-actions")?.insertAdjacentHTML("afterbegin", '<span class="management-help">Administrator access is required to delete records.</span>');
+  }
   bindImageFallbacks(mount);
 }
 
@@ -421,8 +435,8 @@ document.addEventListener("click", async event => {
   if (action === "delete-detection") {
     if (!confirm("Delete this inspection record and its stored images? This cannot be undone.")) return;
     button.disabled = true;
-    try { await deleteDetection(button.dataset.id); closeModal(state.route !== "history"); showToast("Inspection record deleted."); if (state.route === "history") await loadHistory(); }
-    catch (error) { const message = document.querySelector("#delete-message"); if (message) message.innerHTML = errorPanel(error.message); button.disabled = false; }
+    try { await deleteDetection(button.dataset.id, getAdminCredential()); closeModal(state.route !== "history"); showToast("Inspection record deleted."); if (state.route === "history") await loadHistory(); }
+    catch (error) { if (error.status === 401) { clearAdminCredential(); button.remove(); } const message = document.querySelector("#delete-message"); if (message) message.innerHTML = errorPanel(error.message); button.disabled = false; }
   }
   if (action === "refresh-status") await refreshStatusContent();
   if (action === "menu-toggle") {

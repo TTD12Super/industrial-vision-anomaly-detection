@@ -33,7 +33,7 @@ Adds over Phase 1: `fastapi`, `uvicorn`, `python-multipart`, `pymongo`.
 
 | Name | Default | Meaning |
 |---|---|---|
-| `APP_HOST` | `0.0.0.0` | Bind host |
+| `APP_HOST` | `127.0.0.1` | Bind host; trusted-local mode requires loopback. Containers must explicitly bind internally in `protected_cloud` mode. |
 | `APP_PORT` | `8000` | Bind port |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowed origins |
 | `MAX_UPLOAD_SIZE_MB` | `10` | Upload limit |

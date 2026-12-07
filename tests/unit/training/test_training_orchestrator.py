@@ -445,7 +445,6 @@ def test_promotion_os_error_retains_staging_and_never_reports_success(tmp_path, 
     managed, imported, validation = _managed_fixture(tmp_path, 2)
     deps, _calls = _dependencies()
     import mvtec_system.training_orchestrator as module
-    original = module.os.rename
     observed = {}
 
     def fail_promotion(source, destination):
@@ -454,7 +453,7 @@ def test_promotion_os_error_retains_staging_and_never_reports_success(tmp_path, 
         observed["final_destination_absent"] = not Path(destination).exists()
         raise OSError("controlled atomic promotion fault")
 
-    monkeypatch.setattr(module.os, "rename", fail_promotion)
+    monkeypatch.setattr(module, "atomic_rename_noreplace", fail_promotion)
     result = _orchestrator(tmp_path, deps).execute(TrainingRequest(imported.import_id, validation.validation_id, TrainingConfig(batch_size=1)))
     assert result.status == "failed" and result.candidate_relative_path is None
     assert result.error["code"] == "CANDIDATE_PUBLICATION_FAILED"

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Response
 from ..dependencies import get_ai_status, get_app_settings, get_database_status
 from ..schemas.common import HealthResponse
 from ..config import Settings
+from ..security.access import require_operator
 
 router = APIRouter(tags=["health"])
 
@@ -17,6 +18,7 @@ router = APIRouter(tags=["health"])
 )
 def get_health(
     response: Response,
+    _identity=Depends(require_operator),
     database: str = Depends(get_database_status),
     ai: dict = Depends(get_ai_status),
     settings: Settings = Depends(get_app_settings),
@@ -35,6 +37,9 @@ def get_health(
             database=database,
             ai=ai,
             upload_max_bytes=settings.max_upload_bytes,
+            admin_access_mode=settings.training_admin_access_mode,
+            management_enabled=settings.training_management_enabled,
+            deployment_mode=settings.deployment_mode,
         )
     if localization_degraded:
         # Optional visualization readiness must not invalidate a correct core
@@ -45,6 +50,9 @@ def get_health(
             database=database,
             ai=ai,
             upload_max_bytes=settings.max_upload_bytes,
+            admin_access_mode=settings.training_admin_access_mode,
+            management_enabled=settings.training_management_enabled,
+            deployment_mode=settings.deployment_mode,
         )
     return HealthResponse(
         status="ok",
@@ -52,4 +60,7 @@ def get_health(
         database=database,
         ai=ai,
         upload_max_bytes=settings.max_upload_bytes,
+        admin_access_mode=settings.training_admin_access_mode,
+        management_enabled=settings.training_management_enabled,
+        deployment_mode=settings.deployment_mode,
     )

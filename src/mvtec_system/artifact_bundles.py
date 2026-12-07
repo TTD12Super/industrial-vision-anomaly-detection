@@ -544,14 +544,17 @@ def verify_generic_bundle(bundle_dir: str | Path, *, expected_type: str | None =
     if not isinstance(files, dict) or not files:
         raise ArtifactBundleError("manifest file inventory is empty")
     normalized = {}
-    for name, entry in files.items():
-        path = _relative_file(root, name)
-        if not isinstance(entry, dict) or type(entry.get("size_bytes")) is not int or entry["size_bytes"] != path.stat().st_size or entry.get("sha256") != _sha256(path):
-            raise ArtifactBundleError(f"file size or SHA-256 mismatch: {name}")
+    for name in files:
+        if not isinstance(name, str):
+            raise ArtifactBundleError("manifest file path must be a string")
         norm = name.casefold()
         if norm in normalized:
             raise ArtifactBundleError("case-insensitive duplicate manifest path")
         normalized[norm] = name
+    for name, entry in files.items():
+        path = _relative_file(root, name)
+        if not isinstance(entry, dict) or type(entry.get("size_bytes")) is not int or entry["size_bytes"] != path.stat().st_size or entry.get("sha256") != _sha256(path):
+            raise ArtifactBundleError(f"file size or SHA-256 mismatch: {name}")
     actual = set(_file_inventory(root))
     if actual != set(files):
         raise ArtifactBundleError("manifest inventory does not match bundle payload files")

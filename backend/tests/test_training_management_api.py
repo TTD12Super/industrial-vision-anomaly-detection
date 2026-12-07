@@ -35,6 +35,52 @@ def test_management_rejects_wrong_bearer_token(monkeypatch):
     assert response.status_code == 401
 
 
+def test_forged_proxy_and_cloudflare_headers_do_not_authorize_protected_https(monkeypatch):
+    monkeypatch.setattr(training_management, "get_settings", lambda: Settings(
+        training_admin_token="s" * 40, training_admin_access_mode="protected_https",
+        training_management_enabled=True,
+    ))
+    response = _request(_app(), "GET", "/api/v3/management/status", headers={
+        "X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "https",
+        "CF-Access-Authenticated-User-Email": "admin@example.test",
+        "Cf-Access-Jwt-Assertion": "synthetic-forged-value",
+    })
+    assert response.status_code == 401
+
+
+def test_protected_https_still_requires_application_bearer_credential(monkeypatch):
+    token = "s" * 40
+    monkeypatch.setattr(training_management, "get_settings", lambda: Settings(
+        training_admin_token=token, training_admin_access_mode="protected_https",
+        training_management_enabled=True,
+    ))
+    response = _request(_app(), "GET", "/api/v3/management/status", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 503  # Authenticated, but no management service composition exists.
+
+
+def test_direct_dataset_training_evaluation_and_model_mutations_require_bearer_before_side_effects(monkeypatch):
+    monkeypatch.setattr(training_management, "get_settings", lambda: Settings(
+        training_admin_token="s" * 40, training_admin_access_mode="protected_https",
+        training_management_enabled=True,
+    ))
+    job_id, import_id, validation_id = "a" * 32, "b" * 32, "c" * 32
+    protected_requests = [
+        ("GET", "/api/v3/datasets", {}),
+        ("POST", "/api/v3/datasets/import", {"data": {"source_type": "zip", "profile": "train_only_anomaly"}, "files": {"files": ("synthetic.zip", b"fixture-only", "application/zip")}}),
+        ("POST", f"/api/v3/datasets/{import_id}/validate?profile=train_only_anomaly", {}),
+        ("POST", "/api/v3/training/jobs", {"json": {"import_id": import_id, "validation_id": validation_id, "idempotency_key": "test-key"}}),
+        ("POST", f"/api/v3/training/jobs/{job_id}/cancel", {}),
+        ("POST", "/api/v3/evaluations", {"json": {"model_id": "model", "version_id": "v1", "import_id": import_id, "validation_id": validation_id}}),
+        ("POST", "/api/v3/models/versions", {"json": {"model_id": "model", "version_id": "v1", "candidate_reference": "candidates/test"}}),
+        ("POST", "/api/v3/models/activate", {"json": {"model_id": "model", "version_id": "v1"}}),
+        ("POST", "/api/v3/models/rollback", {"json": {"model_id": "model", "version_id": "v1"}}),
+    ]
+    app = _app()
+    for method, url, kwargs in protected_requests:
+        response = _request(app, method, url, **kwargs)
+        assert response.status_code == 401, f"{method} {url} returned {response.status_code} without application credentials"
+
+
 def test_management_requires_trusted_service_composition(monkeypatch):
     monkeypatch.setattr(training_management, "get_settings", lambda: Settings(training_admin_token="s" * 40))
     response = _request(_app(), "GET", "/api/v3/management/status", headers={"Authorization": f"Bearer {'s' * 40}"})

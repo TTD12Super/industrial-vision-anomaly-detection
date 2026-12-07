@@ -5,9 +5,10 @@ import { absoluteUrl } from "../src/api.js";
 
 globalThis.localStorage = { getItem: () => "http://localhost:8000" };
 
-const input = "/api/detections/abc/input";
-const heatmap = "/api/detections/abc/heatmap";
-const overlay = "/api/detections/abc/overlay";
+const predictionId = "a".repeat(32);
+const input = `/api/detections/${predictionId}/input`;
+const heatmap = `/api/detections/${predictionId}/heatmap`;
+const overlay = `/api/detections/${predictionId}/overlay`;
 
 test("GOOD PatchCore result renders the original and no defect images", () => {
   const result = {
@@ -66,4 +67,18 @@ test("batch input fallback renders while missing localization URLs stay absent",
   const markup = renderResultArtifacts(result, { fallbackInputUrl: "blob:input" });
   assert.match(markup, /blob:input/);
   assert.doesNotMatch(markup, /src=""|heatmap|overlay/i);
+});
+
+test("untrusted historical URLs are omitted and safe same-origin resources remain renderable", () => {
+  globalThis.location = new URL("https://inspectra.example");
+  const external = renderResultArtifacts({ result: {
+    input_url: "https://attacker.example/collect.png",
+    heatmap_url: "//attacker.example/heatmap.png",
+    overlay_url: "javascript:alert(1)",
+  } });
+  assert.doesNotMatch(external, /attacker\.example|javascript:/);
+  assert.doesNotMatch(external, /src=""/);
+  const internal = renderResultArtifacts({ result: { input_url: input, heatmap_url: null, overlay_url: null } });
+  assert.match(internal, new RegExp(`https://inspectra\\.example${input.replaceAll("/", "\\/")}`));
+  delete globalThis.location;
 });

@@ -5,7 +5,10 @@ from __future__ import annotations
 import importlib.util
 import ast
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -30,11 +33,82 @@ class BudgetAndCoverageTests(unittest.TestCase):
         self.assertIsInstance(probe.elts[1], ast.Name)
         self.assertEqual(probe.elts[1].id, "cfg")
 
+    def test_positive_configuration_probe_matches_real_settings_contract(self):
+        code = runner.protected_cloud_configuration_probe_code()
+        self.assertNotIn("s.admin_access_mode", code)
+        self.assertIn("s.training_admin_access_mode=='protected_https'", code)
+        env = {**os.environ, **runner.protected_cloud_probe_environment()}
+        result = subprocess.run([sys.executable, "-c", code], cwd=Path.cwd(), env=env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"INSPECTRA_ADMIN_ACCESS_MODE": {"value": "protected_https"', result.stdout)
+        self.assertIn("configured; redacted", result.stdout)
+        self.assertNotIn(runner.SYNTHETIC_ADMIN_TOKEN, result.stdout)
+
+    def test_protected_cloud_negative_probes_fail_closed_in_real_config(self):
+        base = runner.protected_cloud_probe_environment()
+        for label, env in (
+            ("missing-token", {key: value for key, value in base.items() if key != "INSPECTRA_ADMIN_TOKEN"}),
+            ("bad-cors", {**base, "CORS_ORIGINS": "https://other.example"}),
+        ):
+            with self.subTest(probe=label):
+                result = subprocess.run([sys.executable, "-c", "from backend.config import build_settings; build_settings()"],
+                                        cwd=Path.cwd(), env={**os.environ, **env},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ConfigurationError", result.stderr)
+
+    def test_bad_cors_probe_replaces_instead_of_duplicates_environment(self):
+        env = runner.protected_cloud_probe_environment()
+        bad = {**env, "CORS_ORIGINS": "https://other.example"}
+        args = runner.docker_environment_args(bad)
+        cors = [value.partition("=")[2] for value in args if value.startswith("CORS_ORIGINS=")]
+        self.assertEqual(cors, ["https://other.example"])
+
     def test_embedded_image_security_probe_is_valid_python(self):
+        code = runner.runtime_image_security_probe_code(Path.cwd())
+        ast.parse(code)
+        self.assertIn("test_only=set(", code)
+        self.assertGreaterEqual(len(runner.runtime_test_only_distributions(Path.cwd())), 2)
+
+    def test_all_literal_python_container_probes_parse(self):
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
-        assignment = next(node for node in ast.walk(tree) if isinstance(node, ast.Assign)
-                          and any(isinstance(target, ast.Name) and target.id == "security_code" for target in node.targets))
-        ast.parse(ast.literal_eval(assignment.value))
+        verify_runtime = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                              and node.name == "verify_runtime")
+        assignment = next(node for node in verify_runtime.body if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == "commands" for target in node.targets))
+        for command in assignment.value.elts:
+            name = ast.literal_eval(command.elts[0])
+            args_node = command.elts[2]
+            if not isinstance(args_node, ast.List):
+                continue
+            args = [ast.literal_eval(item) if not isinstance(item, ast.Call) else runner.protected_cloud_configuration_probe_code()
+                    for item in args_node.elts]
+            for index, item in enumerate(args[:-1]):
+                if item == "-c":
+                    ast.parse(args[index + 1], filename=f"embedded probe {name}")
+
+    def test_source_defined_skip_reasons_are_narrowly_allowed(self):
+        reasons = [
+            "Windows PID and process-time identity APIs are required",
+            "host cannot create a test symlink",
+            "host did not permit symlink fixture creation: unsupported",
+            "local pinned DINOv2 cache is not available",
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "result.xml"
+            cases = "".join(f'<testcase name="skip{i}"><skipped message="{reason}"/></testcase>'
+                            for i, reason in enumerate(reasons))
+            report.write_text(f'<testsuite tests="5" skipped="4"><testcase name="test_ok"/>{cases}</testsuite>', encoding="utf-8")
+            result = runner.parse_junit(report)
+            self.assertEqual((result["tests"], result["passed"], result["skipped"]), (5, 1, 4))
+
+    def test_linux_case_collision_skip_remains_unapproved(self):
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "result.xml"
+            report.write_text('<testsuite tests="2" skipped="1"><testcase name="case-collision"><skipped message="Host filesystem prevents creating case-colliding directory names; key collision was verified."/></testcase><testcase name="test_ok"/></testsuite>', encoding="utf-8")
+            with self.assertRaisesRegex(runner.VerificationError, "Unreviewed pytest skip reason"):
+                runner.parse_junit(report)
 
     def test_dependency_lock_hashes_match_reviewed_redacted_files(self):
         with tempfile.TemporaryDirectory() as temp:

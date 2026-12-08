@@ -47,17 +47,21 @@ REFERENCE_ROOTS = [
     "tests/unit/production/test_exact_first.py", "tests/unit/evaluation",
 ]
 SKIP_POLICY = [
-    "Allow explicit Windows-only test markers (reason contains 'Windows-specific' or 'Windows Job Object').",
+    "Allow explicit Windows-only test markers (reason contains 'Windows-specific', 'Windows Job Object', or the source-defined Windows PID/process-time API reason).",
     "Allow 'No second writable filesystem is available for this test'.",
-    "Allow 'Host does not permit creating a directory symlink:' and 'Host did not permit a synthetic junction fixture.'.",
+    "Allow the source-defined host symlink/junction capability skips; these are permitted only when the host refuses fixture creation.",
     "Allow the specific managed-worker fixture skip 'accepted Task 3.4.1 recovery-copy roots were not configured for this evidence run'.",
-    "The pinned pretrained DINOv2 cache test is not in this artifact-free suite; weights are never downloaded.",
+    "Allow the cached DINOv2 integration test to skip with 'local pinned DINOv2 cache is not available'; this fixture-free image never downloads weights.",
+    "Do not allow the case-colliding-directory skip on the Linux runner; that filesystem behavior is required by this suite.",
     "Every other skip requires review; any batch with zero executed tests is a failure.",
 ]
 ALLOWED_SKIP_REASONS = (
     "windows-specific", "windows job object", "no second writable filesystem is available for this test",
     "host does not permit creating a directory symlink:", "host did not permit a synthetic junction fixture.",
+    "windows pid and process-time identity APIs are required",
+    "host cannot create a test symlink", "host did not permit symlink fixture creation:",
     "accepted task 3.4.1 recovery-copy roots were not configured for this evidence run",
+    "local pinned dinov2 cache is not available",
 )
 
 
@@ -357,6 +361,71 @@ def verify_locks(repo: Path, evidence: Path) -> None:
         raise VerificationError("Dependency lock digest differs from reviewed Task 2.1 receipt")
 
 
+def locked_distribution_names(path: Path) -> set[str]:
+    """Read normalized package names from the generated exact-version lock format."""
+    return {re.sub(r"[-_.]+", "-", match.group(1).lower())
+            for match in re.finditer(r"(?m)^([A-Za-z0-9][A-Za-z0-9._-]*)==", path.read_text(encoding="utf-8"))}
+
+
+def runtime_test_only_distributions(repo: Path) -> set[str]:
+    runtime = locked_distribution_names(repo / "deployment/requirements.backend.lock")
+    test = locked_distribution_names(repo / "deployment/requirements.backend-test.lock")
+    return test - runtime
+
+
+def protected_cloud_probe_environment() -> dict[str, str]:
+    """Return only synthetic, source-supported protected-cloud settings."""
+    return {
+        "INSPECTRA_DEPLOYMENT_MODE": "protected_cloud",
+        "INSPECTRA_ADMIN_ACCESS_MODE": "protected_https",
+        "INSPECTRA_TRAINING_MANAGEMENT_ENABLED": "true",
+        "INSPECTRA_ADMIN_TOKEN": SYNTHETIC_ADMIN_TOKEN,
+        "INSPECTRA_ACCESS_ISSUER": "https://inspectra.cloudflareaccess.com",
+        "INSPECTRA_ACCESS_AUDIENCE": "abcdefgh12345678",
+        "INSPECTRA_ACCESS_OPERATOR_EMAILS": '["operator@example.test","admin@example.test"]',
+        "INSPECTRA_ACCESS_ADMIN_EMAILS": '["admin@example.test"]',
+        "INSPECTRA_ALLOWED_BROWSER_ORIGINS": "https://inspectra.example",
+        "CORS_ORIGINS": "https://inspectra.example",
+        "INSPECTRA_TRAINING_MANAGEMENT_ROOT": "/var/lib/inspectra/management",
+        "INSPECTRA_TRAINING_DINO_CACHE_DIR": "/var/cache/inspectra/dinov2",
+        "APP_HOST": "0.0.0.0",
+    }
+
+
+def docker_environment_args(environ: dict[str, str]) -> list[str]:
+    return [part for key, value in environ.items() for part in ("-e", f"{key}={value}")]
+
+
+def protected_cloud_configuration_probe_code() -> str:
+    return (
+        "import json; from backend.config import build_settings,configuration_diagnostics; "
+        "s=build_settings(); d=configuration_diagnostics(s); j=json.dumps(d); "
+        "assert s.deployment_mode=='protected_cloud'; "
+        "assert s.training_admin_access_mode=='protected_https'; "
+        "assert s.training_management_enabled; "
+        "assert d['settings']['INSPECTRA_ADMIN_ACCESS_MODE']['value']=='protected_https'; "
+        "assert 'configured; redacted' in j; "
+        f"assert '{SYNTHETIC_ADMIN_TOKEN}' not in j; print(j)"
+    )
+
+
+def runtime_image_security_probe_code(repo: Path) -> str:
+    test_only = json.dumps(sorted(runtime_test_only_distributions(repo)))
+    return (
+        "import importlib.metadata as m,pathlib,re; normalize=lambda n: re.sub(r'[-_.]+','-',n.lower()); "
+        "names={normalize(d.metadata['Name']) for d in m.distributions()}; "
+        f"test_only=set({test_only}); "
+        "bad=[n for n in names if n.startswith(('nvidia-','cuda-')) or n in test_only]; assert not bad,bad; "
+        "roots=[pathlib.Path(x) for x in ['/app','/opt/inspectra/artifacts','/var/lib/inspectra','/var/cache/inspectra']]; "
+        "forbidden={'.pt','.pth','.ckpt','.onnx','.safetensors','.npy','.npz','.pkl','.pickle','.sqlite','.sqlite3','.db','.pem','.key','.p12','.pfx','.crt','.cer','.jpg','.jpeg','.png','.webp','.zip'}; "
+        "badfiles=[str(p) for root in roots for p in (root.rglob('*') if root.exists() else []) if p.is_file() and (p.suffix.lower() in forbidden or p.name=='.env' or p.name.startswith('.env.') or p.name=='.git')]; "
+        "badpaths=[str(p) for root in roots for p in (root.rglob('*') if root.exists() else []) if p.is_dir() and p.name in {'.git','.aws','.ssh','__pycache__','.pytest_cache'}]; "
+        "assert not badfiles,badfiles[:20]; assert not badpaths,badpaths[:20]; "
+        "scripts=sorted(p.name for p in pathlib.Path('/app/scripts').iterdir() if p.is_file()); assert scripts==['build_patchcore_localization_artifacts.py','run_training_worker.py'],scripts; "
+        "print('production filesystem/package policy passed')"
+    )
+
+
 def expected_test_files(repo: Path) -> list[str]:
     found: set[str] = set()
     for root_text in REFERENCE_ROOTS:
@@ -490,28 +559,20 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
 def verify_runtime(runtime: str, run_id: str, logs: Path, guard: DiskGuard, deadline: float,
                    containers: set[str]) -> list[dict[str, object]]:
     # Positive checks use only synthetic credentials; output is explicitly redaction-checked.
-    cfg = ["-e", "INSPECTRA_DEPLOYMENT_MODE=protected_cloud", "-e", "INSPECTRA_ADMIN_ACCESS_MODE=protected_https",
-        "-e", "INSPECTRA_TRAINING_MANAGEMENT_ENABLED=true", "-e", f"INSPECTRA_ADMIN_TOKEN={SYNTHETIC_ADMIN_TOKEN}",
-        "-e", "INSPECTRA_ACCESS_ISSUER=https://inspectra.cloudflareaccess.com", "-e", "INSPECTRA_ACCESS_AUDIENCE=abcdefgh12345678",
-        "-e", 'INSPECTRA_ACCESS_OPERATOR_EMAILS=["operator@example.test","admin@example.test"]',
-        "-e", 'INSPECTRA_ACCESS_ADMIN_EMAILS=["admin@example.test"]',
-        "-e", "INSPECTRA_ALLOWED_BROWSER_ORIGINS=https://inspectra.example", "-e", "CORS_ORIGINS=https://inspectra.example",
-        "-e", "APP_HOST=0.0.0.0"]
-    cfg_without_token = [value for flag, value in zip(cfg[::2], cfg[1::2])
-                         if flag == "-e" and not value.startswith("INSPECTRA_ADMIN_TOKEN=")
-                         for value in (flag, value)]
-    valid_code = ("import json; from backend.config import build_settings,configuration_diagnostics; s=build_settings(); d=configuration_diagnostics(s); "
-        "j=json.dumps(d); assert s.deployment_mode=='protected_cloud'; assert s.admin_access_mode=='protected_https'; "
-        "assert s.training_management_enabled; assert 'configured; redacted' in j; "
-        f"assert '{SYNTHETIC_ADMIN_TOKEN}' not in j; print(j)")
+    cfg_env = protected_cloud_probe_environment()
+    cfg = docker_environment_args(cfg_env)
+    without_token = {key: value for key, value in cfg_env.items() if key != "INSPECTRA_ADMIN_TOKEN"}
+    bad_cors = {**cfg_env, "CORS_ORIGINS": "https://other.example"}
+    cfg_without_token = docker_environment_args(without_token)
+    cfg_bad_cors = docker_environment_args(bad_cors)
     commands = [
         ("runtime_version_imports", [], ["--version"], False),
         ("runtime_python_ai_imports", cfg, ["-c", "import sys,torch,torchvision,numpy,sklearn,cv2,fastapi,uvicorn,pymongo,jwt,cryptography; from torchvision.ops import nms; assert sys.version_info[:3]==(3,13,15); assert torch.__version__=='2.14.0+cpu'; assert torchvision.__version__=='0.29.0+cpu'; assert not torch.cuda.is_available(); assert nms(torch.tensor([[0.,0.,1.,1.],[0.,0.,1.,1.]]),torch.tensor([.9,.8]),.5).tolist()==[0]; import backend.main,model.inference,mvtec_system.training_worker,mvtec_system.training_orchestrator; print('imports and CPU NMS passed')"], False),
         ("runtime_pip_check", [], ["-m", "pip", "check"], False),
         ("runtime_uid_writable_paths", [], ["-c", "import os,pathlib; assert os.getuid()==10001; paths=['/var/lib/inspectra/predictions','/var/lib/inspectra/management','/var/cache/inspectra/dinov2','/var/tmp/inspectra']; [(lambda p:(p.mkdir(parents=True,exist_ok=True),(p/'.ci-write-check').write_text('ok'),(p/'.ci-write-check').unlink()))(pathlib.Path(x)) for x in paths]; print('uid and writable paths passed')"], False),
-        ("runtime_configuration_positive", cfg, ["-c", valid_code], False),
+        ("runtime_configuration_positive", cfg, ["-c", protected_cloud_configuration_probe_code()], False),
         ("runtime_configuration_negative_missing_token", cfg_without_token, ["-c", "from backend.config import build_settings; build_settings()"], True),
-        ("runtime_configuration_negative_bad_cors", [*cfg, "-e", "CORS_ORIGINS=https://other.example"], ["-c", "from backend.config import build_settings; build_settings()"], True),
+        ("runtime_configuration_negative_bad_cors", cfg_bad_cors, ["-c", "from backend.config import build_settings; build_settings()"], True),
     ]
     results = []
     for name, docker_options, python_args, expect_failure in commands:
@@ -660,15 +721,7 @@ def main() -> int:
         runtime_commands = verify_runtime(RUNTIME_IMAGE, run_id, logs, guard, deadline, containers)
         results.extend(runtime_commands)
         # Runtime filesystem and package inspection: no image tar export and no large listings.
-        security_code = ("import importlib.metadata as m,pathlib; names={d.metadata['Name'].lower().replace('_','-') for d in m.distributions()}; "
-            "bad=[n for n in names if n.startswith(('nvidia-','cuda-')) or n in {'pytest','httpx'}]; assert not bad,bad; "
-            "roots=[pathlib.Path(x) for x in ['/app','/opt/inspectra/artifacts','/var/lib/inspectra','/var/cache/inspectra']]; "
-            "forbidden={'.pt','.pth','.ckpt','.onnx','.safetensors','.npy','.npz','.pkl','.pickle','.sqlite','.sqlite3','.db','.pem','.key','.p12','.pfx','.crt','.cer','.jpg','.jpeg','.png','.webp','.zip'}; "
-            "badfiles=[str(p) for root in roots for p in (root.rglob('*') if root.exists() else []) if p.is_file() and (p.suffix.lower() in forbidden or p.name=='.env' or p.name.startswith('.env.') or p.name=='.git')]; "
-            "badpaths=[str(p) for root in roots for p in (root.rglob('*') if root.exists() else []) if p.is_dir() and p.name in {'.git','.aws','.ssh','__pycache__','.pytest_cache'}]; "
-            "assert not badfiles,badfiles[:20]; assert not badpaths,badpaths[:20]; "
-            "scripts=sorted(p.name for p in pathlib.Path('/app/scripts').iterdir() if p.is_file()); assert scripts==['build_patchcore_localization_artifacts.py','run_training_worker.py'],scripts; "
-            "print('production filesystem/package policy passed')")
+        security_code = runtime_image_security_probe_code(repo)
         secname = f"inspectra-{run_id[:8]}-runtime-security"; containers.add(secname)
         rc = run_guarded(["docker", "run", "--name", secname, "--label", f"{OWNER_LABEL}={run_id}", "--network", "none", "--entrypoint", "python", RUNTIME_IMAGE, "-c", security_code],
             name="runtime_image_content_security", log_dir=logs, guard=guard, deadline=deadline, timeout_seconds=300)

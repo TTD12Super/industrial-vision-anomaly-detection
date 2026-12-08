@@ -227,6 +227,49 @@ class BudgetAndCoverageTests(unittest.TestCase):
             data = json.loads((report / "lock_hashes.json").read_text(encoding="utf-8"))
             self.assertTrue(all(item["matches"] for item in data.values()))
 
+    def test_diagnostic_consumer_accepts_actual_verifier_hash_schema(self):
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp)
+            runner.verify_locks(Path.cwd(), report)
+            produced = json.loads((report / "lock_hashes.json").read_text(encoding="utf-8"))
+            consumed = runner.validated_lock_hashes(produced)
+            self.assertEqual(set(consumed), set(runner.EXPECTED_LOCKS))
+            self.assertEqual(consumed, {key: item["sha256"] for key, item in produced.items()})
+
+    def test_diagnostic_consumer_rejects_mismatched_or_missing_hash_metadata(self):
+        valid = {key: {"sha256": value, "expected": value, "matches": True}
+                 for key, value in runner.EXPECTED_LOCKS.items()}
+        mismatch = json.loads(json.dumps(valid))
+        first = next(iter(mismatch))
+        mismatch[first]["sha256"] = "0" * 64
+        with self.assertRaises(runner.VerificationError):
+            runner.validated_lock_hashes(mismatch)
+        missing = json.loads(json.dumps(valid))
+        del missing[first]
+        with self.assertRaises(runner.VerificationError):
+            runner.validated_lock_hashes(missing)
+        missing_field = json.loads(json.dumps(valid))
+        del missing_field[first]["matches"]
+        with self.assertRaises(runner.VerificationError):
+            runner.validated_lock_hashes(missing_field)
+
+    def test_plugin_fixture_has_separate_readonly_source_and_output_mounts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = Path(temp) / "batch"
+            fixture.mkdir()
+            plugin_dir, output_dir = runner.prepare_plugin_fixture(
+                fixture, "synthetic_plugin", "PLUGIN = True\n")
+            plugin_file = plugin_dir / "synthetic_plugin.py"
+            mounts = runner.plugin_mount_arguments(plugin_dir, output_dir)
+            self.assertIn(f"src={plugin_dir},dst=/opt/inspectra-ci-plugin,readonly", mounts[1])
+            self.assertIn(f"src={output_dir},dst=/tmp/inspectra-ci-output", mounts[3])
+            self.assertTrue(plugin_file.is_file())
+            if os.name == "posix":
+                import stat
+                self.assertEqual(stat.S_IMODE(plugin_dir.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(plugin_file.stat().st_mode), 0o644)
+                self.assertEqual(stat.S_IMODE(output_dir.stat().st_mode), 0o703)
+
     def test_remaining_budget_caps_and_reserves(self):
         with mock.patch.object(runner.time, "monotonic", return_value=100.0):
             self.assertEqual(runner.remaining_seconds(200.0, reserve=5), 95)

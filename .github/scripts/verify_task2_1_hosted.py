@@ -694,6 +694,45 @@ def verify_locks(repo: Path, evidence: Path) -> None:
         raise VerificationError("Dependency lock digest differs from reviewed Task 2.1 receipt")
 
 
+def validated_lock_hashes(results: object) -> dict[str, str]:
+    """Validate verifier-produced lock metadata before exposing identity hashes."""
+    if not isinstance(results, dict) or set(results) != set(EXPECTED_LOCKS):
+        raise VerificationError("Lock hash metadata is missing or has an unexpected lock inventory")
+    validated: dict[str, str] = {}
+    for relative, expected in EXPECTED_LOCKS.items():
+        item = results.get(relative)
+        if not isinstance(item, dict):
+            raise VerificationError(f"Lock hash metadata is malformed for {relative}")
+        digest = item.get("sha256")
+        if (item.get("expected") != expected or item.get("matches") is not True
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or digest != expected):
+            raise VerificationError(f"Lock hash metadata is missing, invalid, or mismatched for {relative}")
+        validated[relative] = digest
+    return validated
+
+
+def prepare_plugin_fixture(fixture: Path, module_name: str, plugin_source: str) -> tuple[Path, Path]:
+    """Create a readable plugin source mount and a separate UID-10001 output mount."""
+    plugin_dir = fixture / "plugin-source"
+    output_dir = fixture / "evidence-output"
+    plugin_dir.mkdir(mode=0o700)
+    output_dir.mkdir(mode=0o700)
+    plugin_path = plugin_dir / f"{module_name}.py"
+    plugin_path.write_text(plugin_source, encoding="utf-8")
+    if os.name == "posix":
+        plugin_dir.chmod(0o755)
+        plugin_path.chmod(0o644)
+        output_dir.chmod(0o703)
+    return plugin_dir, output_dir
+
+
+def plugin_mount_arguments(plugin_dir: Path, output_dir: Path) -> list[str]:
+    """Mount executable plugin source read-only and evidence output separately."""
+    return ["--mount", f"type=bind,src={plugin_dir},dst=/opt/inspectra-ci-plugin,readonly",
+            "--mount", f"type=bind,src={output_dir},dst=/tmp/inspectra-ci-output"]
+
+
 def locked_distribution_names(path: Path) -> set[str]:
     """Read normalized package names from the generated exact-version lock format."""
     return {re.sub(r"[-_.]+", "-", match.group(1).lower())
@@ -1067,30 +1106,29 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
                     guard: DiskGuard, deadline: float, run_id: str, containers: set[str],
                     expected_nodes: set[str]) -> dict[str, object]:
     fixture = test_root / name
-    fixture.mkdir(mode=0o703)
-    fixture.chmod(0o703)  # UID 10001 may create, but cannot enumerate host-owned fixture root.
-    plugin_path = fixture / "inspectra_ci_event_ledger.py"
-    plugin_path.write_text(pytest_event_ledger_plugin_source(), encoding="utf-8")
+    fixture.mkdir(mode=0o700)
+    plugin_dir, output_dir = prepare_plugin_fixture(
+        fixture, "inspectra_ci_event_ledger", pytest_event_ledger_plugin_source())
     container = f"inspectra-{run_id[:8]}-{name.lower()}"[:63]
     containers.add(container)
     junit_name = f"{name}.xml"
     cmd = ["docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
-        "--network", "none", "--mount", f"type=bind,src={fixture},dst=/tmp/inspectra-ci",
-        "-e", "TMPDIR=/tmp/inspectra-ci", "-e", "PYTHONPATH=/tmp/inspectra-ci",
-        "-e", f"INSPECTRA_CI_LEDGER_PATH=/tmp/inspectra-ci/{name}.pytest_events.json",
+        "--network", "none", *plugin_mount_arguments(plugin_dir, output_dir),
+        "-e", "TMPDIR=/tmp/inspectra-ci-output", "-e", "PYTHONPATH=/opt/inspectra-ci-plugin",
+        "-e", f"INSPECTRA_CI_LEDGER_PATH=/tmp/inspectra-ci-output/{name}.pytest_events.json",
         "--entrypoint", "python", TEST_IMAGE, "-m", "pytest", "-p", "inspectra_ci_event_ledger",
-        *PYTEST_OPTIONS, f"--junitxml=/tmp/inspectra-ci/{junit_name}", *paths]
+        *PYTEST_OPTIONS, f"--junitxml=/tmp/inspectra-ci-output/{junit_name}", *paths]
     started = time.monotonic()
     try:
         rc = run_guarded(cmd, name=name, log_dir=logs, guard=guard, deadline=deadline,
             timeout_seconds=45 * 60, before=lambda: guard.before_substantial(name))
     except BaseException:
         # Keep only partial JUnit evidence; never upload the synthetic fixture directory.
-        copied = docker_call(["cp", f"{container}:/tmp/inspectra-ci/{junit_name}",
+        copied = docker_call(["cp", f"{container}:/tmp/inspectra-ci-output/{junit_name}",
                               str(evidence / f"{name}.partial.xml")], timeout=20)
         if copied.returncode:
             (evidence / f"{name}.junit_preservation.txt").write_text(copied.stdout[-1000:], encoding="utf-8")
-        ledger_copy = docker_call(["cp", f"{container}:/tmp/inspectra-ci/{name}.pytest_events.json",
+        ledger_copy = docker_call(["cp", f"{container}:/tmp/inspectra-ci-output/{name}.pytest_events.json",
                                    str(evidence / f"{name}.partial.pytest_events.json")], timeout=20)
         if ledger_copy.returncode:
             (evidence / f"{name}.ledger_preservation.txt").write_text(
@@ -1101,7 +1139,7 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
     result: dict[str, object] = {"name": name, "exit_code": rc,
                                   "duration_seconds": round(time.monotonic() - started, 2), "status": "PASSED" if rc == 0 else "FAILED"}
     try:
-        report = fixture / junit_name
+        report = output_dir / junit_name
         if report.exists():
             destination = evidence / junit_name
             shutil.copy2(report, destination)
@@ -1111,7 +1149,7 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
         else:
             result["status"] = "FAILED"
             raise VerificationError(f"Missing JUnit report for {name}; command exit={rc}")
-        event_file = fixture / f"{name}.pytest_events.json"
+        event_file = output_dir / f"{name}.pytest_events.json"
         if event_file.is_file():
             shutil.copy2(event_file, evidence / event_file.name)
         reconciliation = reconcile_pytest_batch(
@@ -1140,6 +1178,93 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
         cleanup_container(container, run_id)
         fixture_cleanup(test_root, fixture)
     return result
+
+
+def run_container_plugin_smoke(*, test_root: Path, evidence: Path, logs: Path, guard: DiskGuard,
+                               deadline: float, run_id: str, containers: set[str]) -> dict[str, object]:
+    """Exercise the real non-root test image's read-only plugin and writable evidence mounts."""
+    name = "container_plugin_integration_smoke"
+    fixture = test_root / name
+    fixture.mkdir(mode=0o700)
+    plugin_source = pytest_event_ledger_plugin_source()
+    plugin_dir, output_dir = prepare_plugin_fixture(fixture, "inspectra_ci_event_ledger", plugin_source)
+    smoke_test = plugin_dir / "test_plugin_mount_smoke.py"
+    smoke_test.write_text(r'''import importlib.util, json, os, stat, sys
+from pathlib import Path
+
+def test_nonroot_plugin_and_evidence_mount_contract():
+    spec = importlib.util.find_spec("inspectra_ci_event_ledger")
+    assert os.getuid() == 10001
+    assert os.getgid() == 10001
+    assert spec and spec.origin and spec.origin.startswith("/opt/inspectra-ci-plugin/")
+    plugin = Path(spec.origin)
+    plugin_dir = plugin.parent
+    output = Path("/tmp/inspectra-ci-output")
+    assert stat.S_IMODE(plugin_dir.stat().st_mode) & 0o055 == 0o055
+    assert stat.S_IMODE(plugin.stat().st_mode) & 0o044 == 0o044
+    assert not os.access(plugin, os.W_OK), "plugin source mount must be read-only"
+    receipt = {
+        "uid": os.getuid(), "gid": os.getgid(), "plugin_origin": str(plugin),
+        "plugin_dir_mode": oct(stat.S_IMODE(plugin_dir.stat().st_mode)),
+        "plugin_file_mode": oct(stat.S_IMODE(plugin.stat().st_mode)),
+        "output_dir_mode": oct(stat.S_IMODE(output.stat().st_mode)),
+        "python_path": [item for item in sys.path if item.startswith(("/opt/inspectra-ci-plugin", "/app"))],
+        "evidence_mount": str(output),
+    }
+    Path(os.environ["INSPECTRA_CI_SMOKE_RECEIPT"]).write_text(json.dumps(receipt), encoding="utf-8")
+''', encoding="utf-8")
+    if os.name == "posix":
+        smoke_test.chmod(0o644)
+    container = f"inspectra-{run_id[:8]}-plugin-smoke"[:63]
+    containers.add(container)
+    ledger_path = output_dir / "smoke.pytest_events.json"
+    junit_path = output_dir / "smoke.junit.xml"
+    receipt_path = output_dir / "smoke.container.json"
+    command = ["docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
+        "--network", "none", *plugin_mount_arguments(plugin_dir, output_dir),
+        "-e", "TMPDIR=/tmp/inspectra-ci-output", "-e", "PYTHONPATH=/opt/inspectra-ci-plugin",
+        "-e", f"INSPECTRA_CI_LEDGER_PATH=/tmp/inspectra-ci-output/{ledger_path.name}",
+        "-e", "INSPECTRA_CI_SMOKE_RECEIPT=/tmp/inspectra-ci-output/smoke.container.json",
+        "--entrypoint", "python", TEST_IMAGE, "-m", "pytest", "-p", "inspectra_ci_event_ledger",
+        "-vv", "--tb=short", "-p", "no:cacheprovider", "--rootdir=/opt/inspectra-ci-plugin",
+        f"--junitxml=/tmp/inspectra-ci-output/{junit_path.name}",
+        "/opt/inspectra-ci-plugin/test_plugin_mount_smoke.py"]
+    try:
+        rc = run_guarded(command, name=name, log_dir=logs, guard=guard, deadline=deadline,
+                         timeout_seconds=120, before=lambda: guard.before_substantial(name, reserve_bytes=256 * 1024**2))
+        record_container_metrics(container, evidence)
+        if rc != 0:
+            raise VerificationError(f"Container plugin smoke exited {rc}; see {name}.log")
+        for path in (ledger_path, junit_path, receipt_path):
+            if not path.is_file():
+                raise VerificationError(f"Container plugin smoke did not create host-readable evidence: {path.name}")
+            if not os.access(path, os.R_OK):
+                raise VerificationError(f"Host cannot read container smoke evidence: {path.name}")
+        junit_result = parse_junit(junit_path)
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        expected_node = "test_plugin_mount_smoke.py::test_nonroot_plugin_and_evidence_mount_contract"
+        if (junit_result["tests"] != 1 or junit_result["passed"] != 1
+                or ledger.get("selected_node_ids") != [expected_node]
+                or not any(item.get("nodeid") == expected_node and item.get("when") == "call"
+                           and item.get("outcome") == "passed" for item in ledger.get("reports", []))
+                or receipt.get("uid") != 10001 or receipt.get("gid") != 10001):
+            raise VerificationError("Container plugin smoke evidence failed identity/event/JUnit assertions")
+        shutil.copy2(ledger_path, evidence / "container_plugin_smoke.events.json")
+        shutil.copy2(junit_path, evidence / "container_plugin_smoke.junit.xml")
+        (evidence / "container_plugin_smoke.json").write_text(json.dumps({
+            "status": "PASSED", "pytest": junit_result, "container": receipt,
+            "plugin_mount": "read-only /opt/inspectra-ci-plugin",
+            "evidence_mount": "writable /tmp/inspectra-ci-output",
+            "node_is_application_coverage": False}, indent=2), encoding="utf-8")
+        return {"name": name, "status": "PASSED", "exit_code": rc, "tests": 1,
+                "junit": "container_plugin_smoke.junit.xml", "ledger": "container_plugin_smoke.events.json"}
+    finally:
+        try:
+            cleanup_container(container, run_id)
+        finally:
+            containers.discard(container)
+            fixture_cleanup(test_root, fixture)
 
 
 def verify_test_dependency_imports(test_image: str, run_id: str, logs: Path, guard: DiskGuard,
@@ -1217,7 +1342,8 @@ def main() -> int:
         "image_metadata_and_worker_check", "runtime_version_imports", "runtime_python_ai_imports",
         "runtime_pip_check", "runtime_uid_writable_paths", "runtime_configuration_positive",
         "runtime_configuration_negative_missing_token", "runtime_configuration_negative_bad_cors",
-        "runtime_image_content_security", "test_image_packaging", "test_dependency_imports", "buildkit_cleanup"]
+        "runtime_image_content_security", "test_image_packaging", "test_dependency_imports",
+        "container_plugin_integration_smoke", "buildkit_cleanup"]
     batch_names = ["A_backend_configuration_and_security", "B_request_limits_and_image_safety",
         "C_detection_history_and_resource_apis", "D_portable_filesystem_and_publication",
         "E_dataset_import_and_validation", "F_training_worker_and_process_supervision",
@@ -1365,6 +1491,12 @@ def main() -> int:
         batches, reference_paths = write_coverage_inventory(repo, evidence)
         test_root.mkdir(mode=0o700)
         test_root.chmod(0o700)
+        smoke_result = run_container_plugin_smoke(test_root=test_root, evidence=evidence, logs=logs,
+            guard=guard, deadline=deadline, run_id=run_id, containers=containers)
+        results.append(smoke_result)
+        ledger_event(evidence, "container_plugin_integration_smoke", "PASSED",
+                     exit_code=smoke_result["exit_code"], log="container_plugin_smoke.junit.xml",
+                     detail="Non-root UID/GID, read-only plugin import, pytest event ledger, JUnit and host readability verified")
         # Host pytest collection in the same test image validates concrete nodes per required batch.
         collected: set[str] = set()
         batch_nodes: dict[str, set[str]] = {}

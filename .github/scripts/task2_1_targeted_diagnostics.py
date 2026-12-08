@@ -24,8 +24,11 @@ from verify_task2_1_hosted import (
     cleanup_container,
     docker_call,
     ledger_event,
+    plugin_mount_arguments,
+    prepare_plugin_fixture,
     record_container_metrics,
     run_guarded,
+    validated_lock_hashes,
     verify_locks,
 )
 
@@ -343,29 +346,27 @@ def run_process_test(*, name: str, mode: str, init: bool, image: str, run_id: st
                      evidence: Path, logs: Path, guard: DiskGuard, deadline: float,
                      owned: set[str], fixture_root: Path) -> dict[str, object]:
     fixture = fixture_root / name
-    fixture.mkdir(mode=0o703)
-    fixture.chmod(0o703)
-    plugin = fixture / "inspectra_process_diag.py"
-    plugin.write_text(PROCESS_PLUGIN_SOURCE, encoding="utf-8")
+    fixture.mkdir(mode=0o700)
+    plugin_dir, output_dir = prepare_plugin_fixture(fixture, "inspectra_process_diag", PROCESS_PLUGIN_SOURCE)
     container = f"inspectra-{run_id[:8]}-{name.lower().replace('_', '-')}"[:63]
     owned.add(container)
     junit_name = f"{name}.xml"
-    in_container_json = f"/tmp/inspectra-ci/{name}.json"
     command = [
         "docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
         "--network", "none",
-        "--mount", f"type=bind,src={fixture},dst=/tmp/inspectra-ci",
-        "-e", "PYTHONPATH=/tmp/inspectra-ci:/app/src:/app",
+        *plugin_mount_arguments(plugin_dir, output_dir),
+        "-e", "PYTHONPATH=/opt/inspectra-ci-plugin:/app/src:/app",
         "-e", "PYTEST_PLUGINS=inspectra_process_diag",
         "-e", "INSPECTRA_DIAGNOSTIC_MODE=process_group_test",
-        "-e", f"INSPECTRA_DIAGNOSTIC_OUTPUT={in_container_json}",
+        "-e", f"INSPECTRA_DIAGNOSTIC_OUTPUT=/tmp/inspectra-ci-output/{name}.json",
+        "-e", "TMPDIR=/tmp/inspectra-ci-output",
     ]
     if init:
         command.append("--init")
     command.extend([
         "--entrypoint", "python", image, "-m", "pytest", "-vv", "--tb=short",
         "--durations=10", "--color=no", "-p", "no:cacheprovider",
-        "-p", "inspectra_process_diag", f"--junitxml=/tmp/inspectra-ci/{junit_name}",
+        "-p", "inspectra_process_diag", f"--junitxml=/tmp/inspectra-ci-output/{junit_name}",
         "tests/unit/training/test_training_worker.py::"
         "test_posix_process_group_termination_kills_children_that_ignore_sigterm",
     ])
@@ -374,7 +375,7 @@ def run_process_test(*, name: str, mode: str, init: bool, image: str, run_id: st
                          timeout_seconds=45, expected_exit_codes=(0, 1),
                          before=lambda: guard.before_substantial(name, reserve_bytes=512 * 1024**2))
         record_container_metrics(container, evidence)
-        payload = fixture / f"{name}.json"
+        payload = output_dir / f"{name}.json"
         if not payload.is_file():
             raise VerificationError(f"{name} process snapshot report is missing (pytest exit {rc})")
         result = json.loads(payload.read_text(encoding="utf-8"))
@@ -382,7 +383,7 @@ def run_process_test(*, name: str, mode: str, init: bool, image: str, run_id: st
         result["container_name"] = container
         result["pytest_process_exit_code"] = rc
         result["junit_file"] = junit_name
-        junit_path = fixture / junit_name
+        junit_path = output_dir / junit_name
         result["junit_available"] = junit_path.is_file()
         if junit_path.is_file():
             shutil.copy2(junit_path, evidence / junit_name)
@@ -438,7 +439,7 @@ def main() -> int:
         ledger_event(evidence, "lock_hash_check", "RUNNING", detail="Recomputing accepted lock hashes")
         verify_locks(repo, evidence)
         lock_hashes = json.loads((evidence / "lock_hashes.json").read_text(encoding="utf-8"))
-        runner_env["lock_sha256"] = {key: value["actual"] for key, value in lock_hashes.items()}
+        runner_env["lock_sha256"] = validated_lock_hashes(lock_hashes)
         write_json(evidence / "runner_environment.json", runner_env)
         ledger_event(evidence, "lock_hash_check", "PASSED", detail="Both committed locks match accepted SHA-256 identities")
         guard.before_substantial("build_test_image", reserve_bytes=2 * 1024**3)

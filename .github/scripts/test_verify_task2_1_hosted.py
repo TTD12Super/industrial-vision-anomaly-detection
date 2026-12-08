@@ -18,6 +18,18 @@ spec.loader.exec_module(runner)
 
 
 class BudgetAndCoverageTests(unittest.TestCase):
+    def test_runtime_ai_import_probe_uses_synthetic_protected_cloud_config(self):
+        tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+        verifier = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "verify_runtime")
+        commands = next(node.value for node in verifier.body if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == "commands" for target in node.targets))
+        probe = next(item for item in commands.elts if isinstance(item, ast.Tuple)
+                     and isinstance(item.elts[0], ast.Constant)
+                     and item.elts[0].value == "runtime_python_ai_imports")
+        self.assertIsInstance(probe.elts[1], ast.Name)
+        self.assertEqual(probe.elts[1].id, "cfg")
+
     def test_embedded_image_security_probe_is_valid_python(self):
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
         assignment = next(node for node in ast.walk(tree) if isinstance(node, ast.Assign)

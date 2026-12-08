@@ -355,7 +355,7 @@ def run_process_test(*, name: str, mode: str, init: bool, image: str, run_id: st
         "docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
         "--network", "none",
         *plugin_mount_arguments(plugin_dir, output_dir),
-        "-e", "PYTHONPATH=/opt/inspectra-ci-plugin:/app/src:/app",
+        "-e", "PYTHONPATH=/app/src:/app:/opt/inspectra-ci-plugin",
         "-e", "PYTEST_PLUGINS=inspectra_process_diag",
         "-e", "INSPECTRA_DIAGNOSTIC_MODE=process_group_test",
         "-e", f"INSPECTRA_DIAGNOSTIC_OUTPUT=/tmp/inspectra-ci-output/{name}.json",

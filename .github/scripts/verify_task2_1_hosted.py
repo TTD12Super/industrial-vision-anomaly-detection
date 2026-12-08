@@ -36,6 +36,7 @@ FINALIZATION_RESERVE_SECONDS = 5 * 60
 RUNTIME_IMAGE = "inspectra-backend:task2-1-verification"
 TEST_IMAGE = "inspectra-backend:task2-1-verification-test"
 OWNER_LABEL = "org.inspectra.task2-1-run-id"
+TEST_CONTAINER_PYTHONPATH = "/app/src:/app:/opt/inspectra-ci-plugin"
 SYNTHETIC_ADMIN_TOKEN = "synthetic-task2.1-admin-token-000000000001"
 RUNTIME_SCRIPT_FILES = (
     "scripts/run_training_worker.py",
@@ -126,6 +127,26 @@ def parse_reported_nodes(output: str) -> dict[str, str]:
         if match:
             outcomes[match.group(1)] = match.group(2)
     return outcomes
+
+
+def parse_failed_node_ids(output: str) -> list[str]:
+    """Extract pytest failure/error node IDs from the captured command output."""
+    patterns = (
+        re.compile(r"^(?:FAILED|ERROR)\s+(.+?)(?:\s+- .*)?$"),
+        re.compile(r"^(.+?)\s+(?:FAILED|ERROR)(?:\s+\[.*?\])?(?:\s+- .*)?$"),
+    )
+    nodes: list[str] = []
+    seen: set[str] = set()
+    for line in output.splitlines():
+        for pattern in patterns:
+            match = pattern.match(line.strip())
+            if match:
+                node = match.group(1).strip()
+                if node and node not in seen:
+                    seen.add(node)
+                    nodes.append(node)
+                break
+    return nodes
 
 
 def parse_junit(path: Path, *, enforce_skip_policy: bool = True,
@@ -1112,9 +1133,9 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
     container = f"inspectra-{run_id[:8]}-{name.lower()}"[:63]
     containers.add(container)
     junit_name = f"{name}.xml"
-    cmd = ["docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
+    cmd = ["docker", "run", "--init", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
         "--network", "none", *plugin_mount_arguments(plugin_dir, output_dir),
-        "-e", "TMPDIR=/tmp/inspectra-ci-output", "-e", "PYTHONPATH=/opt/inspectra-ci-plugin",
+        "-e", "TMPDIR=/tmp/inspectra-ci-output", "-e", f"PYTHONPATH={TEST_CONTAINER_PYTHONPATH}",
         "-e", f"INSPECTRA_CI_LEDGER_PATH=/tmp/inspectra-ci-output/{name}.pytest_events.json",
         "--entrypoint", "python", TEST_IMAGE, "-m", "pytest", "-p", "inspectra_ci_event_ledger",
         *PYTEST_OPTIONS, f"--junitxml=/tmp/inspectra-ci-output/{junit_name}", *paths]
@@ -1170,8 +1191,10 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
         result["aggregate_extra_tests"] = reconciliation["aggregate_extra_tests"]
         result["parent_outcomes"] = outcomes
         result["unapproved_skip_node_ids"] = reconciliation["unapproved_skip_node_ids"]
-        failed_nodes = re.findall(r"^(FAILED|ERROR)\s+(.+?)(?:\s+- .*)?$", text, re.MULTILINE)
-        result["failed_node_ids"] = [node for _, node in failed_nodes]
+        # run_guarded streams stdout/stderr into this task-owned log; use the
+        # captured command output for summary parsing without losing raw evidence.
+        output = (logs / f"{name}.log").read_text(encoding="utf-8", errors="replace")
+        result["failed_node_ids"] = parse_failed_node_ids(output)
         if rc != 0 or reconciliation["status"] != "PASSED":
             result["status"] = "FAILED"
     finally:
@@ -1191,12 +1214,14 @@ def run_container_plugin_smoke(*, test_root: Path, evidence: Path, logs: Path, g
     smoke_test = plugin_dir / "test_plugin_mount_smoke.py"
     smoke_test.write_text(r'''import importlib.util, json, os, stat, sys
 from pathlib import Path
+import mvtec_system
 
 def test_nonroot_plugin_and_evidence_mount_contract():
     spec = importlib.util.find_spec("inspectra_ci_event_ledger")
     assert os.getuid() == 10001
     assert os.getgid() == 10001
     assert spec and spec.origin and spec.origin.startswith("/opt/inspectra-ci-plugin/")
+    assert str(Path(mvtec_system.__file__).resolve()).startswith("/app/src/mvtec_system/")
     plugin = Path(spec.origin)
     plugin_dir = plugin.parent
     output = Path("/tmp/inspectra-ci-output")
@@ -1205,6 +1230,7 @@ def test_nonroot_plugin_and_evidence_mount_contract():
     assert not os.access(plugin, os.W_OK), "plugin source mount must be read-only"
     receipt = {
         "uid": os.getuid(), "gid": os.getgid(), "plugin_origin": str(plugin),
+        "application_module_origin": str(Path(mvtec_system.__file__).resolve()),
         "plugin_dir_mode": oct(stat.S_IMODE(plugin_dir.stat().st_mode)),
         "plugin_file_mode": oct(stat.S_IMODE(plugin.stat().st_mode)),
         "output_dir_mode": oct(stat.S_IMODE(output.stat().st_mode)),
@@ -1220,9 +1246,9 @@ def test_nonroot_plugin_and_evidence_mount_contract():
     ledger_path = output_dir / "smoke.pytest_events.json"
     junit_path = output_dir / "smoke.junit.xml"
     receipt_path = output_dir / "smoke.container.json"
-    command = ["docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
+    command = ["docker", "run", "--init", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
         "--network", "none", *plugin_mount_arguments(plugin_dir, output_dir),
-        "-e", "TMPDIR=/tmp/inspectra-ci-output", "-e", "PYTHONPATH=/opt/inspectra-ci-plugin",
+        "-e", "TMPDIR=/tmp/inspectra-ci-output", "-e", f"PYTHONPATH={TEST_CONTAINER_PYTHONPATH}",
         "-e", f"INSPECTRA_CI_LEDGER_PATH=/tmp/inspectra-ci-output/{ledger_path.name}",
         "-e", "INSPECTRA_CI_SMOKE_RECEIPT=/tmp/inspectra-ci-output/smoke.container.json",
         "--entrypoint", "python", TEST_IMAGE, "-m", "pytest", "-p", "inspectra_ci_event_ledger",

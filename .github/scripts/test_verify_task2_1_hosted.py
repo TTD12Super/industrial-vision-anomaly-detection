@@ -397,6 +397,72 @@ class ReportAndFixtureTests(unittest.TestCase):
 
 
 class ProcessAndContainerTests(unittest.TestCase):
+    def test_failure_node_parser_reads_captured_pytest_summary_lines(self):
+        output = (
+            "tests/unit/test_one.py::test_bad FAILED [ 50%] - assertion mismatch\n"
+            "tests/unit/test_two.py::test_error ERROR [100%]\n"
+        )
+        self.assertEqual(runner.parse_failed_node_ids(output), [
+            "tests/unit/test_one.py::test_bad", "tests/unit/test_two.py::test_error"
+        ])
+
+    def test_docker_batch_uses_application_and_plugin_paths_init_and_captured_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            test_root, evidence, logs = root / "fixtures", root / "evidence", root / "logs"
+            test_root.mkdir()
+            evidence.mkdir()
+            logs.mkdir()
+            plugin_dir, output_dir = root / "plugin", root / "output"
+            plugin_dir.mkdir()
+            output_dir.mkdir()
+            node = "tests/unit/test_example.py::test_failure"
+            command_seen: list[str] = []
+
+            def fake_run_guarded(command, **kwargs):
+                command_seen.extend(command)
+                (kwargs["log_dir"] / "batch.log").write_text(
+                    f"{node} FAILED [100%] - synthetic assertion\n", encoding="utf-8"
+                )
+                return 1
+
+            reconciliation = {
+                "status": "FAILED", "errors": ["synthetic failure"],
+                "parent_outcomes": {node: "FAILED"}, "direct_testcases": 1,
+                "aggregate_extra_tests": 0, "unapproved_skip_node_ids": [],
+            }
+            (output_dir / "batch.xml").write_text("<testsuite />", encoding="utf-8")
+            with mock.patch.object(runner, "prepare_plugin_fixture", return_value=(plugin_dir, output_dir)), \
+                 mock.patch.object(runner, "run_guarded", side_effect=fake_run_guarded), \
+                 mock.patch.object(runner, "record_container_metrics"), \
+                 mock.patch.object(runner, "parse_junit", return_value={"tests": 1, "failures": 1}), \
+                 mock.patch.object(runner, "reconcile_pytest_batch", return_value=reconciliation), \
+                 mock.patch.object(runner, "cleanup_container"), \
+                 mock.patch.object(runner, "fixture_cleanup"):
+                result = runner.docker_run_test(
+                    "batch", ["tests/unit/test_example.py"], test_root=test_root,
+                    evidence=evidence, logs=logs, guard=mock.Mock(), deadline=runner.time.monotonic() + 120,
+                    run_id="run-12345678", containers=set(), expected_nodes={node}
+                )
+
+            self.assertIn("--init", command_seen)
+            self.assertIn(f"PYTHONPATH={runner.TEST_CONTAINER_PYTHONPATH}", command_seen)
+            self.assertEqual(runner.TEST_CONTAINER_PYTHONPATH.split(":"), [
+                "/app/src", "/app", "/opt/inspectra-ci-plugin"
+            ])
+            self.assertEqual(result["failed_node_ids"], [node])
+            self.assertEqual(result["exit_code"], 1)
+            self.assertEqual(result["status"], "FAILED")
+
+    def test_container_smoke_contract_imports_application_and_plugin(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        diagnostics_source = Path(__file__).with_name("task2_1_targeted_diagnostics.py").read_text(encoding="utf-8")
+        self.assertIn("import mvtec_system", source)
+        self.assertIn("/app/src/mvtec_system/", source)
+        self.assertIn("TEST_CONTAINER_PYTHONPATH", source)
+        self.assertIn('PYTHONPATH=/app/src:/app:/opt/inspectra-ci-plugin', diagnostics_source)
+        self.assertIn('"--init"', source)
+
     def test_guarded_command_success_and_output_capture(self):
         with tempfile.TemporaryDirectory() as temp:
             evidence = Path(temp)

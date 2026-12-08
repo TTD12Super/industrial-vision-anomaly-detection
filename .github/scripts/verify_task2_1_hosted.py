@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import ast
 import csv
+from collections import Counter, defaultdict
 import hashlib
 import json
 import os
@@ -127,7 +128,8 @@ def parse_reported_nodes(output: str) -> dict[str, str]:
     return outcomes
 
 
-def parse_junit(path: Path) -> dict[str, int]:
+def parse_junit(path: Path, *, enforce_skip_policy: bool = True,
+                require_passes: bool = True) -> dict[str, int]:
     if not path.is_file():
         raise VerificationError(f"JUnit report missing: {path}", "FAILED")
     try:
@@ -141,16 +143,288 @@ def parse_junit(path: Path) -> dict[str, int]:
     for suite in suites:
         for key in result:
             result[key] += int(suite.attrib.get(key, 0))
+    unapproved_skips = []
     for case in root.iter("testcase"):
         skipped = case.find("skipped")
         if skipped is not None:
-            reason = " ".join([skipped.attrib.get("message", ""), skipped.text or ""]).lower()
+            reason = " ".join([skipped.attrib.get("message", ""), skipped.text or ""]).strip().lower()
             if not any(allowed.lower() in reason for allowed in ALLOWED_SKIP_REASONS):
-                raise VerificationError(f"Unreviewed pytest skip reason: {case.attrib.get('name', 'unknown')}: {reason[:240]}")
+                unapproved_skips.append(
+                    f"{case.attrib.get('classname', '')}::{case.attrib.get('name', 'unknown')}: {reason[:240]}"
+                )
+    result["direct_testcases"] = sum(1 for _ in root.iter("testcase"))
+    result["aggregate_extra_tests"] = result["tests"] - result["direct_testcases"]
+    result["unapproved_skips"] = len(unapproved_skips)
+    if enforce_skip_policy and unapproved_skips:
+        raise VerificationError(f"Unreviewed pytest skip reason: {unapproved_skips[0]}")
+    if result["aggregate_extra_tests"] < 0:
+        raise VerificationError(f"JUnit direct testcase count exceeds suite aggregate: {result}")
     result["passed"] = result["tests"] - result["failures"] - result["errors"] - result["skipped"]
-    if result["tests"] <= 0 or result["passed"] <= 0:
+    if result["tests"] <= 0 or (require_passes and result["passed"] <= 0):
         raise VerificationError(f"JUnit has no executed passing tests: {result}")
     return result
+
+
+def pytest_event_ledger_plugin_source() -> str:
+    """Return a tiny pytest plugin that records canonical node lifecycle events."""
+    return r'''
+import json
+import os
+from collections import Counter
+from pathlib import Path
+import pytest
+
+class InspectraEventLedger:
+    def __init__(self):
+        self.collected = []
+        self.selected = []
+        self.deselected = []
+        self.reports = []
+        self.exitstatus = None
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_collection_modifyitems(self, session, config, items):
+        before = [item.nodeid for item in items]
+        outcome = yield
+        after = [item.nodeid for item in items]
+        self.collected = before
+        self.selected = after
+        self.deselected = list((Counter(before) - Counter(after)).elements())
+
+    def pytest_runtest_logreport(self, report):
+        self.reports.append({
+            "nodeid": report.nodeid,
+            "when": report.when,
+            "outcome": report.outcome,
+            "wasxfail": bool(getattr(report, "wasxfail", False)),
+            "duration_seconds": float(report.duration),
+            "longrepr": str(report.longrepr)[:4000] if report.failed else "",
+        })
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        self.exitstatus = int(exitstatus)
+        destination = Path(os.environ["INSPECTRA_CI_LEDGER_PATH"])
+        payload = {
+            "schema": 1,
+            "collected_node_ids": self.collected,
+            "selected_node_ids": self.selected,
+            "deselected_node_ids": self.deselected,
+            "reports": self.reports,
+            "session_exitstatus": self.exitstatus,
+        }
+        temporary = destination.with_suffix(destination.suffix + ".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, destination)
+
+def pytest_configure(config):
+    config.pluginmanager.register(InspectraEventLedger(), "inspectra-event-ledger")
+'''
+
+
+def junit_node_key(nodeid: str) -> tuple[str, str]:
+    """Map a collected pytest node ID to pytest-junitxml's xunit2 identity."""
+    parts = nodeid.split("::")
+    if len(parts) < 2 or not parts[0].endswith(".py"):
+        raise VerificationError(f"Malformed canonical pytest node ID: {nodeid}")
+    module = parts[0][:-3].replace("/", ".").replace("\\", ".")
+    classname = ".".join((module, *parts[1:-1]))
+    return classname, parts[-1]
+
+
+def reconcile_pytest_batch(expected_nodes: set[str], junit_path: Path, ledger_path: Path,
+                           *, exit_code: int) -> dict[str, object]:
+    """Reconcile selected pytest identities, lifecycle events, and JUnit parent cases."""
+    errors: list[str] = []
+    if not ledger_path.is_file():
+        raise VerificationError(f"Pytest event ledger missing: {ledger_path}")
+    try:
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise VerificationError(f"Pytest event ledger malformed/unreadable: {exc}") from exc
+    if ledger.get("schema") != 1:
+        raise VerificationError("Unsupported pytest event ledger schema")
+
+    def unique_ids(label: str, values: object) -> set[str]:
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            errors.append(f"{label} is not a string list")
+            return set()
+        counts = Counter(values)
+        duplicates = sorted(node for node, count in counts.items() if count > 1)
+        if duplicates:
+            errors.append(f"duplicate {label}: {duplicates[:10]}")
+        return set(values)
+
+    collected = unique_ids("collected node IDs", ledger.get("collected_node_ids"))
+    selected = unique_ids("selected node IDs", ledger.get("selected_node_ids"))
+    deselected = unique_ids("deselected node IDs", ledger.get("deselected_node_ids"))
+    if collected != expected_nodes:
+        errors.append(
+            f"collection mismatch missing={sorted(expected_nodes-collected)[:10]} "
+            f"unexpected={sorted(collected-expected_nodes)[:10]}"
+        )
+    if selected != expected_nodes:
+        errors.append(
+            f"selection mismatch missing={sorted(expected_nodes-selected)[:10]} "
+            f"unexpected={sorted(selected-expected_nodes)[:10]}"
+        )
+    if selected & deselected or (selected | deselected) != collected:
+        errors.append("selected/deselected node identities do not partition collection")
+
+    reports = ledger.get("reports")
+    if not isinstance(reports, list):
+        raise VerificationError("Pytest event ledger reports are missing or malformed")
+    events_by_node: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for event in reports:
+        if not isinstance(event, dict) or not isinstance(event.get("nodeid"), str):
+            errors.append("malformed pytest report event")
+            continue
+        events_by_node[str(event["nodeid"])].append(event)
+    unexpected_events = set(events_by_node) - expected_nodes
+    if unexpected_events:
+        errors.append(f"unexpected report node IDs: {sorted(unexpected_events)[:10]}")
+
+    parent_outcomes: dict[str, str] = {}
+    for nodeid in sorted(expected_nodes):
+        by_phase: dict[str, list[dict[str, object]]] = defaultdict(list)
+        for event in events_by_node.get(nodeid, []):
+            phase = str(event.get("when", "unknown"))
+            if phase not in {"setup", "call", "teardown"}:
+                errors.append(f"unexpected pytest report phase {phase!r} for {nodeid}")
+            by_phase[phase].append(event)
+        if any(len(events) != 1 for events in by_phase.values()):
+            errors.append(f"duplicate phase report for {nodeid}")
+        setup = by_phase.get("setup", [])
+        call = by_phase.get("call", [])
+        teardown = by_phase.get("teardown", [])
+        if len(setup) != 1:
+            errors.append(f"missing setup report for {nodeid}")
+            parent_outcomes[nodeid] = "INCOMPLETE"
+            continue
+        setup_outcome = setup[0].get("outcome")
+        if setup_outcome == "passed":
+            if len(call) != 1:
+                errors.append(f"missing or duplicate call report for {nodeid}")
+                parent_outcomes[nodeid] = "INCOMPLETE"
+                continue
+            if len(teardown) != 1:
+                errors.append(f"missing or duplicate teardown report for {nodeid}")
+                parent_outcomes[nodeid] = "INCOMPLETE"
+                continue
+        elif call:
+            errors.append(f"call report exists after non-passing setup for {nodeid}")
+        phases = setup + call + teardown
+        if any(event.get("outcome") in {"failed"} for event in phases):
+            parent_outcomes[nodeid] = "FAILED"
+        elif any(event.get("outcome") == "skipped" for event in phases):
+            parent_outcomes[nodeid] = "SKIPPED"
+        elif all(event.get("outcome") == "passed" for event in phases) and setup_outcome == "passed":
+            parent_outcomes[nodeid] = "PASSED"
+        else:
+            errors.append(f"non-terminal or unknown phase result for {nodeid}")
+            parent_outcomes[nodeid] = "INCOMPLETE"
+
+    try:
+        root = ET.parse(junit_path).getroot()
+    except (ET.ParseError, OSError) as exc:
+        raise VerificationError(f"JUnit report malformed/unreadable: {exc}") from exc
+    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+    if not suites:
+        raise VerificationError("JUnit contains no testsuite")
+    aggregates = {key: sum(int(suite.attrib.get(key, 0)) for suite in suites)
+                  for key in ("tests", "failures", "errors", "skipped")}
+    testcase_elements = list(root.iter("testcase"))
+    case_by_node: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    key_to_node: dict[tuple[str, str], str] = {}
+    for nodeid in expected_nodes:
+        key = junit_node_key(nodeid)
+        if key in key_to_node:
+            errors.append(f"ambiguous JUnit identity for {nodeid}")
+        key_to_node[key] = nodeid
+    unapproved_skips: list[str] = []
+    direct_counts: Counter[str] = Counter()
+    for case in testcase_elements:
+        key = (case.attrib.get("classname", ""), case.attrib.get("name", ""))
+        nodeid = key_to_node.get(key)
+        if nodeid is None:
+            errors.append(f"unexpected JUnit testcase identity: {key}")
+            continue
+        failures = case.findall("failure")
+        errors_xml = case.findall("error")
+        skips = case.findall("skipped")
+        if sum(bool(group) for group in (failures, errors_xml, skips)) > 1:
+            errors.append(f"multiple incompatible JUnit outcomes for {nodeid}")
+        status = "FAILED" if failures or errors_xml else "SKIPPED" if skips else "PASSED"
+        direct_counts[status] += 1
+        case_by_node[nodeid].append((status, key[0] + "::" + key[1]))
+        for skipped in skips:
+            reason = " ".join((skipped.attrib.get("message", ""), skipped.text or "")).strip().lower()
+            if not any(allowed.lower() in reason for allowed in ALLOWED_SKIP_REASONS):
+                unapproved_skips.append(nodeid + ": " + reason[:240])
+    missing_cases = expected_nodes - set(case_by_node)
+    duplicate_cases = {node for node, cases in case_by_node.items() if len(cases) != 1}
+    if missing_cases:
+        errors.append(f"missing JUnit parent cases: {sorted(missing_cases)[:10]}")
+    if duplicate_cases:
+        errors.append(f"duplicate JUnit parent cases: {sorted(duplicate_cases)[:10]}")
+
+    for nodeid in expected_nodes & set(case_by_node) & set(parent_outcomes):
+        if len(case_by_node[nodeid]) == 1 and case_by_node[nodeid][0][0] != parent_outcomes[nodeid]:
+            errors.append(
+                f"JUnit/event outcome mismatch for {nodeid}: "
+                f"{case_by_node[nodeid][0][0]} != {parent_outcomes[nodeid]}"
+            )
+    if unapproved_skips:
+        errors.extend("unapproved skip " + item for item in unapproved_skips)
+    if aggregates["tests"] < len(testcase_elements):
+        errors.append("JUnit suite aggregate is smaller than direct testcase element count")
+    aggregate_direct_pairs = (
+        ("failures", direct_counts["FAILED"]),
+        ("errors", sum(bool(case.findall("error")) for case in testcase_elements)),
+        ("skipped", direct_counts["SKIPPED"]),
+    )
+    for aggregate_name, direct_count in aggregate_direct_pairs:
+        if aggregates[aggregate_name] < direct_count:
+            errors.append(
+                f"JUnit aggregate {aggregate_name}={aggregates[aggregate_name]} "
+                f"is below direct testcase count={direct_count}"
+            )
+    if aggregates["failures"] or aggregates["errors"]:
+        errors.append(
+            f"JUnit aggregate reports failures={aggregates['failures']} errors={aggregates['errors']}"
+        )
+    if aggregates["skipped"] > direct_counts["SKIPPED"]:
+        errors.append(
+            "JUnit contains skip outcomes without direct testcase identity; skip policy cannot be verified"
+        )
+    if not any(outcome == "PASSED" for outcome in parent_outcomes.values()):
+        errors.append("batch has no passed parent test nodes")
+    aggregates["direct_testcases"] = len(testcase_elements)
+    aggregates["aggregate_extra_tests"] = aggregates["tests"] - len(testcase_elements)
+    aggregates["direct_passed"] = direct_counts["PASSED"]
+    aggregates["direct_failed"] = direct_counts["FAILED"]
+    aggregates["direct_skipped"] = direct_counts["SKIPPED"]
+    aggregates["aggregate_extra_failures"] = max(0, aggregates["failures"] - direct_counts["FAILED"])
+    aggregates["aggregate_extra_errors"] = max(
+        0, aggregates["errors"] - sum(bool(case.findall("error")) for case in testcase_elements)
+    )
+    aggregates["aggregate_extra_skips"] = max(0, aggregates["skipped"] - direct_counts["SKIPPED"])
+    aggregates["aggregate_passed"] = (
+        aggregates["tests"] - aggregates["failures"] - aggregates["errors"] - aggregates["skipped"]
+    )
+    if ledger.get("session_exitstatus") != 0:
+        errors.append(f"pytest session exit status is {ledger.get('session_exitstatus')!r}")
+    if exit_code != 0:
+        errors.append(f"pytest command exit code is {exit_code}")
+    return {
+        **aggregates,
+        "parent_outcomes": parent_outcomes,
+        "collected_node_ids": sorted(collected),
+        "selected_node_ids": sorted(selected),
+        "deselected_node_ids": sorted(deselected),
+        "unapproved_skip_node_ids": unapproved_skips,
+        "errors": errors,
+        "status": "PASSED" if not errors else "FAILED",
+    }
 
 
 def safe_child(root: Path, candidate: Path) -> Path:
@@ -790,16 +1064,21 @@ def collect_nodes(test_image: str, name: str, paths: list[str], *, evidence: Pat
 
 
 def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: Path, logs: Path,
-                    guard: DiskGuard, deadline: float, run_id: str, containers: set[str]) -> dict[str, object]:
+                    guard: DiskGuard, deadline: float, run_id: str, containers: set[str],
+                    expected_nodes: set[str]) -> dict[str, object]:
     fixture = test_root / name
     fixture.mkdir(mode=0o703)
     fixture.chmod(0o703)  # UID 10001 may create, but cannot enumerate host-owned fixture root.
+    plugin_path = fixture / "inspectra_ci_event_ledger.py"
+    plugin_path.write_text(pytest_event_ledger_plugin_source(), encoding="utf-8")
     container = f"inspectra-{run_id[:8]}-{name.lower()}"[:63]
     containers.add(container)
     junit_name = f"{name}.xml"
     cmd = ["docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
         "--network", "none", "--mount", f"type=bind,src={fixture},dst=/tmp/inspectra-ci",
-        "-e", "TMPDIR=/tmp/inspectra-ci", "--entrypoint", "python", TEST_IMAGE, "-m", "pytest",
+        "-e", "TMPDIR=/tmp/inspectra-ci", "-e", "PYTHONPATH=/tmp/inspectra-ci",
+        "-e", f"INSPECTRA_CI_LEDGER_PATH=/tmp/inspectra-ci/{name}.pytest_events.json",
+        "--entrypoint", "python", TEST_IMAGE, "-m", "pytest", "-p", "inspectra_ci_event_ledger",
         *PYTEST_OPTIONS, f"--junitxml=/tmp/inspectra-ci/{junit_name}", *paths]
     started = time.monotonic()
     try:
@@ -811,6 +1090,12 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
                               str(evidence / f"{name}.partial.xml")], timeout=20)
         if copied.returncode:
             (evidence / f"{name}.junit_preservation.txt").write_text(copied.stdout[-1000:], encoding="utf-8")
+        ledger_copy = docker_call(["cp", f"{container}:/tmp/inspectra-ci/{name}.pytest_events.json",
+                                   str(evidence / f"{name}.partial.pytest_events.json")], timeout=20)
+        if ledger_copy.returncode:
+            (evidence / f"{name}.ledger_preservation.txt").write_text(
+                ledger_copy.stdout[-1000:], encoding="utf-8"
+            )
         raise
     record_container_metrics(container, evidence)
     result: dict[str, object] = {"name": name, "exit_code": rc,
@@ -820,20 +1105,36 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
         if report.exists():
             destination = evidence / junit_name
             shutil.copy2(report, destination)
-            result.update(parse_junit(destination))
+            result.update(parse_junit(destination, enforce_skip_policy=False, require_passes=False))
             result["junit"] = destination.name
             result["status"] = "PASSED" if rc == 0 else "FAILED"
         else:
             result["status"] = "FAILED"
             raise VerificationError(f"Missing JUnit report for {name}; command exit={rc}")
-        text = (logs / f"{name}.log").read_text(encoding="utf-8", errors="replace")
-        outcomes = parse_reported_nodes(text)
-        (evidence / f"{name}.node_outcomes.json").write_text(json.dumps(outcomes, indent=2), encoding="utf-8")
+        event_file = fixture / f"{name}.pytest_events.json"
+        if event_file.is_file():
+            shutil.copy2(event_file, evidence / event_file.name)
+        reconciliation = reconcile_pytest_batch(
+            expected_nodes, destination, event_file, exit_code=rc
+        )
+        (evidence / f"{name}.accounting.json").write_text(
+            json.dumps(reconciliation, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        outcomes = reconciliation["parent_outcomes"]
+        (evidence / f"{name}.node_outcomes.json").write_text(
+            json.dumps(outcomes, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
         result["reported_node_count"] = len(outcomes)
         result["reported_node_ids"] = sorted(outcomes)
+        result["accounting_status"] = reconciliation["status"]
+        result["accounting_errors"] = reconciliation["errors"]
+        result["direct_testcases"] = reconciliation["direct_testcases"]
+        result["aggregate_extra_tests"] = reconciliation["aggregate_extra_tests"]
+        result["parent_outcomes"] = outcomes
+        result["unapproved_skip_node_ids"] = reconciliation["unapproved_skip_node_ids"]
         failed_nodes = re.findall(r"^(FAILED|ERROR)\s+(.+?)(?:\s+- .*)?$", text, re.MULTILINE)
         result["failed_node_ids"] = [node for _, node in failed_nodes]
-        if rc != 0:
+        if rc != 0 or reconciliation["status"] != "PASSED":
             result["status"] = "FAILED"
     finally:
         cleanup_container(container, run_id)
@@ -1094,12 +1395,10 @@ def main() -> int:
                 continue
             ledger_event(evidence, batch_name, "RUNNING", log=f"logs/{batch_name}.log", detail="batch started")
             try:
-                item = docker_run_test(batch_name, paths, test_root=test_root, evidence=evidence, logs=logs,
-                                       guard=guard, deadline=deadline, run_id=run_id, containers=containers)
                 expected_for_batch = batch_nodes[batch_name]
-                if int(item.get("tests", -1)) != len(expected_for_batch):
-                    item["status"] = "FAILED"
-                    item["coverage_error"] = f"JUnit tests={item.get('tests')} collected_nodes={len(expected_for_batch)}"
+                item = docker_run_test(batch_name, paths, test_root=test_root, evidence=evidence, logs=logs,
+                                       guard=guard, deadline=deadline, run_id=run_id, containers=containers,
+                                       expected_nodes=expected_for_batch)
                 reported = set(item.get("reported_node_ids", []))
                 if reported != expected_for_batch:
                     item["status"] = "FAILED"

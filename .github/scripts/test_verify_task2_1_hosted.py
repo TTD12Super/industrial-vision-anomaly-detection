@@ -413,5 +413,251 @@ class ProcessAndContainerTests(unittest.TestCase):
             runner.cleanup_container("job-container", "run-1")
 
 
+class PytestAccountingTests(unittest.TestCase):
+    node = "tests/unit/test_sample.py::TestSample::test_example"
+    classname = "tests.unit.test_sample.TestSample"
+    name = "test_example"
+
+    def write_case(self, root: Path, *, outcome: str = "passed", reason: str = "",
+                   suite_tests: int = 1, failures: int = 0, errors: int = 0,
+                   skipped: int = 0, include_case: bool = True) -> Path:
+        report = root / "result.xml"
+        child = ""
+        if outcome == "failed":
+            child = "<failure message='synthetic failure'>synthetic traceback</failure>"
+        elif outcome == "error":
+            child = "<error message='synthetic error'>synthetic traceback</error>"
+        elif outcome == "skipped":
+            child = f"<skipped message='{reason}'/>"
+        testcase = (
+            f"<testcase classname='{self.classname}' name='{self.name}'>{child}</testcase>"
+            if include_case else ""
+        )
+        report.write_text(
+            f"<testsuites><testsuite tests='{suite_tests}' failures='{failures}' "
+            f"errors='{errors}' skipped='{skipped}'>{testcase}</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        return report
+
+    def write_ledger(self, root: Path, reports: list[dict[str, object]], *,
+                     collected: list[str] | None = None, selected: list[str] | None = None,
+                     deselected: list[str] | None = None, exitstatus: int = 0) -> Path:
+        ledger = root / "events.json"
+        ledger.write_text(json.dumps({
+            "schema": 1,
+            "collected_node_ids": [self.node] if collected is None else collected,
+            "selected_node_ids": [self.node] if selected is None else selected,
+            "deselected_node_ids": [] if deselected is None else deselected,
+            "reports": reports,
+            "session_exitstatus": exitstatus,
+        }), encoding="utf-8")
+        return ledger
+
+    def phases(self, *, setup: str = "passed", call: str | None = "passed",
+               teardown: str | None = "passed") -> list[dict[str, object]]:
+        values = [{"nodeid": self.node, "when": "setup", "outcome": setup}]
+        if call is not None:
+            values.append({"nodeid": self.node, "when": "call", "outcome": call})
+        if teardown is not None:
+            values.append({"nodeid": self.node, "when": "teardown", "outcome": teardown})
+        return values
+
+    def reconcile(self, root: Path, reports: list[dict[str, object]], *,
+                  case_outcome: str = "passed", reason: str = "", suite_tests: int = 1,
+                  failures: int = 0, errors: int = 0, skipped: int = 0,
+                  include_case: bool = True, exitstatus: int = 0,
+                  collected: list[str] | None = None, selected: list[str] | None = None,
+                  deselected: list[str] | None = None):
+        xml = self.write_case(root, outcome=case_outcome, reason=reason, suite_tests=suite_tests,
+                              failures=failures, errors=errors, skipped=skipped,
+                              include_case=include_case)
+        ledger = self.write_ledger(root, reports, collected=collected, selected=selected,
+                                   deselected=deselected, exitstatus=exitstatus)
+        return runner.reconcile_pytest_batch({self.node}, xml, ledger, exit_code=exitstatus)
+
+    def test_normal_one_to_one_reporting_passes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(Path(temp), self.phases())
+            self.assertEqual(result["status"], "PASSED")
+            self.assertEqual(result["direct_testcases"], 1)
+            self.assertEqual(result["aggregate_extra_tests"], 0)
+
+    def test_successful_unittest_subtest_aggregate_is_not_a_node_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(Path(temp), self.phases(), suite_tests=3)
+            self.assertEqual(result["status"], "PASSED")
+            self.assertEqual(result["direct_testcases"], 1)
+            self.assertEqual(result["aggregate_extra_tests"], 2)
+
+    def test_failed_unittest_subtest_fails_parent_and_batch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(
+                Path(temp), self.phases(call="failed"), case_outcome="failed",
+                suite_tests=2, failures=1, exitstatus=1,
+            )
+            self.assertEqual(result["status"], "FAILED")
+            self.assertEqual(result["parent_outcomes"][self.node], "FAILED")
+
+    def test_missing_node_execution_and_junit_case_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(Path(temp), [], include_case=False, suite_tests=0)
+            self.assertEqual(result["status"], "FAILED")
+            self.assertTrue(any("missing setup" in error for error in result["errors"]))
+            self.assertTrue(any("missing JUnit" in error for error in result["errors"]))
+
+    def test_unexpected_collected_and_junit_node_fails(self):
+        extra = "tests/unit/test_sample.py::test_unexpected"
+        with tempfile.TemporaryDirectory() as temp:
+            xml = self.write_case(Path(temp), suite_tests=1, include_case=False)
+            xml.write_text(
+                f"<testsuite tests='1'><testcase classname='tests.unit.test_sample' name='test_unexpected'/></testsuite>",
+                encoding="utf-8",
+            )
+            ledger = self.write_ledger(Path(temp), self.phases(), collected=[self.node, extra],
+                                       selected=[self.node, extra])
+            result = runner.reconcile_pytest_batch({self.node}, xml, ledger, exit_code=0)
+            self.assertEqual(result["status"], "FAILED")
+            self.assertTrue(any("unexpected JUnit testcase" in error for error in result["errors"]))
+
+    def test_duplicate_collected_node_identity_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ledger = self.write_ledger(Path(temp), self.phases(), collected=[self.node, self.node],
+                                       selected=[self.node])
+            result = runner.reconcile_pytest_batch(
+                {self.node}, self.write_case(Path(temp)), ledger, exit_code=0,
+            )
+            self.assertEqual(result["status"], "FAILED")
+            self.assertTrue(any("duplicate collected node IDs" in error for error in result["errors"]))
+
+    def test_unexpected_pytest_report_phase_fails_closed(self):
+        reports = self.phases()
+        reports.append({"nodeid": self.node, "when": "custom", "outcome": "passed"})
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(Path(temp), reports)
+            self.assertEqual(result["status"], "FAILED")
+            self.assertTrue(any("unexpected pytest report phase" in error for error in result["errors"]))
+
+    def test_duplicate_execution_phase_fails(self):
+        duplicate = self.phases()
+        duplicate.insert(2, {"nodeid": self.node, "when": "call", "outcome": "passed"})
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(Path(temp), duplicate)
+            self.assertEqual(result["status"], "FAILED")
+            self.assertTrue(any("duplicate phase report" in error for error in result["errors"]))
+
+    def test_setup_failure_is_reported_as_parent_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(
+                Path(temp), self.phases(setup="failed", call=None, teardown=None),
+                case_outcome="error", errors=1, exitstatus=1,
+            )
+            self.assertEqual(result["status"], "FAILED")
+            self.assertEqual(result["parent_outcomes"][self.node], "FAILED")
+
+    def test_teardown_failure_is_not_hidden_by_passing_call(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(
+                Path(temp), self.phases(teardown="failed"), case_outcome="failed",
+                failures=1, exitstatus=1,
+            )
+            self.assertEqual(result["status"], "FAILED")
+            self.assertEqual(result["parent_outcomes"][self.node], "FAILED")
+
+    def test_approved_skip_is_accounted(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(
+                Path(temp), self.phases(setup="skipped", call=None, teardown=None),
+                case_outcome="skipped", reason="Windows-specific behavior",
+                suite_tests=1, skipped=1,
+            )
+            self.assertEqual(result["status"], "FAILED")  # all-skipped batch is not coverage
+            self.assertEqual(result["unapproved_skip_node_ids"], [])
+            self.assertIn("batch has no passed parent test nodes", result["errors"])
+
+    def test_unapproved_skip_fails_accounting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(
+                Path(temp), self.phases(setup="skipped", call=None, teardown=None),
+                case_outcome="skipped", reason="external service unavailable",
+                suite_tests=1, skipped=1,
+            )
+            self.assertEqual(result["status"], "FAILED")
+            self.assertEqual(result["unapproved_skip_node_ids"], [self.node + ": external service unavailable"])
+
+    def test_unidentified_subtest_skip_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(
+                Path(temp), self.phases(), case_outcome="passed", suite_tests=2, skipped=1,
+            )
+            self.assertEqual(result["status"], "FAILED")
+            self.assertTrue(any("skip outcomes without direct testcase identity" in error
+                                for error in result["errors"]))
+
+    def test_interrupted_execution_without_terminal_reports_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(
+                Path(temp), [], include_case=False, suite_tests=0, exitstatus=2,
+            )
+            self.assertEqual(result["status"], "FAILED")
+            self.assertIn("pytest session exit status is 2", result["errors"])
+
+    def test_real_pytest_plugin_records_subtest_parent_and_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "inspectra_ci_event_ledger.py").write_text(
+                runner.pytest_event_ledger_plugin_source(), encoding="utf-8"
+            )
+            test_file = root / "test_subtests.py"
+            test_file.write_text(
+                "import unittest\n"
+                "class SubtestExamples(unittest.TestCase):\n"
+                "    def test_successful_subtests(self):\n"
+                "        for value in (1, 2):\n"
+                "            with self.subTest(value=value):\n"
+                "                self.assertGreater(value, 0)\n"
+                "    def test_failed_subtest_is_parent_failure(self):\n"
+                "        for value in (1, 2):\n"
+                "            with self.subTest(value=value):\n"
+                "                self.assertLess(value, 2)\n",
+                encoding="utf-8",
+            )
+            junit = root / "result.xml"
+            event_path = root / "events.json"
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(root),
+                "INSPECTRA_CI_LEDGER_PATH": str(event_path),
+            }
+            result = subprocess.run(
+                [sys.executable, "-m", "pytest", "-p", "inspectra_ci_event_ledger",
+                 "--junitxml", str(junit), "-q", str(test_file)],
+                cwd=root, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            ledger = json.loads(event_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(ledger["collected_node_ids"]), 2)
+            self.assertEqual(ledger["selected_node_ids"], ledger["collected_node_ids"])
+            failed = [
+                report for report in ledger["reports"]
+                if report["when"] == "call" and report["outcome"] == "failed"
+            ]
+            self.assertEqual(len(failed), 1)
+            self.assertIn("assertLess", failed[0]["longrepr"])
+            root_xml = __import__("xml.etree.ElementTree", fromlist=["ElementTree"]).parse(junit).getroot()
+            cases = list(root_xml.iter("testcase"))
+            self.assertEqual(len(cases), 2)
+            self.assertEqual(sum(case.find("failure") is not None for case in cases), 1)
+            self.assertGreater(int(root_xml.find("testsuite").attrib["tests"]), len(cases))
+            reconciled = runner.reconcile_pytest_batch(
+                set(ledger["collected_node_ids"]), junit, event_path,
+                exit_code=result.returncode,
+            )
+            self.assertEqual(reconciled["status"], "FAILED")
+            self.assertEqual(reconciled["direct_testcases"], 2)
+            self.assertEqual(reconciled["aggregate_extra_tests"], 4)
+            self.assertEqual(reconciled["direct_failed"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

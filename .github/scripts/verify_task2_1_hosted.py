@@ -7,6 +7,7 @@ container and BuildKit builder is task-scoped and explicitly cleaned up.
 from __future__ import annotations
 
 import argparse
+import ast
 import csv
 import hashlib
 import json
@@ -35,6 +36,29 @@ RUNTIME_IMAGE = "inspectra-backend:task2-1-verification"
 TEST_IMAGE = "inspectra-backend:task2-1-verification-test"
 OWNER_LABEL = "org.inspectra.task2-1-run-id"
 SYNTHETIC_ADMIN_TOKEN = "synthetic-task2.1-admin-token-000000000001"
+RUNTIME_SCRIPT_FILES = (
+    "scripts/run_training_worker.py",
+    "scripts/build_patchcore_localization_artifacts.py",
+)
+TEST_ONLY_SCRIPT_FILES = (
+    "scripts/compute_pooled_pixel_metrics.py",
+    "scripts/evaluate_inspectra_exact_first.py",
+    "scripts/train_managed_dataset.py",
+    "scripts/validate_managed_dataset.py",
+    "scripts/import_dataset.py",
+    "scripts/manage_training_jobs.py",
+)
+EXISTING_TEST_SCRIPT_FILES = (
+    "scripts/verify_production_artifacts.py",
+    "scripts/audit_decoded_pixel_split_duplicates.py",
+    "scripts/inspect_training_restart_safety.py",
+)
+DIRECT_TEST_SCRIPT_FILES = (
+    "scripts/verify_production_artifacts.py",
+    "scripts/audit_decoded_pixel_split_duplicates.py",
+    *TEST_ONLY_SCRIPT_FILES,
+    "scripts/inspect_training_restart_safety.py",
+)
 PYTEST_OPTIONS = ["-vv", "--tb=short", "--durations=10", "--color=no", "-p", "no:cacheprovider"]
 EXCLUDED_FUTURE_GATES = {
     "backend/tests/test_real_inference_e2e.py": "real pretrained-model inference is a later artifact/runtime gate",
@@ -220,7 +244,9 @@ def terminate_process_group(process: subprocess.Popen[bytes]) -> None:
 
 def run_guarded(argv: list[str], *, name: str, log_dir: Path, guard: DiskGuard,
                 deadline: float, timeout_seconds: int, env: dict[str, str] | None = None,
-                before: Callable[[], None] | None = None, cwd: Path | None = None) -> int:
+                before: Callable[[], None] | None = None, cwd: Path | None = None,
+                expected_exit_codes: tuple[int, ...] = (0,),
+                expected_output_substrings: tuple[str, ...] = ()) -> int:
     """Stream captured output to disk without a blocking pipe read."""
     timeout = min(timeout_seconds, remaining_seconds(deadline))
     if before:
@@ -277,14 +303,45 @@ def run_guarded(argv: list[str], *, name: str, log_dir: Path, guard: DiskGuard,
                 terminate_process_group(process)
             else:
                 process.wait()
-    ledger_event(guard.evidence, name, "PASSED" if rc == 0 else "FAILED", exit_code=rc,
-                 elapsed=round(time.monotonic() - start, 2), log=log_path.name, command=argv)
+    output = log_path.read_text(encoding="utf-8", errors="replace")
+    missing_output = [item for item in expected_output_substrings if item not in output]
+    accepted = rc in expected_exit_codes and not missing_output
+    detail = (f"expected exit code in {expected_exit_codes}; contract output matched" if accepted else
+              f"expected exit code in {expected_exit_codes}; observed {rc}; missing contract output markers: {len(missing_output)}")
+    ledger_event(guard.evidence, name, "PASSED" if accepted else "FAILED", exit_code=rc,
+                 elapsed=round(time.monotonic() - start, 2), log=log_path.name, detail=detail, command=argv)
     return rc
 
 
 def docker_call(args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["docker", *args], text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, timeout=timeout)
+
+
+def _builder_not_found(result: subprocess.CompletedProcess[str]) -> bool:
+    return result.returncode != 0 and bool(re.search(r"no builder|builder .+ not found", result.stdout, re.IGNORECASE))
+
+
+def cleanup_buildx_builder(builder: str, *, attempted: bool) -> dict[str, object]:
+    """Remove only the unique task builder once and verify its final absence."""
+    if not attempted:
+        return {"status": "NOT_CREATED", "builder": builder, "remove_exit_code": None,
+                "inspect_before": "not attempted", "inspect_after": "not attempted"}
+    before = docker_call(["buildx", "inspect", builder], timeout=15)
+    if before.returncode:
+        if _builder_not_found(before):
+            return {"status": "ALREADY_ABSENT", "builder": builder, "remove_exit_code": None,
+                    "inspect_before": before.stdout, "inspect_after": before.stdout}
+        raise VerificationError(f"Could not determine task BuildKit builder state before cleanup: {before.stdout[-1000:]}")
+    removed = docker_call(["buildx", "rm", "--force", builder], timeout=60)
+    after = docker_call(["buildx", "inspect", builder], timeout=15)
+    if after.returncode == 0:
+        raise VerificationError(f"Task BuildKit builder still exists after removal (rm rc={removed.returncode}): {after.stdout[-1000:]}")
+    if not _builder_not_found(after):
+        raise VerificationError(f"Could not verify task BuildKit builder absence after cleanup: {after.stdout[-1000:]}")
+    return {"status": "REMOVED" if removed.returncode == 0 else "ABSENT_AFTER_REMOVE_ERROR",
+            "builder": builder, "remove_exit_code": removed.returncode, "remove_output": removed.stdout,
+            "inspect_before": before.stdout, "inspect_after": after.stdout}
 
 
 def owned_container(name: str, run_id: str) -> tuple[str, bool]:
@@ -437,6 +494,13 @@ def expected_test_files(repo: Path) -> list[str]:
     return sorted(found - set(EXCLUDED_FUTURE_GATES))
 
 
+def test_source_files(repo: Path) -> list[str]:
+    """Return Python tests and support modules copied into the test image."""
+    roots = (repo / "backend/tests", repo / "tests/unit")
+    return sorted({path.relative_to(repo).as_posix() for root in roots if root.is_dir()
+                   for path in root.rglob("*.py") if "__pycache__" not in path.parts})
+
+
 def batch_for(path: str) -> str:
     if path.startswith("backend/tests/"):
         name = Path(path).name
@@ -456,6 +520,212 @@ def batch_for(path: str) -> str:
     if path.startswith("tests/unit/evaluation/"): return "G_training_lifecycle_model_registry_and_evaluation"
     if path.startswith("tests/unit/production/"): return "I_selected_production_artifact_contracts"
     raise VerificationError(f"Unassigned required test module: {path}")
+
+
+def docker_copy_sources(dockerfile: str, *, test_stage: bool) -> set[str]:
+    in_test = False
+    copied: set[str] = set()
+    for raw in dockerfile.splitlines():
+        line = raw.strip()
+        if line.upper().startswith("FROM "):
+            in_test = bool(re.search(r"\s+AS\s+test\s*$", line, re.IGNORECASE))
+            continue
+        if not line.upper().startswith("COPY ") or in_test != test_stage:
+            continue
+        fields = line.split()
+        if len(fields) >= 3:
+            copied.update(item.rstrip("/") for item in fields[1:-1] if not item.startswith("--"))
+    return copied
+
+
+def copied_path(path: str, copied: set[str]) -> bool:
+    return path in copied or any(path.startswith(source + "/") for source in copied)
+
+
+def build_context_includes(path: str, ignore_rules: set[str]) -> bool:
+    if path.startswith("backend/"):
+        return "!backend/" in ignore_rules and "!backend/**" in ignore_rules
+    if path.startswith("tests/unit/"):
+        return all(rule in ignore_rules for rule in ("!tests/", "!tests/unit/", "!tests/unit/**"))
+    if path.startswith("scripts/"):
+        return "!scripts/" in ignore_rules and f"!{path}" in ignore_rules
+    return False
+
+
+def referenced_test_scripts(repo: Path, test_files: list[str]) -> dict[str, set[str]]:
+    references: dict[str, set[str]] = {}
+    available_scripts = {item.relative_to(repo).as_posix() for item in (repo / "scripts").glob("*.py")}
+    for relative in test_files:
+        source = repo / relative
+        text = source.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=relative)
+        paths: set[str] = set()
+        for node in ast.walk(tree):
+            modules: list[str] = []
+            if isinstance(node, ast.Import):
+                modules.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules.append(node.module)
+            for module in modules:
+                if module.startswith("scripts."):
+                    paths.add("scripts/" + module.removeprefix("scripts.").replace(".", "/") + ".py")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                paths.update("scripts/" + match for match in re.findall(r"(?:^|[/\\])scripts[/\\]([A-Za-z0-9_]+\.py)", node.value))
+                for candidate in available_scripts:
+                    if Path(candidate).name == node.value:
+                        paths.add(candidate)
+        references[relative] = paths
+    return references
+
+
+def audit_test_image_packaging(repo: Path, evidence: Path | None = None,
+                               observed_test_scripts: set[str] | None = None,
+                               observed_test_modules: set[str] | None = None,
+                               observed_test_support: set[str] | None = None) -> list[dict[str, str]]:
+    """Reconcile all required test modules and referenced scripts with the narrow COPY graph."""
+    test_files = expected_test_files(repo)
+    if len(test_files) != 60:
+        raise VerificationError(f"Expected 60 required test modules, found {len(test_files)}")
+    dockerfile = (repo / "deployment/Dockerfile.backend").read_text(encoding="utf-8")
+    ignore = set((repo / ".dockerignore").read_text(encoding="utf-8").splitlines())
+    runtime_copies = docker_copy_sources(dockerfile, test_stage=False)
+    test_copies = docker_copy_sources(dockerfile, test_stage=True)
+    runtime_script_sources = {path for path in runtime_copies if path.startswith("scripts/")}
+    if runtime_script_sources != set(RUNTIME_SCRIPT_FILES):
+        raise VerificationError(f"Runtime script boundary changed unexpectedly: {sorted(runtime_script_sources)}")
+    runtime_scripts = {path for path in RUNTIME_SCRIPT_FILES if copied_path(path, runtime_copies)}
+    test_script_refs = referenced_test_scripts(repo, test_files)
+    referenced = set().union(*test_script_refs.values()) if test_script_refs else set()
+    allowed_scripts = set(RUNTIME_SCRIPT_FILES) | set(EXISTING_TEST_SCRIPT_FILES) | set(TEST_ONLY_SCRIPT_FILES)
+    unknown = referenced - allowed_scripts
+    if unknown:
+        raise VerificationError(f"Required tests reference unreviewed script resources: {sorted(unknown)}")
+    for relative in test_files:
+        if not (repo / relative).is_file():
+            raise VerificationError(f"Required test module missing from source: {relative}")
+        target = "backend/tests" if relative.startswith("backend/tests/") else "tests/unit"
+        if not copied_path(relative, test_copies) or not copied_path(target, test_copies):
+            raise VerificationError(f"Test module is not copied to the test image: {relative}")
+    rows: list[dict[str, str]] = []
+    for relative in test_files:
+        scripts = sorted(test_script_refs[relative])
+        static_status = "PASS" if build_context_includes(relative, ignore) and copied_path(relative, test_copies) and all(path in test_copies or copied_path(path, runtime_copies) for path in scripts) and all(build_context_includes(path, ignore) for path in scripts if path not in runtime_scripts) else "MISSING"
+        observed_status = ("UNVERIFIED" if observed_test_modules is None else
+                           "PASS" if relative in observed_test_modules else "MISSING")
+        rows.append({
+            "test_module": relative, "batch": batch_for(relative),
+            "required_internal_module_or_resource": ";".join(scripts) if scripts else "runtime project packages under backend/, src/mvtec_system/, model/inference/",
+            "authoritative_source_path": relative,
+            "docker_build_context": "PASS" if build_context_includes(relative, ignore) and all(build_context_includes(path, ignore) and (repo / path).is_file() for path in scripts) else "MISSING",
+            "test_image_copy_rule": "PASS",
+            "runtime_image_inclusion_required": "YES" if any(path in runtime_scripts for path in scripts) else "NO; test source is added only in test stage",
+            "runtime_image_observed": "PASS" if any(path in runtime_scripts for path in scripts) else "NOT REQUIRED; test-only helpers are excluded",
+            "test_image_observed": "PASS" if observed_test_modules is not None and relative in observed_test_modules else ("COLLECTION NOT RUN" if observed_test_modules is None else "NOT COLLECTED/FAILED"),
+            "validation_method": "static AST/source and Docker COPY/.dockerignore audit; hosted image probe" if observed_test_scripts is not None else "static AST/source and Docker COPY/.dockerignore audit; hosted probe pending",
+            "static_status": static_status,
+            "status": "MISSING" if "MISSING" in {static_status, observed_status} else observed_status,
+            "corrective_action": "none" if static_status == "PASS" else "add exact test-only COPY and .dockerignore allowlist entry",
+        })
+    for relative in sorted(set(test_source_files(repo)) - set(test_files)):
+        static_status = "PASS" if build_context_includes(relative, ignore) and copied_path(relative, test_copies) else "MISSING"
+        observed_status = ("UNVERIFIED" if observed_test_support is None else
+                           "PASS" if relative in observed_test_support else "MISSING")
+        rows.append({
+            "test_module": relative, "batch": "shared test support",
+            "required_internal_module_or_resource": "pytest package/helper source copied with the test roots",
+            "authoritative_source_path": relative,
+            "docker_build_context": "PASS" if build_context_includes(relative, ignore) else "MISSING",
+            "test_image_copy_rule": "PASS" if copied_path(relative, test_copies) else "MISSING",
+            "runtime_image_inclusion_required": "NO; test support only",
+            "runtime_image_observed": "EXCLUDED",
+            "test_image_observed": observed_status,
+            "validation_method": "test-root COPY/.dockerignore audit plus hosted image file probe",
+            "static_status": static_status,
+            "status": "MISSING" if "MISSING" in {static_status, observed_status} else observed_status,
+            "corrective_action": "none" if static_status == "PASS" else "add source to narrow test-stage COPY/context allowlist",
+        })
+    for relative in sorted(referenced):
+        static_status = "PASS" if (repo / relative).is_file() and build_context_includes(relative, ignore) and (relative in runtime_scripts or copied_path(relative, test_copies)) else "MISSING"
+        observed_status = ("UNVERIFIED" if observed_test_scripts is None else
+                           "PASS" if relative in observed_test_scripts else "MISSING")
+        rows.append({
+            "test_module": ";".join(sorted(module for module, paths in test_script_refs.items() if relative in paths)),
+            "batch": ";".join(sorted({batch_for(module) for module, paths in test_script_refs.items() if relative in paths})),
+            "required_internal_module_or_resource": relative,
+            "authoritative_source_path": relative,
+            "docker_build_context": "PASS" if (repo / relative).is_file() and build_context_includes(relative, ignore) else "MISSING",
+            "test_image_copy_rule": "PASS" if copied_path(relative, test_copies) or copied_path(relative, runtime_copies) else "MISSING",
+            "runtime_image_inclusion_required": "YES" if relative in runtime_scripts else "NO; test-only helper",
+            "runtime_image_observed": "PASS" if relative in runtime_scripts else "EXCLUDED",
+            "test_image_observed": "PASS" if observed_test_scripts is not None and relative in observed_test_scripts else ("NOT RUN" if observed_test_scripts is None else "FAIL"),
+            "validation_method": "AST import/path reference plus exact Dockerfile COPY and .dockerignore rule",
+            "static_status": static_status,
+            "status": "MISSING" if "MISSING" in {static_status, observed_status} else observed_status,
+            "corrective_action": "none" if static_status == "PASS" else "add exact test-only COPY and .dockerignore allowlist entry",
+        })
+    if evidence is not None:
+        destination = evidence / "test_image_packaging_inventory.csv"
+        with destination.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    if any(row["status"] == "MISSING" for row in rows):
+        raise VerificationError("Test image packaging inventory contains missing requirements")
+    return rows
+
+
+def test_image_packaging_probe_code(repo: Path, script_paths: set[str], source_files: list[str]) -> str:
+    expected_files = sorted(script_paths | set(source_files))
+    expected_hashes = {relative: hashlib.sha256((repo / relative).read_bytes()).hexdigest()
+                       for relative in expected_files}
+    expected = json.dumps(expected_hashes, sort_keys=True, separators=(",", ":"))
+    return (
+        "import hashlib,json,pathlib; root=pathlib.Path('/app'); "
+        f"expected=json.loads({json.dumps(expected)}); "
+        "missing=[p for p in expected if not (root/p).is_file()]; assert not missing,missing; "
+        "actual={p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in expected}; "
+        "mismatch=[p for p in expected if expected[p]!=actual[p]]; assert not mismatch,mismatch; "
+        "digest=hashlib.sha256(json.dumps(actual,sort_keys=True,separators=(',',':')).encode()).hexdigest(); "
+        "print('TEST_IMAGE_PACKAGING='+json.dumps({'files':len(actual),'inventory_sha256':digest},sort_keys=True))"
+    )
+
+
+def verify_test_image_packaging(test_image: str, repo: Path, run_id: str, logs: Path,
+                                guard: DiskGuard, deadline: float,
+                                containers: set[str]) -> tuple[set[str], set[str], set[str], str]:
+    """Check the actual test image contains every required test module and referenced script."""
+    files = test_source_files(repo)
+    required_tests = expected_test_files(repo)
+    references = referenced_test_scripts(repo, files)
+    script_paths = set().union(*references.values()) if references else set()
+    # Runtime scripts are inherited into the test stage and remain part of its source contract.
+    script_paths.update(path for path in RUNTIME_SCRIPT_FILES if (repo / path).is_file())
+    container = f"inspectra-{run_id[:8]}-test-packaging"[:63]
+    containers.add(container)
+    command = ["docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
+               "--network", "none", "--entrypoint", "python", test_image, "-c",
+               test_image_packaging_probe_code(repo, script_paths, files)]
+    try:
+        rc = run_guarded(command, name="test_image_packaging", log_dir=logs, guard=guard,
+                         deadline=deadline, timeout_seconds=300,
+                         before=lambda: guard.before_substantial("test image packaging probe"),
+                         expected_output_substrings=("TEST_IMAGE_PACKAGING=",))
+        log = (logs / "test_image_packaging.log").read_text(encoding="utf-8", errors="replace")
+        if rc:
+            raise VerificationError("Test image is missing required source modules; see packaging probe log")
+        marker = next((line.partition("=")[2] for line in log.splitlines()
+                       if line.startswith("TEST_IMAGE_PACKAGING=")), None)
+        if marker is None:
+            raise VerificationError("Test image packaging probe did not return its structured inventory")
+        observed = json.loads(marker)
+        expected_hashes = {relative: hashlib.sha256((repo / relative).read_bytes()).hexdigest()
+                           for relative in sorted(script_paths | set(files))}
+        expected_digest = hashlib.sha256(json.dumps(expected_hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if observed != {"files": len(expected_hashes), "inventory_sha256": expected_digest}:
+            raise VerificationError("Test image file hashes differ from the source/build-context contract")
+        return set(script_paths), set(files), set(required_tests), expected_digest
+    finally:
+        cleanup_container(container, run_id)
 
 
 def write_coverage_inventory(repo: Path, evidence: Path) -> tuple[list[tuple[str, list[str]]], set[str]]:
@@ -566,27 +836,31 @@ def verify_runtime(runtime: str, run_id: str, logs: Path, guard: DiskGuard, dead
     cfg_without_token = docker_environment_args(without_token)
     cfg_bad_cors = docker_environment_args(bad_cors)
     commands = [
-        ("runtime_version_imports", [], ["--version"], False),
-        ("runtime_python_ai_imports", cfg, ["-c", "import sys,torch,torchvision,numpy,sklearn,cv2,fastapi,uvicorn,pymongo,jwt,cryptography; from torchvision.ops import nms; assert sys.version_info[:3]==(3,13,15); assert torch.__version__=='2.14.0+cpu'; assert torchvision.__version__=='0.29.0+cpu'; assert not torch.cuda.is_available(); assert nms(torch.tensor([[0.,0.,1.,1.],[0.,0.,1.,1.]]),torch.tensor([.9,.8]),.5).tolist()==[0]; import backend.main,model.inference,mvtec_system.training_worker,mvtec_system.training_orchestrator; print('imports and CPU NMS passed')"], False),
-        ("runtime_pip_check", [], ["-m", "pip", "check"], False),
-        ("runtime_uid_writable_paths", [], ["-c", "import os,pathlib; assert os.getuid()==10001; paths=['/var/lib/inspectra/predictions','/var/lib/inspectra/management','/var/cache/inspectra/dinov2','/var/tmp/inspectra']; [(lambda p:(p.mkdir(parents=True,exist_ok=True),(p/'.ci-write-check').write_text('ok'),(p/'.ci-write-check').unlink()))(pathlib.Path(x)) for x in paths]; print('uid and writable paths passed')"], False),
-        ("runtime_configuration_positive", cfg, ["-c", protected_cloud_configuration_probe_code()], False),
-        ("runtime_configuration_negative_missing_token", cfg_without_token, ["-c", "from backend.config import build_settings; build_settings()"], True),
-        ("runtime_configuration_negative_bad_cors", cfg_bad_cors, ["-c", "from backend.config import build_settings; build_settings()"], True),
+        ("runtime_version_imports", [], ["--version"], False, None),
+        ("runtime_python_ai_imports", cfg, ["-c", "import sys,torch,torchvision,numpy,sklearn,cv2,fastapi,uvicorn,pymongo,jwt,cryptography; from torchvision.ops import nms; assert sys.version_info[:3]==(3,13,15); assert torch.__version__=='2.14.0+cpu'; assert torchvision.__version__=='0.29.0+cpu'; assert not torch.cuda.is_available(); assert nms(torch.tensor([[0.,0.,1.,1.],[0.,0.,1.,1.]]),torch.tensor([.9,.8]),.5).tolist()==[0]; import backend.main,model.inference,mvtec_system.training_worker,mvtec_system.training_orchestrator; print('imports and CPU NMS passed')"], False, None),
+        ("runtime_pip_check", [], ["-m", "pip", "check"], False, None),
+        ("runtime_uid_writable_paths", [], ["-c", "import os,pathlib; assert os.getuid()==10001; paths=['/var/lib/inspectra/predictions','/var/lib/inspectra/management','/var/cache/inspectra/dinov2','/var/tmp/inspectra']; [(lambda p:(p.mkdir(parents=True,exist_ok=True),(p/'.ci-write-check').write_text('ok'),(p/'.ci-write-check').unlink()))(pathlib.Path(x)) for x in paths]; print('uid and writable paths passed')"], False, None),
+        ("runtime_configuration_positive", cfg, ["-c", protected_cloud_configuration_probe_code()], False, None),
+        ("runtime_configuration_negative_missing_token", cfg_without_token, ["-c", "from backend.config import build_settings; build_settings()"], True,
+         "ConfigurationError: Enabled training management requires INSPECTRA_ADMIN_TOKEN."),
+        ("runtime_configuration_negative_bad_cors", cfg_bad_cors, ["-c", "from backend.config import build_settings; build_settings()"], True,
+         "ConfigurationError: protected_cloud requires CORS_ORIGINS to exactly match INSPECTRA_ALLOWED_BROWSER_ORIGINS."),
     ]
     results = []
-    for name, docker_options, python_args, expect_failure in commands:
+    for name, docker_options, python_args, expect_failure, expected_error in commands:
         container = f"inspectra-{run_id[:8]}-{name}"[:63]
         containers.add(container)
         cmd = ["docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}", "--network", "none",
                *docker_options, "--entrypoint", "python", RUNTIME_IMAGE, *python_args]
         rc = run_guarded(cmd, name=name, log_dir=logs, guard=guard, deadline=deadline, timeout_seconds=300,
-                         before=lambda: guard.before_substantial(name))
+                         before=lambda: guard.before_substantial(name),
+                         expected_exit_codes=(1,) if expect_failure else (0,),
+                         expected_output_substrings=(expected_error,) if expected_error else ())
         record_container_metrics(container, logs.parent)
         cleanup_container(container, run_id)
         log = (logs / f"{name}.log").read_text(encoding="utf-8", errors="replace")
         if expect_failure:
-            if rc == 0 or SYNTHETIC_ADMIN_TOKEN in log:
+            if rc != 1 or expected_error not in log or SYNTHETIC_ADMIN_TOKEN in log:
                 raise VerificationError(f"Protected-cloud fail-closed check failed: {name}")
         elif rc != 0:
             raise VerificationError(f"Runtime verification failed: {name}")
@@ -608,7 +882,7 @@ def main() -> int:
         "image_metadata_and_worker_check", "runtime_version_imports", "runtime_python_ai_imports",
         "runtime_pip_check", "runtime_uid_writable_paths", "runtime_configuration_positive",
         "runtime_configuration_negative_missing_token", "runtime_configuration_negative_bad_cors",
-        "runtime_image_content_security"]
+        "runtime_image_content_security", "test_image_packaging", "buildkit_cleanup"]
     batch_names = ["A_backend_configuration_and_security", "B_request_limits_and_image_safety",
         "C_detection_history_and_resource_apis", "D_portable_filesystem_and_publication",
         "E_dataset_import_and_validation", "F_training_worker_and_process_supervision",
@@ -628,6 +902,7 @@ def main() -> int:
     error = None
     containers: set[str] = set()
     builder = f"inspectra-task2-1-{run_id[:12]}"
+    builder_attempted = False
     test_root = Path(os.getenv("RUNNER_TEMP", "/tmp")) / f"inspectra-task2-1-fixtures-{run_id[:8]}"
     context: Path | None = None
     def controlled_signal(signum: int, _frame: object) -> None:
@@ -645,6 +920,7 @@ def main() -> int:
         repo = Path.cwd()
         verify_locks(repo, evidence)
         ledger_event(evidence, "lock_hash_verification", "PASSED", log="lock_hashes.json")
+        audit_test_image_packaging(repo, evidence)
         identity_files = [".dockerignore", "deployment/Dockerfile.backend", *EXPECTED_LOCKS,
             "deployment/requirements.backend.in", "deployment/requirements.backend-test.in", "backend/security/access.py",
             ".github/workflows/verify-task2-1.yml", ".github/scripts/verify_task2_1_hosted.py",
@@ -664,7 +940,7 @@ def main() -> int:
         allowed_files = {".dockerignore", "backend/__init__.py", "backend/config.py", "backend/dependencies.py", "backend/main.py",
             "deployment/Dockerfile.backend", *EXPECTED_LOCKS, "deployment/requirements.backend.in", "deployment/requirements.backend-test.in",
             "scripts/run_training_worker.py", "scripts/build_patchcore_localization_artifacts.py",
-            "scripts/verify_production_artifacts.py", "scripts/audit_decoded_pixel_split_duplicates.py", "scripts/inspect_training_restart_safety.py"}
+            *EXISTING_TEST_SCRIPT_FILES, *TEST_ONLY_SCRIPT_FILES}
         source_files = set(allowed_files)
         # Add only source and test material explicitly copied by the Dockerfile.
         for rel in [*allow_dirs, "backend/tests", "tests/unit"]:
@@ -690,10 +966,16 @@ def main() -> int:
         (evidence / "build_context_summary.json").write_text(json.dumps({"file_count": len(manifest), "bytes": sum(x[1] for x in manifest),
             "sha256": hashlib.sha256("".join(f"{p}:{h}\n" for p,_,h in manifest).encode()).hexdigest()}, indent=2), encoding="utf-8")
 
+        existing_builder = docker_call(["buildx", "inspect", builder], timeout=15)
+        (evidence / "buildx_builder_preflight.txt").write_text(existing_builder.stdout, encoding="utf-8")
+        if existing_builder.returncode == 0:
+            raise VerificationError("Unique task BuildKit builder name already exists; refusing to remove a pre-existing builder")
+        if not _builder_not_found(existing_builder):
+            raise VerificationError(f"Could not verify unique task BuildKit builder absence: {existing_builder.stdout[-1000:]}")
+        builder_attempted = True
         create = docker_call(["buildx", "create", "--name", builder, "--driver", "docker-container", "--use"], timeout=60)
         (evidence / "buildx_builder_create.txt").write_text(create.stdout, encoding="utf-8")
         if create.returncode: raise VerificationError("Could not create task-scoped BuildKit builder")
-        builder_created = True
         for name, tag, target in [("build_runtime", RUNTIME_IMAGE, "runtime"), ("build_test", TEST_IMAGE, "test")]:
             guard.before_substantial(name, reserve_bytes=4 * 1024**3 if name == "build_runtime" else 2 * 1024**3)
             command = ["docker", "buildx", "build", "--builder", builder, "--progress=plain", "--platform", "linux/amd64",
@@ -702,9 +984,6 @@ def main() -> int:
                              timeout_seconds=5400, cwd=context)
             results.append({"name": name, "exit_code": rc, "status": "PASSED" if rc == 0 else "FAILED"})
             if rc: raise VerificationError(f"Image build failed: {name}")
-        removed = docker_call(["buildx", "rm", "--force", builder], timeout=60)
-        if removed.returncode: raise VerificationError("Could not remove task-owned BuildKit builder")
-
         inspect = subprocess.run(["docker", "image", "inspect", RUNTIME_IMAGE, TEST_IMAGE], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
         (evidence / "image_metadata.txt").write_text(inspect.stdout, encoding="utf-8")
         if inspect.returncode: raise VerificationError("Could not inspect built image metadata")
@@ -729,6 +1008,22 @@ def main() -> int:
         if rc: raise VerificationError("Runtime image content/package security scan failed")
         results.append({"name": "runtime_image_content_security", "exit_code": 0, "status": "PASSED"})
 
+        observed_test_scripts, observed_test_support, _, image_inventory_digest = verify_test_image_packaging(
+            TEST_IMAGE, repo, run_id, logs, guard, deadline, containers)
+        rows = audit_test_image_packaging(repo, evidence, observed_test_scripts=observed_test_scripts,
+                                          observed_test_support=observed_test_support)
+        (evidence / "test_image_packaging_observed.json").write_text(json.dumps({
+            "test_image": TEST_IMAGE,
+            "test_image_script_count": len(observed_test_scripts),
+            "test_image_required_test_module_count": len(expected_test_files(repo)),
+            "test_image_all_test_source_count": len(observed_test_support),
+            "test_image_source_inventory_sha256": image_inventory_digest,
+            "runtime_image_script_boundary": sorted(RUNTIME_SCRIPT_FILES),
+            "test_only_scripts_excluded_from_runtime_verified": True,
+            "static_requirement_count": len(rows),
+            "status": "PASSED"}, indent=2), encoding="utf-8")
+        results.append({"name": "test_image_packaging", "exit_code": 0, "status": "PASSED"})
+
         batches, reference_paths = write_coverage_inventory(repo, evidence)
         test_root.mkdir(mode=0o700)
         test_root.chmod(0o700)
@@ -748,6 +1043,9 @@ def main() -> int:
             raise VerificationError(f"Collected node file coverage mismatch: missing={sorted(reference_paths-node_files)} extra={sorted(node_files-reference_paths)}")
         if len(collected) != sum(len(nodes) for nodes in batch_nodes.values()):
             raise VerificationError("Overlapping pytest node IDs occur between regression batches")
+        audit_test_image_packaging(repo, evidence, observed_test_scripts=observed_test_scripts,
+                                   observed_test_modules=node_files,
+                                   observed_test_support=observed_test_support)
         (evidence / "collected_node_ids.txt").write_text("\n".join(sorted(coverage_nodes)) + "\n", encoding="utf-8")
         all_batch_paths = [p for _, ps in batches for p in ps]
         if len(all_batch_paths) != len(set(all_batch_paths)) or set(all_batch_paths) != set(reference_paths):
@@ -798,16 +1096,26 @@ def main() -> int:
                 (evidence / f"container_cleanup_{container}.txt").write_text(str(cleanup_exc), encoding="utf-8")
                 status = "FAILED"
         try:
-            # buildx rm is scoped by the unique builder name. Never prune shared cache.
-            if locals().get("builder_created", False):
-                removed = docker_call(["buildx", "rm", "--force", builder], timeout=60)
-                (evidence / "buildkit_cleanup.txt").write_text(removed.stdout, encoding="utf-8")
-                remains = docker_call(["buildx", "inspect", builder], timeout=15)
-                if remains.returncode == 0:
-                    status = "FAILED"
-                    (evidence / "buildkit_cleanup_verification.txt").write_text("task builder still exists\n" + remains.stdout, encoding="utf-8")
+            # One task-scoped cleanup attempt, including partial builder initialization.
+            cleanup = cleanup_buildx_builder(builder, attempted=builder_attempted)
+            (evidence / "buildkit_cleanup.json").write_text(json.dumps(cleanup, indent=2), encoding="utf-8")
+            (evidence / "buildkit_cleanup.txt").write_text(
+                f"{cleanup['status']}; builder absent verified by inspect-after: {cleanup['inspect_after']}\n",
+                encoding="utf-8")
+            results.append({"name": "buildkit_cleanup", "status": "PASSED",
+                            "detail": str(cleanup["status"]), "exit_code": cleanup["remove_exit_code"]})
+            if cleanup["status"] == "ABSENT_AFTER_REMOVE_ERROR":
+                # The resource is verified absent; retain the nonzero rm code for audit.
+                ledger_event(evidence, "buildkit_cleanup", "PASSED", exit_code=cleanup["remove_exit_code"],
+                             log="buildkit_cleanup.json", detail="remove returned nonzero, but post-inspect verified absence")
+            else:
+                ledger_event(evidence, "buildkit_cleanup", "PASSED", exit_code=cleanup["remove_exit_code"] or "",
+                             log="buildkit_cleanup.json", detail=str(cleanup["status"]))
         except Exception as cleanup_exc:
             (evidence / "buildkit_cleanup_exception.txt").write_text(str(cleanup_exc), encoding="utf-8")
+            ledger_event(evidence, "buildkit_cleanup", "FAILED", log="buildkit_cleanup_exception.txt",
+                         detail=f"{type(cleanup_exc).__name__}: {cleanup_exc}")
+            status = "FAILED"
         try:
             if test_root.exists():
                 # It is host-owned even if batch cleanup failed; validate the exact known root first.
@@ -843,6 +1151,8 @@ def main() -> int:
                 "initial_free_bytes": getattr(guard, "initial", None), "minimum_free_bytes": getattr(guard, "minimum", None),
                 "final_free_bytes": final_free, "commands": results, "skip_policy": SKIP_POLICY}
             (evidence / "verification_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            ledger_event(evidence, "finalization", status, elapsed=summary["elapsed_seconds"],
+                         log="verification_summary.json", detail=error or "summary and operation evidence finalized")
         except Exception as final_exc:
             # The job remains non-passing if evidence cannot be finalized.
             print(f"EVIDENCE FINALIZATION ERROR: {final_exc}", file=sys.stderr, flush=True)

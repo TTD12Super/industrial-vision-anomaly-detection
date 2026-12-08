@@ -152,6 +152,43 @@ class BudgetAndCoverageTests(unittest.TestCase):
             self.assertEqual(set(assigned), required)
             self.assertEqual(len(assigned), len(set(assigned)))
 
+    def test_test_image_packaging_audit_covers_all_modules_and_direct_script_references(self):
+        repo = Path.cwd()
+        files = runner.expected_test_files(repo)
+        self.assertEqual(len(files), 60)
+        references = runner.referenced_test_scripts(repo, files)
+        found = set().union(*references.values())
+        self.assertEqual(found, set(runner.DIRECT_TEST_SCRIPT_FILES))
+        rows = runner.audit_test_image_packaging(repo)
+        module_rows = [row for row in rows if row["authoritative_source_path"].startswith(("backend/tests/", "tests/unit/"))
+                       and row["batch"] != "shared test support"]
+        script_rows = [row for row in rows if row["authoritative_source_path"].startswith("scripts/")]
+        self.assertEqual(len(module_rows), 60)
+        self.assertEqual({row["authoritative_source_path"] for row in script_rows}, found)
+        self.assertTrue(all(row["static_status"] == "PASS" for row in rows))
+        self.assertTrue(all(row["status"] == "UNVERIFIED" for row in rows))
+        dockerfile = (repo / "deployment/Dockerfile.backend").read_text(encoding="utf-8")
+        runtime = runner.docker_copy_sources(dockerfile, test_stage=False)
+        test = runner.docker_copy_sources(dockerfile, test_stage=True)
+        self.assertEqual({path for path in runtime if path.startswith("scripts/")}, set(runner.RUNTIME_SCRIPT_FILES))
+        self.assertTrue(all(runner.copied_path(path, test) or runner.copied_path(path, runtime) for path in found))
+        ignore = set((repo / ".dockerignore").read_text(encoding="utf-8").splitlines())
+        self.assertTrue(all(runner.build_context_includes(path, ignore) for path in found))
+        code = runner.test_image_packaging_probe_code(repo, found | set(runner.RUNTIME_SCRIPT_FILES), runner.test_source_files(repo))
+        ast.parse(code)
+        self.assertIn("inventory_sha256", code)
+
+    def test_test_image_packaging_audit_reports_actual_module_and_script_observations(self):
+        repo = Path.cwd()
+        files = runner.expected_test_files(repo)
+        refs = runner.referenced_test_scripts(repo, files)
+        scripts = set().union(*refs.values())
+        support = set(runner.test_source_files(repo)) - set(files)
+        rows = runner.audit_test_image_packaging(repo, observed_test_scripts=scripts,
+                                                 observed_test_modules=set(files), observed_test_support=support)
+        self.assertTrue(all(row["status"] == "PASS" for row in rows))
+        self.assertTrue(all(row["test_image_observed"] == "PASS" for row in rows))
+
 
 class ReportAndFixtureTests(unittest.TestCase):
     def test_operation_ledger_command_redacts_credential_values(self):
@@ -218,6 +255,66 @@ class ProcessAndContainerTests(unittest.TestCase):
                                     guard=fake_guard, deadline=runner.time.monotonic() + 400, timeout_seconds=10)
             self.assertEqual(rc, 0)
             self.assertIn("synthetic pass", (logs / "pass.log").read_text(encoding="utf-8"))
+
+    def test_guarded_expected_negative_exit_is_passed_with_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            evidence = Path(temp)
+            logs = evidence / "logs"
+            logs.mkdir()
+            (evidence / "operation_ledger.csv").write_text("operation,status,exit_code,elapsed_seconds,log,command,detail\n", encoding="utf-8")
+            fake_guard = mock.Mock()
+            fake_guard.evidence = evidence
+            fake_guard.sample.return_value = 20 * 1024**3
+            rc = runner.run_guarded([sys.executable, "-c", "import sys; print('ConfigurationError: rejected',file=sys.stderr); sys.exit(3)"],
+                                    name="negative", log_dir=logs, guard=fake_guard,
+                                    deadline=runner.time.monotonic() + 400, timeout_seconds=10,
+                                    expected_exit_codes=(3,), expected_output_substrings=("ConfigurationError: rejected",))
+            self.assertEqual(rc, 3)
+            self.assertIn("ConfigurationError: rejected", (logs / "negative.log").read_text(encoding="utf-8"))
+            with (evidence / "operation_ledger.csv").open(encoding="utf-8", newline="") as stream:
+                ledger = list(__import__("csv").DictReader(stream))
+            final = ledger[-1]
+            self.assertEqual((final["status"], final["exit_code"]), ("PASSED", "3"))
+            self.assertTrue(float(final["elapsed_seconds"]) >= 0)
+
+    def test_guarded_unexpected_exit_and_missing_negative_marker_fail(self):
+        for code in (0, 3):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as temp:
+                evidence = Path(temp)
+                logs = evidence / "logs"
+                logs.mkdir()
+                (evidence / "operation_ledger.csv").write_text("operation,status,exit_code,elapsed_seconds,log,command,detail\n", encoding="utf-8")
+                fake_guard = mock.Mock()
+                fake_guard.evidence = evidence
+                fake_guard.sample.return_value = 20 * 1024**3
+                command = [sys.executable, "-c", f"import sys; print('wrong error'); sys.exit({code})"]
+                runner.run_guarded(command, name="negative", log_dir=logs, guard=fake_guard,
+                                   deadline=runner.time.monotonic() + 400, timeout_seconds=10,
+                                   expected_exit_codes=(3,), expected_output_substrings=("expected error",))
+                with (evidence / "operation_ledger.csv").open(encoding="utf-8", newline="") as stream:
+                    ledger = list(__import__("csv").DictReader(stream))
+                self.assertEqual(ledger[-1]["status"], "FAILED")
+
+    def test_buildkit_cleanup_removes_unique_builder_once_and_verifies_absence(self):
+        absent = runner.subprocess.CompletedProcess([], 1, "Error: no builder inspectra-task\n")
+        exists = runner.subprocess.CompletedProcess([], 0, "Name: inspectra-task\n")
+        removed = runner.subprocess.CompletedProcess([], 0, "inspectra-task\n")
+        with mock.patch.object(runner, "docker_call", side_effect=[exists, removed, absent]) as call:
+            result = runner.cleanup_buildx_builder("inspectra-task", attempted=True)
+        self.assertEqual(result["status"], "REMOVED")
+        self.assertEqual(sum(args.args[0][0:2] == ["buildx", "rm"] for args in call.call_args_list), 1)
+        self.assertEqual(call.call_count, 3)
+
+    def test_buildkit_cleanup_absent_is_idempotent_but_unknown_state_fails_closed(self):
+        absent = runner.subprocess.CompletedProcess([], 1, "Error: no builder inspectra-task\n")
+        with mock.patch.object(runner, "docker_call", return_value=absent) as call:
+            result = runner.cleanup_buildx_builder("inspectra-task", attempted=True)
+        self.assertEqual(result["status"], "ALREADY_ABSENT")
+        self.assertEqual(call.call_count, 1)
+        unknown = runner.subprocess.CompletedProcess([], 1, "Docker daemon unavailable\n")
+        with mock.patch.object(runner, "docker_call", return_value=unknown):
+            with self.assertRaisesRegex(runner.VerificationError, "Could not determine"):
+                runner.cleanup_buildx_builder("inspectra-task", attempted=True)
 
     def test_guarded_timeout_terminates_and_reaps_process(self):
         with tempfile.TemporaryDirectory() as temp:

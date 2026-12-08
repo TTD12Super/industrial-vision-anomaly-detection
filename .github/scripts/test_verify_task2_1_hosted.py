@@ -155,8 +155,9 @@ class BudgetAndCoverageTests(unittest.TestCase):
     def test_test_image_packaging_audit_covers_all_modules_and_direct_script_references(self):
         repo = Path.cwd()
         files = runner.expected_test_files(repo)
+        sources = runner.test_source_files(repo)
         self.assertEqual(len(files), 60)
-        references = runner.referenced_test_scripts(repo, files)
+        references = runner.referenced_test_scripts(repo, sources)
         found = set().union(*references.values())
         self.assertEqual(found, set(runner.DIRECT_TEST_SCRIPT_FILES))
         rows = runner.audit_test_image_packaging(repo)
@@ -174,14 +175,14 @@ class BudgetAndCoverageTests(unittest.TestCase):
         self.assertTrue(all(runner.copied_path(path, test) or runner.copied_path(path, runtime) for path in found))
         ignore = set((repo / ".dockerignore").read_text(encoding="utf-8").splitlines())
         self.assertTrue(all(runner.build_context_includes(path, ignore) for path in found))
-        code = runner.test_image_packaging_probe_code(repo, found | set(runner.RUNTIME_SCRIPT_FILES), runner.test_source_files(repo))
+        code = runner.test_image_packaging_probe_code(repo, found | set(runner.RUNTIME_SCRIPT_FILES), sources)
         ast.parse(code)
         self.assertIn("inventory_sha256", code)
 
     def test_test_image_packaging_audit_reports_actual_module_and_script_observations(self):
         repo = Path.cwd()
         files = runner.expected_test_files(repo)
-        refs = runner.referenced_test_scripts(repo, files)
+        refs = runner.referenced_test_scripts(repo, runner.test_source_files(repo))
         scripts = set().union(*refs.values())
         support = set(runner.test_source_files(repo)) - set(files)
         rows = runner.audit_test_image_packaging(repo, observed_test_scripts=scripts,

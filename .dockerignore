@@ -16,6 +16,7 @@
 !scripts/verify_production_artifacts.py
 !scripts/audit_decoded_pixel_split_duplicates.py
 !scripts/inspect_training_restart_safety.py
+!scripts/benchmark_anomalyclip_relation.py
 !scripts/compute_pooled_pixel_metrics.py
 !scripts/evaluate_inspectra_exact_first.py
 !scripts/train_managed_dataset.py

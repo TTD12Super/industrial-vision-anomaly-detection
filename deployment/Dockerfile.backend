@@ -72,7 +72,7 @@ RUN python -m pip install --no-cache-dir --require-hashes -r /tmp/requirements.b
     && python -m pip check
 COPY backend/tests/ /app/backend/tests/
 COPY tests/unit/ /app/tests/unit/
-COPY scripts/verify_production_artifacts.py scripts/audit_decoded_pixel_split_duplicates.py scripts/inspect_training_restart_safety.py scripts/compute_pooled_pixel_metrics.py scripts/evaluate_inspectra_exact_first.py scripts/train_managed_dataset.py scripts/validate_managed_dataset.py scripts/import_dataset.py scripts/manage_training_jobs.py /app/scripts/
+COPY scripts/verify_production_artifacts.py scripts/audit_decoded_pixel_split_duplicates.py scripts/inspect_training_restart_safety.py scripts/benchmark_anomalyclip_relation.py scripts/compute_pooled_pixel_metrics.py scripts/evaluate_inspectra_exact_first.py scripts/train_managed_dataset.py scripts/validate_managed_dataset.py scripts/import_dataset.py scripts/manage_training_jobs.py /app/scripts/
 ENV INSPECTRA_DEPLOYMENT_MODE=trusted_local \
     INSPECTRA_ADMIN_ACCESS_MODE=local \
     INSPECTRA_TRAINING_MANAGEMENT_ENABLED=false \

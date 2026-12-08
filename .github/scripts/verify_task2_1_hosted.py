@@ -41,6 +41,7 @@ RUNTIME_SCRIPT_FILES = (
     "scripts/build_patchcore_localization_artifacts.py",
 )
 TEST_ONLY_SCRIPT_FILES = (
+    "scripts/benchmark_anomalyclip_relation.py",
     "scripts/compute_pooled_pixel_metrics.py",
     "scripts/evaluate_inspectra_exact_first.py",
     "scripts/train_managed_dataset.py",
@@ -54,6 +55,7 @@ EXISTING_TEST_SCRIPT_FILES = (
     "scripts/inspect_training_restart_safety.py",
 )
 DIRECT_TEST_SCRIPT_FILES = (
+    "scripts/build_patchcore_localization_artifacts.py",
     "scripts/verify_production_artifacts.py",
     "scripts/audit_decoded_pixel_split_duplicates.py",
     *TEST_ONLY_SCRIPT_FILES,
@@ -595,7 +597,8 @@ def audit_test_image_packaging(repo: Path, evidence: Path | None = None,
         raise VerificationError(f"Runtime script boundary changed unexpectedly: {sorted(runtime_script_sources)}")
     runtime_scripts = {path for path in RUNTIME_SCRIPT_FILES if copied_path(path, runtime_copies)}
     test_script_refs = referenced_test_scripts(repo, test_files)
-    referenced = set().union(*test_script_refs.values()) if test_script_refs else set()
+    all_source_refs = referenced_test_scripts(repo, test_source_files(repo))
+    referenced = set().union(*all_source_refs.values()) if all_source_refs else set()
     allowed_scripts = set(RUNTIME_SCRIPT_FILES) | set(EXISTING_TEST_SCRIPT_FILES) | set(TEST_ONLY_SCRIPT_FILES)
     unknown = referenced - allowed_scripts
     if unknown:
@@ -645,12 +648,14 @@ def audit_test_image_packaging(repo: Path, evidence: Path | None = None,
             "corrective_action": "none" if static_status == "PASS" else "add source to narrow test-stage COPY/context allowlist",
         })
     for relative in sorted(referenced):
+        requiring_modules = sorted(module for module, paths in all_source_refs.items() if relative in paths)
+        requiring_batches = sorted({batch_for(module) for module in requiring_modules if module in test_files})
         static_status = "PASS" if (repo / relative).is_file() and build_context_includes(relative, ignore) and (relative in runtime_scripts or copied_path(relative, test_copies)) else "MISSING"
         observed_status = ("UNVERIFIED" if observed_test_scripts is None else
                            "PASS" if relative in observed_test_scripts else "MISSING")
         rows.append({
-            "test_module": ";".join(sorted(module for module, paths in test_script_refs.items() if relative in paths)),
-            "batch": ";".join(sorted({batch_for(module) for module, paths in test_script_refs.items() if relative in paths})),
+            "test_module": ";".join(requiring_modules),
+            "batch": ";".join(requiring_batches) if requiring_batches else "copied test source outside required A-I inventory",
             "required_internal_module_or_resource": relative,
             "authoritative_source_path": relative,
             "docker_build_context": "PASS" if (repo / relative).is_file() and build_context_includes(relative, ignore) else "MISSING",

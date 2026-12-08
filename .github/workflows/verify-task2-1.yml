@@ -1,0 +1,50 @@
+name: Task 2.1 Docker verification
+
+on:
+  push:
+    branches:
+      - verification/task2-1-docker
+
+permissions:
+  contents: read
+
+concurrency:
+  group: task2-1-docker-verification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Linux amd64 build and regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Prepare evidence directory
+        shell: bash
+        run: mkdir -p "$RUNNER_TEMP/inspectra-task2-1-evidence"
+
+      - name: Run hosted-orchestrator mock tests
+        shell: bash
+        run: python3 .github/scripts/test_verify_task2_1_hosted.py 2>&1 | tee "$RUNNER_TEMP/inspectra-task2-1-evidence/orchestrator_mock_tests.log"
+
+      - name: Build, verify, and run sequential regression batches
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/verify_task2_1_hosted.py \
+            --evidence "$RUNNER_TEMP/inspectra-task2-1-evidence"
+
+      - name: Upload verification evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: task2-1-docker-verification-${{ github.run_id }}
+          path: ${{ runner.temp }}/inspectra-task2-1-evidence/
+          if-no-files-found: warn
+          retention-days: 7

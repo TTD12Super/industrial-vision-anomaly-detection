@@ -1,0 +1,14 @@
+# Runtime-only Linux amd64 CPU dependencies, pinned to the previously verified
+# Python 3.13 environment where package behavior affects accepted artifacts.
+torch==2.14.0+cpu
+torchvision==0.29.0+cpu
+numpy==2.5.4
+Pillow==13.0.0
+scikit-learn==1.9.1
+matplotlib==3.11.2
+opencv-python-headless==5.1.0.95
+fastapi==0.165.1
+uvicorn==0.55.0
+python-multipart==0.0.34
+pymongo==4.20.2
+PyJWT[crypto]==2.15.1

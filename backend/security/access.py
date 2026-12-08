@@ -106,4 +106,3 @@ def acquire_inference_slot(limit: int) -> threading.BoundedSemaphore:
     if not gate.acquire(blocking=False):
         raise HTTPException(503, "Inference capacity is busy; retry shortly.", headers={"Retry-After": "2"})
     return gate
-

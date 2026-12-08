@@ -1,0 +1,82 @@
+# syntax=docker/dockerfile:1.7
+
+# Verified linux/amd64 manifest from the official Python image repository.
+FROM python:3.13.15-slim-bookworm@sha256:3e2de9c40ca4e3d73240059f9d48baff27908f10293e985a2f382a0378e6df4a AS base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONFAULTHANDLER=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM base AS dependencies
+RUN python -m venv /opt/venv
+COPY deployment/requirements.backend.lock /tmp/requirements.backend.lock
+RUN python -m pip install --no-cache-dir --require-hashes -r /tmp/requirements.backend.lock \
+    && python -m pip check
+
+FROM dependencies AS runtime
+ENV PYTHONPATH=/app/src:/app \
+    HOME=/home/inspectra \
+    TMPDIR=/var/tmp/inspectra \
+    PREDICTIONS_DIR=/var/lib/inspectra/predictions \
+    INSPECTRA_TRAINING_MANAGEMENT_ROOT=/var/lib/inspectra/management \
+    INSPECTRA_TRAINING_DINO_CACHE_DIR=/var/cache/inspectra/dinov2 \
+    INSPECTRA_EXACT_KNN_ARTIFACT_DIR=/opt/inspectra/artifacts/exact-knn \
+    PATCHCORE_LOCALIZATION_ARTIFACT_DIR=/opt/inspectra/artifacts/raw-patchcore \
+    INSPECTRA_LOCALIZATION_METHOD=disabled \
+    MAX_UPLOAD_SIZE_MB=10 \
+    INSPECTRA_MAX_IMAGE_PIXELS=40000000 \
+    INSPECTRA_MAX_CONCURRENT_INFERENCE=1 \
+    INSPECTRA_DEPLOYMENT_MODE=protected_cloud \
+    INSPECTRA_ADMIN_ACCESS_MODE=protected_https \
+    INSPECTRA_TRAINING_MANAGEMENT_ENABLED=true \
+    APP_HOST=0.0.0.0
+
+WORKDIR /app
+COPY backend/__init__.py backend/config.py backend/dependencies.py backend/main.py /app/backend/
+COPY backend/api/ /app/backend/api/
+COPY backend/database/ /app/backend/database/
+COPY backend/middleware/ /app/backend/middleware/
+COPY backend/schemas/ /app/backend/schemas/
+COPY backend/security/ /app/backend/security/
+COPY backend/services/ /app/backend/services/
+COPY backend/storage/ /app/backend/storage/
+COPY src/mvtec_system/ /app/src/mvtec_system/
+COPY model/inference/ /app/model/inference/
+COPY scripts/run_training_worker.py scripts/build_patchcore_localization_artifacts.py /app/scripts/
+
+RUN groupadd --gid 10001 inspectra \
+    && useradd --uid 10001 --gid 10001 --home-dir /home/inspectra --create-home --shell /usr/sbin/nologin inspectra \
+    && mkdir -p /var/lib/inspectra/predictions /var/lib/inspectra/management \
+        /var/cache/inspectra/dinov2 /var/tmp/inspectra \
+        /opt/inspectra/artifacts/exact-knn /opt/inspectra/artifacts/raw-patchcore \
+    && chown -R 10001:10001 /home/inspectra /var/lib/inspectra /var/cache/inspectra /var/tmp/inspectra
+
+USER 10001:10001
+EXPOSE 8000
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["python", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+
+# Test-only image inherits the exact production runtime/lock and adds the
+# isolated test lock plus fixture suites. It is never the production target.
+FROM runtime AS test
+USER root
+COPY deployment/requirements.backend-test.lock /tmp/requirements.backend-test.lock
+RUN python -m pip install --no-cache-dir --require-hashes -r /tmp/requirements.backend-test.lock \
+    && python -m pip check
+COPY backend/tests/ /app/backend/tests/
+COPY tests/unit/ /app/tests/unit/
+COPY scripts/verify_production_artifacts.py scripts/audit_decoded_pixel_split_duplicates.py scripts/inspect_training_restart_safety.py /app/scripts/
+ENV INSPECTRA_DEPLOYMENT_MODE=trusted_local \
+    INSPECTRA_ADMIN_ACCESS_MODE=local \
+    INSPECTRA_TRAINING_MANAGEMENT_ENABLED=false \
+    APP_HOST=127.0.0.1
+USER 10001:10001
+ENTRYPOINT []
+CMD ["python", "-m", "pytest", "-q"]

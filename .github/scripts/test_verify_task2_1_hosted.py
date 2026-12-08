@@ -45,7 +45,8 @@ def _sanitize_nested_output(value: str | bytes | None) -> str:
         (r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1[redacted]"),
         (r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
          "[private-key-redacted]"),
-        (r"(?i)[A-Za-z]:\\Users\\[^\\]+(?:\\[^\r\n\"']*)?", "<windows-user-path>"),
+        (r"(?i)[A-Za-z]:\\Users\\[^\\]+", "<windows-user>"),
+        (r"(?i)/(?:home|Users)/[^/\s\"']+", "<posix-user>"),
     )
     for pattern, replacement in replacements:
         value = re.sub(pattern, replacement, value)
@@ -781,9 +782,10 @@ class NestedPytestDiagnosticsTests(unittest.TestCase):
             self.assertIn("MISSING_PYTEST_MODULE", diagnostic)
             self.assertIn("No module named pytest", diagnostic)
             self.assertIn("NOT INSTALLED", diagnostic)
-            self.assertIn("<windows-user-path>", diagnostic)
+            self.assertIn("events.json", diagnostic)
             self.assertIn('"event_file_exists": false', diagnostic)
             self.assertNotIn("Users", diagnostic)
+            self.assertNotIn("LAM KHANG", diagnostic)
 
     def test_missing_event_diagnostic_surfaces_output_and_redacts_secrets(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -806,6 +808,18 @@ class NestedPytestDiagnosticsTests(unittest.TestCase):
             self.assertIn("pytest collected 2 items", diagnostic)
             self.assertIn("[redacted]", diagnostic)
             self.assertNotIn("synthetic-secret", diagnostic)
+
+    def test_redaction_masks_windows_and_posix_home_paths(self):
+        windows = _sanitize_nested_output(
+            r"failure at C:\Users\Inspectra Owner\AppData\Local\Temp\events.json"
+        )
+        posix = _sanitize_nested_output(
+            "failure at /home/inspectra-runner/work/private/events.json"
+        )
+        self.assertEqual(windows, r"failure at <windows-user>\AppData\Local\Temp\events.json")
+        self.assertEqual(posix, "failure at <posix-user>/work/private/events.json")
+        self.assertNotIn("Inspectra Owner", windows)
+        self.assertNotIn("inspectra-runner", posix)
 
 
 if __name__ == "__main__":

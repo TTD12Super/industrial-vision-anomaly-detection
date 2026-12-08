@@ -24,20 +24,89 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
+      - name: Set up pinned host harness Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.15'
+
+      - name: Install minimal hash-locked host harness dependencies
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r .github/requirements-hosted-harness.lock
+          python -m pip check
+
+      - name: Preflight host harness interpreter and event plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import importlib.metadata
+          import importlib.util
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          if sys.version_info[:3] != (3, 13, 15):
+              raise SystemExit(f"Expected Python 3.13.15; got {sys.version.split()[0]}")
+          if importlib.metadata.version("pytest") != "9.2.0":
+              raise SystemExit("Expected pinned pytest 9.2.0")
+          import pytest
+          if pytest.__version__ != "9.2.0":
+              raise SystemExit("pytest import/version mismatch")
+          child_version = subprocess.run(
+              [sys.executable, "-m", "pytest", "--version"],
+              check=False, capture_output=True, text=True, timeout=20,
+          )
+          if child_version.returncode != 0 or "pytest 9.2.0" not in child_version.stdout:
+              raise SystemExit("sys.executable -m pytest preflight failed")
+
+          spec = importlib.util.spec_from_file_location(
+              "inspectra_hosted_verifier", ".github/scripts/verify_task2_1_hosted.py"
+          )
+          verifier = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(verifier)
+          with tempfile.TemporaryDirectory(prefix="inspectra-host-harness-preflight-") as temp:
+              root = Path(temp)
+              (root / "inspectra_ci_event_ledger.py").write_text(
+                  verifier.pytest_event_ledger_plugin_source(), encoding="utf-8"
+              )
+              test_file = root / "test_preflight.py"
+              test_file.write_text("def test_event_plugin_preflight():\n    assert True\n", encoding="utf-8")
+              event_file = root / "events.json"
+              junit_file = root / "junit.xml"
+              env = os.environ.copy()
+              env["PYTHONPATH"] = str(root)
+              env["INSPECTRA_CI_LEDGER_PATH"] = str(event_file)
+              child = subprocess.run(
+                  [sys.executable, "-m", "pytest", "-c", os.devnull,
+                   "-p", "inspectra_ci_event_ledger", "--junitxml", str(junit_file),
+                   "-q", str(test_file)],
+                  cwd=root, env=env, check=False, capture_output=True, text=True, timeout=30,
+              )
+              if (child.returncode != 0 or not event_file.is_file() or not junit_file.is_file()):
+                  raise SystemExit("nested pytest event-plugin preflight failed")
+              json.loads(event_file.read_text(encoding="utf-8"))
+          print(f"Host harness Python: {sys.executable} ({sys.version.split()[0]})")
+          print(f"Host pytest: {pytest.__version__}; nested event-plugin registration: PASS")
+          PY
+
       - name: Prepare evidence directory
         shell: bash
         run: mkdir -p "$RUNNER_TEMP/inspectra-task2-1-evidence"
 
       - name: Run hosted-orchestrator mock tests
         shell: bash
-        run: python3 .github/scripts/test_verify_task2_1_hosted.py 2>&1 | tee "$RUNNER_TEMP/inspectra-task2-1-evidence/orchestrator_mock_tests.log"
+        run: python .github/scripts/test_verify_task2_1_hosted.py 2>&1 | tee "$RUNNER_TEMP/inspectra-task2-1-evidence/orchestrator_mock_tests.log"
 
       - name: Build, verify, and run sequential regression batches
         id: verify
         shell: bash
         run: |
           set -euo pipefail
-          python3 .github/scripts/verify_task2_1_hosted.py \
+          python .github/scripts/verify_task2_1_hosted.py \
             --evidence "$RUNNER_TEMP/inspectra-task2-1-evidence"
 
       - name: Upload verification evidence

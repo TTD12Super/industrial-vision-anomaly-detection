@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import importlib.metadata
+from importlib.machinery import PathFinder
 import ast
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +21,87 @@ spec = importlib.util.spec_from_file_location("verify_task2_1_hosted", SCRIPT)
 runner = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(runner)
+
+
+def _pytest_distribution_version() -> str:
+    try:
+        return importlib.metadata.version("pytest")
+    except importlib.metadata.PackageNotFoundError:
+        return "NOT INSTALLED"
+
+
+def _plugin_import_origin(root: Path) -> str | None:
+    spec = PathFinder.find_spec("inspectra_ci_event_ledger", [str(root)])
+    return spec.origin if spec and spec.origin else None
+
+
+def _sanitize_nested_output(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    replacements = (
+        (r"(?im)((?:INSPECTRA_ADMIN_TOKEN|(?:AWS|GH|GITHUB|CLOUDFLARE|CF)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET)|(?:access_)?token|secret|password)\s*[=:]\s*)[^\s,;]+", r"\1[redacted]"),
+        (r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1[redacted]"),
+        (r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+         "[private-key-redacted]"),
+        (r"(?i)[A-Za-z]:\\Users\\[^\\]+(?:\\[^\r\n\"']*)?", "<windows-user-path>"),
+    )
+    for pattern, replacement in replacements:
+        value = re.sub(pattern, replacement, value)
+    return value[-6000:]
+
+
+def _nested_pytest_failure_context(*, command: list[str], returncode: int | str,
+                                   stdout: str | bytes | None, stderr: str | bytes | None,
+                                   cwd: Path, python_executable: str, python_version: str,
+                                   pytest_version: str, plugin_path: Path,
+                                   plugin_import_origin: str | None,
+                                   event_path: Path, junit_path: Path,
+                                   env: dict[str, str]) -> str:
+    combined = f"{_sanitize_nested_output(stdout)}\n{_sanitize_nested_output(stderr)}".lower()
+    if returncode == "TIMEOUT":
+        classification = "TIMEOUT"
+    elif "no module named pytest" in combined or "no module named 'pytest'" in combined:
+        classification = "MISSING_PYTEST_MODULE"
+    elif ("error loading plugin" in combined or "plugin initialization" in combined
+          or "no module named 'inspectra_ci_event_ledger'" in combined):
+        classification = "PLUGIN_INITIALIZATION_ERROR"
+    elif "usage:" in combined or "unrecognized arguments" in combined:
+        classification = "PYTEST_USAGE_ERROR"
+    elif "internalerror" in combined or "internal error" in combined:
+        classification = "PYTEST_INTERNAL_ERROR"
+    elif returncode not in (0, 1):
+        classification = "UNEXPECTED_CHILD_EXIT"
+    elif not event_path.is_file():
+        classification = "MISSING_EXECUTION_EVIDENCE; exit 1 alone does not prove the expected subtest failure"
+    elif not junit_path.is_file():
+        classification = "MISSING_JUNIT_EVIDENCE"
+    else:
+        classification = "CHILD_EVIDENCE_PRESENT; parent assertions must validate the expected failing subtest"
+    payload = {
+        "classification": classification,
+        "command": [_sanitize_nested_output(item) for item in command],
+        "python_executable": python_executable,
+        "python_version": python_version,
+        "pytest_distribution_version": pytest_version,
+        "child_return_code": returncode,
+        "working_directory": _sanitize_nested_output(str(cwd)),
+        "expected_event_file": _sanitize_nested_output(str(event_path)),
+        "event_file_exists": event_path.is_file(),
+        "expected_junit_file": _sanitize_nested_output(str(junit_path)),
+        "junit_file_exists": junit_path.is_file(),
+        "plugin_source_exists": plugin_path.is_file(),
+        "plugin_load_requested_by_cli": "inspectra_ci_event_ledger" in command,
+        "plugin_import_origin_from_temp_path": _sanitize_nested_output(plugin_import_origin),
+        "relevant_environment": {
+            key: _sanitize_nested_output(env.get(key, ""))
+            for key in ("PYTHONPATH", "INSPECTRA_CI_LEDGER_PATH")
+        },
+        "stdout": _sanitize_nested_output(stdout),
+        "stderr": _sanitize_nested_output(stderr),
+    }
+    return json.dumps(payload, indent=2, sort_keys=True)
 
 
 class BudgetAndCoverageTests(unittest.TestCase):
@@ -629,12 +713,31 @@ class PytestAccountingTests(unittest.TestCase):
                 "PYTHONPATH": str(root),
                 "INSPECTRA_CI_LEDGER_PATH": str(event_path),
             }
-            result = subprocess.run(
-                [sys.executable, "-m", "pytest", "-p", "inspectra_ci_event_ledger",
-                 "--junitxml", str(junit), "-q", str(test_file)],
-                cwd=root, env=env, capture_output=True, text=True, timeout=30,
+            command = [sys.executable, "-m", "pytest", "-p", "inspectra_ci_event_ledger",
+                       "--junitxml", str(junit), "-q", str(test_file)]
+            try:
+                result = subprocess.run(
+                    command, cwd=root, env=env, capture_output=True, text=True, timeout=30,
+                )
+            except subprocess.TimeoutExpired as exc:
+                diagnostic = _nested_pytest_failure_context(
+                    command=command, returncode="TIMEOUT", stdout=exc.stdout, stderr=exc.stderr,
+                    cwd=root, python_executable=sys.executable, python_version=sys.version,
+                    pytest_version=_pytest_distribution_version(), plugin_path=root / "inspectra_ci_event_ledger.py",
+                    plugin_import_origin=_plugin_import_origin(root), event_path=event_path,
+                    junit_path=junit, env=env,
+                )
+                self.fail("Nested pytest subprocess timed out:\n" + diagnostic)
+            diagnostic = _nested_pytest_failure_context(
+                command=command, returncode=result.returncode, stdout=result.stdout, stderr=result.stderr,
+                cwd=root, python_executable=sys.executable, python_version=sys.version,
+                pytest_version=_pytest_distribution_version(), plugin_path=root / "inspectra_ci_event_ledger.py",
+                plugin_import_origin=_plugin_import_origin(root), event_path=event_path,
+                junit_path=junit, env=env,
             )
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(result.returncode, 1, diagnostic)
+            self.assertTrue(event_path.is_file(), "Nested pytest event ledger missing:\n" + diagnostic)
+            self.assertTrue(junit.is_file(), "Nested pytest JUnit report missing:\n" + diagnostic)
             ledger = json.loads(event_path.read_text(encoding="utf-8"))
             self.assertEqual(len(ledger["collected_node_ids"]), 2)
             self.assertEqual(ledger["selected_node_ids"], ledger["collected_node_ids"])
@@ -657,6 +760,52 @@ class PytestAccountingTests(unittest.TestCase):
             self.assertEqual(reconciled["direct_testcases"], 2)
             self.assertEqual(reconciled["aggregate_extra_tests"], 4)
             self.assertEqual(reconciled["direct_failed"], 1)
+
+
+class NestedPytestDiagnosticsTests(unittest.TestCase):
+    def test_missing_pytest_diagnostic_exposes_child_output_and_runtime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            plugin = root / "inspectra_ci_event_ledger.py"
+            plugin.write_text("# synthetic plugin fixture\n", encoding="utf-8")
+            event_path = root / "events.json"
+            junit_path = root / "result.xml"
+            command = ["python", "-m", "pytest", "-p", "inspectra_ci_event_ledger"]
+            diagnostic = _nested_pytest_failure_context(
+                command=command, returncode=1, stdout="", stderr="No module named pytest",
+                cwd=root, python_executable="python-test-fixture", python_version="3.13-test",
+                pytest_version="NOT INSTALLED", plugin_path=plugin,
+                plugin_import_origin=str(plugin), event_path=event_path, junit_path=junit_path,
+                env={"PYTHONPATH": str(root), "INSPECTRA_CI_LEDGER_PATH": str(event_path)},
+            )
+            self.assertIn("MISSING_PYTEST_MODULE", diagnostic)
+            self.assertIn("No module named pytest", diagnostic)
+            self.assertIn("NOT INSTALLED", diagnostic)
+            self.assertIn("<windows-user-path>", diagnostic)
+            self.assertIn('"event_file_exists": false', diagnostic)
+            self.assertNotIn("Users", diagnostic)
+
+    def test_missing_event_diagnostic_surfaces_output_and_redacts_secrets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            plugin = root / "inspectra_ci_event_ledger.py"
+            plugin.write_text("# synthetic plugin fixture\n", encoding="utf-8")
+            event_path = root / "events.json"
+            diagnostic = _nested_pytest_failure_context(
+                command=["python", "-m", "pytest", "-p", "inspectra_ci_event_ledger"],
+                returncode=1,
+                stdout="pytest collected 2 items; 1 failed",
+                stderr="INSPECTRA_ADMIN_TOKEN=synthetic-secret No event ledger",
+                cwd=root, python_executable="python-test-fixture", python_version="3.13-test",
+                pytest_version="9.2-test", plugin_path=plugin,
+                plugin_import_origin=str(plugin), event_path=event_path,
+                junit_path=root / "result.xml",
+                env={"PYTHONPATH": str(root), "INSPECTRA_CI_LEDGER_PATH": str(event_path)},
+            )
+            self.assertIn("MISSING_EXECUTION_EVIDENCE", diagnostic)
+            self.assertIn("pytest collected 2 items", diagnostic)
+            self.assertIn("[redacted]", diagnostic)
+            self.assertNotIn("synthetic-secret", diagnostic)
 
 
 if __name__ == "__main__":

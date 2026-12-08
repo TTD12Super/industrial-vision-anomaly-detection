@@ -71,6 +71,31 @@ class BudgetAndCoverageTests(unittest.TestCase):
         self.assertIn("test_only=set(", code)
         self.assertGreaterEqual(len(runner.runtime_test_only_distributions(Path.cwd())), 2)
 
+    def test_locked_test_dependency_probe_covers_test_only_imports(self):
+        code = runner.test_dependency_import_probe_code()
+        ast.parse(code)
+        self.assertIn("import pytest,httpx,psutil", code)
+        self.assertIn("'psutil':'7.2.2'", code)
+        self.assertIn("psutil", runner.runtime_test_only_distributions(Path.cwd()))
+        self.assertNotIn("psutil", runner.locked_distribution_names(Path("deployment/requirements.backend.lock")))
+        self.assertIn("psutil==7.2.2", Path("deployment/requirements.backend-test.in").read_text(encoding="utf-8"))
+        self.assertIn("psutil==7.2.2", Path("deployment/requirements.backend-test.lock").read_text(encoding="utf-8"))
+
+    def test_test_dependency_probe_is_network_isolated_and_cleans_owned_container(self):
+        guard = mock.Mock()
+        with tempfile.TemporaryDirectory() as temp:
+            logs = Path(temp)
+            with mock.patch.object(runner, "run_guarded", return_value=0) as run, \
+                    mock.patch.object(runner, "cleanup_container") as cleanup:
+                result = runner.verify_test_dependency_imports("test-image", "run-12345678", logs,
+                                                               guard, runner.time.monotonic() + 300, set())
+        command = run.call_args.args[0]
+        self.assertEqual(result["status"], "PASSED")
+        self.assertIn("--network", command)
+        self.assertIn("none", command)
+        self.assertIn("psutil", command[-1])
+        cleanup.assert_called_once_with("inspectra-run-1234-test_dependency_imports", "run-12345678")
+
     def test_all_literal_python_container_probes_parse(self):
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
         verify_runtime = next(node for node in tree.body if isinstance(node, ast.FunctionDef)

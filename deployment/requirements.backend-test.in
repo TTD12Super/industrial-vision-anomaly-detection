@@ -3,3 +3,4 @@
 # Test-only tools are installed only in the Docker `test` target.
 pytest==9.2.0
 httpx==0.29.0
+psutil==7.2.2

@@ -26,7 +26,7 @@ from typing import Callable
 
 EXPECTED_LOCKS = {
     "deployment/requirements.backend.lock": "d6d9afd2f59a0a4c3dbb7435ceeb007e51f289a8467cbdc5b0f5c967cf101d77",
-    "deployment/requirements.backend-test.lock": "45c1eb74be8b06cc45652d0485f270af5d571cff368d609336c66d3f79f33b0e",
+    "deployment/requirements.backend-test.lock": "d15a130a52075871efdc817625eef5046c4efcf35a13856dd56a32a0f2ef265d",
 }
 INITIAL_FREE_BYTES = 8 * 1024**3
 STOP_FREE_BYTES = 4 * 1024**3
@@ -451,6 +451,16 @@ def protected_cloud_probe_environment() -> dict[str, str]:
     }
 
 
+def test_dependency_import_probe_code() -> str:
+    """Import every direct test-only dependency and verify its locked version."""
+    return (
+        "import importlib.metadata as metadata; import pytest,httpx,psutil; "
+        "expected={'pytest':'9.2.0','httpx':'0.29.0','psutil':'7.2.2'}; "
+        "actual={name:metadata.version(name) for name in expected}; "
+        "assert actual==expected,actual; print('locked test dependency imports passed')"
+    )
+
+
 def docker_environment_args(environ: dict[str, str]) -> list[str]:
     return [part for key, value in environ.items() for part in ("-e", f"{key}={value}")]
 
@@ -831,6 +841,25 @@ def docker_run_test(name: str, paths: list[str], *, test_root: Path, evidence: P
     return result
 
 
+def verify_test_dependency_imports(test_image: str, run_id: str, logs: Path, guard: DiskGuard,
+                                  deadline: float, containers: set[str]) -> dict[str, object]:
+    """Fail before pytest collection if any direct locked test dependency is absent."""
+    name = "test_dependency_imports"
+    container = f"inspectra-{run_id[:8]}-{name}"
+    containers.add(container)
+    cmd = ["docker", "run", "--name", container, "--label", f"{OWNER_LABEL}={run_id}",
+           "--network", "none", "--entrypoint", "python", test_image,
+           "-c", test_dependency_import_probe_code()]
+    try:
+        rc = run_guarded(cmd, name=name, log_dir=logs, guard=guard, deadline=deadline,
+                         timeout_seconds=300, before=lambda: guard.before_substantial(name))
+        if rc != 0:
+            raise VerificationError("One or more locked test-only dependencies failed their import/version probe")
+        return {"name": name, "exit_code": rc, "status": "PASSED"}
+    finally:
+        cleanup_container(container, run_id)
+
+
 def verify_runtime(runtime: str, run_id: str, logs: Path, guard: DiskGuard, deadline: float,
                    containers: set[str]) -> list[dict[str, object]]:
     # Positive checks use only synthetic credentials; output is explicitly redaction-checked.
@@ -887,7 +916,7 @@ def main() -> int:
         "image_metadata_and_worker_check", "runtime_version_imports", "runtime_python_ai_imports",
         "runtime_pip_check", "runtime_uid_writable_paths", "runtime_configuration_positive",
         "runtime_configuration_negative_missing_token", "runtime_configuration_negative_bad_cors",
-        "runtime_image_content_security", "test_image_packaging", "buildkit_cleanup"]
+        "runtime_image_content_security", "test_image_packaging", "test_dependency_imports", "buildkit_cleanup"]
     batch_names = ["A_backend_configuration_and_security", "B_request_limits_and_image_safety",
         "C_detection_history_and_resource_apis", "D_portable_filesystem_and_publication",
         "E_dataset_import_and_validation", "F_training_worker_and_process_supervision",
@@ -1028,6 +1057,9 @@ def main() -> int:
             "static_requirement_count": len(rows),
             "status": "PASSED"}, indent=2), encoding="utf-8")
         results.append({"name": "test_image_packaging", "exit_code": 0, "status": "PASSED"})
+
+        test_dependency_result = verify_test_dependency_imports(TEST_IMAGE, run_id, logs, guard, deadline, containers)
+        results.append(test_dependency_result)
 
         batches, reference_paths = write_coverage_inventory(repo, evidence)
         test_root.mkdir(mode=0o700)

@@ -1,0 +1,58 @@
+name: Task 2.1 targeted regression diagnostics
+
+on:
+  push:
+    branches:
+      - verification/task2-1-docker
+    paths:
+      - .github/scripts/verify_task2_1_hosted.py
+      - .github/scripts/test_verify_task2_1_hosted.py
+      - .github/scripts/task2_1_targeted_diagnostics.py
+      - .github/workflows/diagnose-task2-1.yml
+      - deployment/Dockerfile.backend
+      - deployment/requirements.backend.lock
+      - deployment/requirements.backend-test.lock
+permissions:
+  contents: read
+
+concurrency:
+  group: task2-1-targeted-diagnostics-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    name: Bounded Linux amd64 diagnostics
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Run harness accounting tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/test_verify_task2_1_hosted.py \
+            2>&1 | tee "$RUNNER_TEMP/task2-1-harness-tests.log"
+
+      - name: Run bounded targeted diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/task2_1_targeted_diagnostics.py \
+            2>&1 | tee "$RUNNER_TEMP/task2-1-targeted-diagnostics-console.log"
+
+      - name: Upload diagnostic evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: task2-1-targeted-diagnostics-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/task2-1-harness-tests.log
+            ${{ runner.temp }}/task2-1-targeted-diagnostics-console.log
+            ${{ runner.temp }}/inspectra-task2-1-targeted-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7

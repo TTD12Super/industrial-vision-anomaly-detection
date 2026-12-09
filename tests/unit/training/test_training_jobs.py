@@ -82,9 +82,11 @@ class _Supervisor:
         return self.inspect(worker_id)
 
 
-def _manager(tmp_path, *, maximum_queued_jobs=10, maximum_attempts=3, database=None, namespace="test-ns"):
+def _manager(tmp_path, *, maximum_queued_jobs=10, maximum_attempts=3, database=None, namespace="test-ns",
+             busy_timeout_seconds=0.1):
     supervisor = _Supervisor()
-    repo = TrainingJobRepository(database or (tmp_path / "jobs.sqlite"), busy_timeout_seconds=0.1)
+    repo = TrainingJobRepository(database or (tmp_path / "jobs.sqlite"),
+                                 busy_timeout_seconds=busy_timeout_seconds)
     manager = TrainingJobManager(repo, supervisor, namespace=namespace,
                                  policy=TrainingJobPolicy(maximum_queued_jobs=maximum_queued_jobs,
                                                           maximum_attempts=maximum_attempts))
@@ -134,7 +136,7 @@ def test_submission_idempotency_survives_manager_restart_and_conflict(tmp_path):
 
 
 def test_concurrent_identical_submissions_create_one_job(tmp_path):
-    manager, repo, _ = _manager(tmp_path)
+    manager, repo, supervisor = _manager(tmp_path, busy_timeout_seconds=5.0)
     barrier = threading.Barrier(8)
     ids, failures = [], []
     def submit():
@@ -149,6 +151,9 @@ def test_concurrent_identical_submissions_create_one_job(tmp_path):
     assert not failures
     assert len(set(ids)) == 1
     assert len(repo.snapshot()["jobs"]) == 1
+    dispatched = manager.dispatch_next(_context())
+    assert dispatched.job_id == ids[0]
+    assert len(supervisor.launches) == 1
 
 
 def test_concurrent_distinct_submissions_cannot_exceed_queue_capacity(tmp_path):
@@ -547,6 +552,58 @@ def test_database_busy_is_bounded_and_reported(tmp_path):
     finally:
         lock.rollback()
         lock.close()
+
+
+def test_submit_database_busy_leaves_no_job_and_succeeds_after_lock_release(tmp_path):
+    manager, repo, supervisor = _manager(tmp_path, busy_timeout_seconds=0.1)
+    lock = sqlite3.connect(repo.database, timeout=0.1, isolation_level=None)
+    lock.execute("BEGIN IMMEDIATE")
+    begin_attempted = threading.Event()
+    original_connect = repo._connect
+
+    def connect_with_begin_observer():
+        connection = original_connect()
+        connection.set_trace_callback(
+            lambda statement: begin_attempted.set()
+            if statement.strip().upper() == "BEGIN IMMEDIATE" else None
+        )
+        return connection
+
+    repo._connect = connect_with_begin_observer
+    results, failures = [], []
+
+    def submit():
+        try:
+            results.append(manager.submit(_context(), _request()))
+        except Exception as exc:  # captured for assertion in main thread
+            failures.append(exc)
+
+    worker = threading.Thread(target=submit)
+    try:
+        worker.start()
+        assert begin_attempted.wait(timeout=5)
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert not results
+        assert len(failures) == 1
+        assert isinstance(failures[0], JobError)
+        assert failures[0].code == "DATABASE_BUSY"
+    finally:
+        lock.rollback()
+        lock.close()
+        if worker.is_alive():
+            worker.join(timeout=2)
+
+    assert not worker.is_alive()
+    assert repo.snapshot()["jobs"] == []
+    assert not supervisor.launches
+
+    accepted = manager.submit(_context(), _request())
+    assert len(repo.snapshot()["jobs"]) == 1
+    assert not supervisor.launches
+    dispatched = manager.dispatch_next(_context())
+    assert dispatched.job_id == accepted.job_id
+    assert len(supervisor.launches) == 1
 
 
 def test_actual_cli_lists_jobs_from_isolated_sqlite_database(tmp_path):

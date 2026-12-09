@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import copy
+import math
 import unittest
 import tempfile
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +17,7 @@ from mvtec_system.classification.classifier import (
     save_linear_classifier,
     LinearClassifierConfig,
 )
-from mvtec_system.classification.router import route_selected_category_inspection
+from mvtec_system.classification.router import route_selected_category_inspection, routing_decision
 
 
 class ClassifierModeTests(unittest.TestCase):
@@ -24,14 +27,80 @@ class ClassifierModeTests(unittest.TestCase):
         mapping = {"gear": 0, "widget": 1}
         clf = fit_linear_classifier({"embeddings": x, "labels": y}, mapping)
         logits, probabilities = predict_linear_classifier(clf, x)
+        repeat_logits, repeat_probabilities = predict_linear_classifier(clf, x)
         reference = LogisticRegression(max_iter=2000, random_state=42, solver="lbfgs").fit(x.numpy(), y.numpy())
-        expected = reference.predict_proba(x.numpy())
+        native_expected = reference.predict_proba(x.numpy())
+        reference64 = copy.deepcopy(reference)
+        reference64.coef_ = np.asarray(reference.coef_, dtype=np.float64).copy()
+        reference64.intercept_ = np.asarray(reference.intercept_, dtype=np.float64).copy()
+        x64 = x.numpy().astype(np.float64)
+        expected64 = reference64.predict_proba(x64)
+        self.assertEqual(expected64.dtype, np.float64)
         self.assertEqual(clf["classifier_mode"], "binary_logistic_regression")
         self.assertEqual(clf["representation_version"], 2)
         self.assertEqual(clf["weights"].shape, (1, 2))
         self.assertEqual(clf["classes"].tolist(), reference.classes_.tolist())
-        np.testing.assert_allclose(probabilities.numpy(), expected, rtol=1e-12, atol=1e-12)
-        np.testing.assert_array_equal(probabilities.argmax(1).numpy(), reference.predict(x.numpy()))
+        self.assertEqual(reference64.classes_.tolist(), reference.classes_.tolist())
+        np.testing.assert_array_equal(clf["weights"].numpy(), reference64.coef_)
+        np.testing.assert_array_equal(clf["bias"].numpy(), reference64.intercept_)
+        np.testing.assert_array_equal(native_expected.argmax(1), expected64.argmax(1))
+        np.testing.assert_allclose(probabilities.numpy(), expected64, rtol=1e-12, atol=1e-12)
+        margins = np.abs(expected64[:, 1] - expected64[:, 0])
+        for row, margin in enumerate(margins):
+            if margin > 2e-12:
+                np.testing.assert_array_equal(
+                    np.argsort(probabilities[row].numpy()), np.argsort(expected64[row])
+                )
+
+        # For this finite fixture, bound sklearn's float32 two-term dot plus
+        # intercept by gamma_(2d+1), then use sigmoid's derivative <= 1/4.
+        # The 5u allowance covers the pinned float32 expit/complement rounding
+        # observed on the locked Linux runtime; this is fixture-specific, not
+        # a universal SciPy accuracy guarantee.
+        if native_expected.dtype == np.float32:
+            unit_roundoff = np.finfo(np.float32).eps / 2
+            operation_count = 2 * x.shape[1] + 1
+            gamma = operation_count * unit_roundoff / (1 - operation_count * unit_roundoff)
+            scale = (
+                np.abs(x64) @ np.abs(reference.coef_[0].astype(np.float64))
+                + abs(float(reference.intercept_[0]))
+            )
+            compatibility_bound = 5 * unit_roundoff + 0.25 * gamma * scale
+            native_delta = np.abs(expected64 - native_expected.astype(np.float64))
+            self.assertTrue(
+                np.all(native_delta < compatibility_bound[:, None]),
+                f"float32 sklearn discrepancy exceeded fixture envelope: {native_delta.max()}",
+            )
+        else:
+            self.assertEqual(native_expected.dtype, np.float64)
+
+        with localcontext() as context:
+            context.prec = 80
+            coefficient = [Decimal.from_float(float(value)) for value in clf["weights"][0]]
+            intercept = Decimal.from_float(float(clf["bias"][0]))
+            decimal_reference = []
+            for row in x.numpy():
+                z = sum(
+                    (Decimal.from_float(float(value)) * weight
+                     for value, weight in zip(row, coefficient)), Decimal(0)
+                ) + intercept
+                positive = Decimal(1) / (Decimal(1) + (-z).exp())
+                decimal_reference.append([float(Decimal(1) - positive), float(positive)])
+        np.testing.assert_allclose(
+            probabilities.numpy(), np.asarray(decimal_reference), rtol=1e-12, atol=1e-12
+        )
+        torch.testing.assert_close(repeat_logits, logits, rtol=0, atol=0)
+        torch.testing.assert_close(repeat_probabilities, probabilities, rtol=0, atol=0)
+        near_model = {
+            **clf,
+            "weights": torch.tensor([[1e-14, 0.0]], dtype=torch.float64),
+            "bias": torch.zeros(1, dtype=torch.float64),
+        }
+        near_x = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+        _, near_probabilities = predict_linear_classifier(near_model, near_x)
+        near_margin = abs(float(near_probabilities[0, 1] - near_probabilities[0, 0]))
+        self.assertLessEqual(near_margin, 2e-12)
+        self.assertGreater(float(near_probabilities[0, 1]), float(near_probabilities[0, 0]))
         self.assertTrue(torch.isfinite(logits).all())
         self.assertTrue(torch.allclose(probabilities.sum(1), torch.ones(len(x), dtype=torch.float64)))
         row_logits, row_probabilities = predict_linear_classifier(clf, x[:1])
@@ -41,8 +110,21 @@ class ClassifierModeTests(unittest.TestCase):
             save_linear_classifier(directory, clf, mapping, LinearClassifierConfig(), {"artifact_version": "v1"})
             loaded = torch.load(Path(directory) / "classifier.pt", map_location="cpu", weights_only=True)
             loaded_logits, loaded_probabilities = predict_linear_classifier(loaded, x)
-        torch.testing.assert_close(loaded_logits, logits)
-        torch.testing.assert_close(loaded_probabilities, probabilities)
+        torch.testing.assert_close(loaded_logits, logits, rtol=0, atol=0)
+        torch.testing.assert_close(loaded_probabilities, probabilities, rtol=0, atol=0)
+
+    def test_actual_router_confidence_gate_nextafter_boundary(self) -> None:
+        calibration = {"nearest_global_distance_threshold": 1.0}
+        cases = (
+            (math.nextafter(0.50, 0.0), "unknown_product_category", True),
+            (0.50, "known_product_category", False),
+            (math.nextafter(0.50, 1.0), "known_product_category", False),
+        )
+        for confidence, expected_status, rejected in cases:
+            with self.subTest(confidence=confidence):
+                decision = routing_decision("widget", confidence, 0.0, calibration)
+                self.assertEqual(decision["status"], expected_status)
+                self.assertEqual(decision["rejected"], rejected)
 
     def test_binary_stable_for_large_logits_and_rejects_ambiguous_legacy(self) -> None:
         model = {

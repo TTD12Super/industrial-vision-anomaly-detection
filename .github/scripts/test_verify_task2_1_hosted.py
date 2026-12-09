@@ -639,7 +639,7 @@ class PytestAccountingTests(unittest.TestCase):
                      deselected: list[str] | None = None, exitstatus: int = 0) -> Path:
         ledger = root / "events.json"
         ledger.write_text(json.dumps({
-            "schema": 1,
+            "schema": 2,
             "collected_node_ids": [self.node] if collected is None else collected,
             "selected_node_ids": [self.node] if selected is None else selected,
             "deselected_node_ids": [] if deselected is None else deselected,
@@ -650,12 +650,19 @@ class PytestAccountingTests(unittest.TestCase):
 
     def phases(self, *, setup: str = "passed", call: str | None = "passed",
                teardown: str | None = "passed") -> list[dict[str, object]]:
-        values = [{"nodeid": self.node, "when": "setup", "outcome": setup}]
+        values = [{"nodeid": self.node, "when": "setup", "outcome": setup, "report_type": "parent"}]
         if call is not None:
-            values.append({"nodeid": self.node, "when": "call", "outcome": call})
+            values.append({"nodeid": self.node, "when": "call", "outcome": call, "report_type": "parent"})
         if teardown is not None:
-            values.append({"nodeid": self.node, "when": "teardown", "outcome": teardown})
+            values.append({"nodeid": self.node, "when": "teardown", "outcome": teardown, "report_type": "parent"})
         return values
+
+    def subtest(self, outcome: str, *, value: str, reason: str = "") -> dict[str, object]:
+        return {
+            "nodeid": self.node, "when": "call", "outcome": outcome, "report_type": "subtest",
+            "subtest_context": {"msg": None, "kwargs": {"value": value}},
+            "longrepr": reason,
+        }
 
     def reconcile(self, root: Path, reports: list[dict[str, object]], *,
                   case_outcome: str = "passed", reason: str = "", suite_tests: int = 1,
@@ -679,19 +686,24 @@ class PytestAccountingTests(unittest.TestCase):
 
     def test_successful_unittest_subtest_aggregate_is_not_a_node_count(self):
         with tempfile.TemporaryDirectory() as temp:
-            result = self.reconcile(Path(temp), self.phases(), suite_tests=3)
+            result = self.reconcile(
+                Path(temp), self.phases() + [self.subtest("passed", value="1"),
+                                             self.subtest("passed", value="2")], suite_tests=3,
+            )
             self.assertEqual(result["status"], "PASSED")
             self.assertEqual(result["direct_testcases"], 1)
             self.assertEqual(result["aggregate_extra_tests"], 2)
+            self.assertEqual(result["typed_subtest_reports"], 2)
 
     def test_failed_unittest_subtest_fails_parent_and_batch(self):
         with tempfile.TemporaryDirectory() as temp:
             result = self.reconcile(
-                Path(temp), self.phases(call="failed"), case_outcome="failed",
-                suite_tests=2, failures=1, exitstatus=1,
+                Path(temp), self.phases() + [self.subtest("failed", value="2", reason="AssertionError")],
+                case_outcome="failed", suite_tests=2, failures=1, exitstatus=1,
             )
             self.assertEqual(result["status"], "FAILED")
             self.assertEqual(result["parent_outcomes"][self.node], "FAILED")
+            self.assertEqual(result["subtest_failed"], 1)
 
     def test_missing_node_execution_and_junit_case_fails(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -726,7 +738,7 @@ class PytestAccountingTests(unittest.TestCase):
 
     def test_unexpected_pytest_report_phase_fails_closed(self):
         reports = self.phases()
-        reports.append({"nodeid": self.node, "when": "custom", "outcome": "passed"})
+        reports.append({"nodeid": self.node, "when": "custom", "outcome": "passed", "report_type": "parent"})
         with tempfile.TemporaryDirectory() as temp:
             result = self.reconcile(Path(temp), reports)
             self.assertEqual(result["status"], "FAILED")
@@ -734,9 +746,18 @@ class PytestAccountingTests(unittest.TestCase):
 
     def test_duplicate_execution_phase_fails(self):
         duplicate = self.phases()
-        duplicate.insert(2, {"nodeid": self.node, "when": "call", "outcome": "passed"})
+        duplicate.insert(2, {"nodeid": self.node, "when": "call", "outcome": "passed", "report_type": "parent"})
         with tempfile.TemporaryDirectory() as temp:
             result = self.reconcile(Path(temp), duplicate)
+            self.assertEqual(result["status"], "FAILED")
+            self.assertTrue(any("duplicate phase report" in error for error in result["errors"]))
+
+    def test_duplicate_parent_call_remains_failure_with_typed_subtest(self):
+        reports = self.phases()
+        reports.insert(2, {"nodeid": self.node, "when": "call", "outcome": "passed", "report_type": "parent"})
+        reports.append(self.subtest("passed", value="1"))
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.reconcile(Path(temp), reports, suite_tests=2)
             self.assertEqual(result["status"], "FAILED")
             self.assertTrue(any("duplicate phase report" in error for error in result["errors"]))
 
@@ -796,7 +817,7 @@ class PytestAccountingTests(unittest.TestCase):
             self.assertEqual(result["status"], "FAILED")
             self.assertIn("pytest session exit status is 2", result["errors"])
 
-    def test_real_pytest_plugin_records_subtest_parent_and_failure(self):
+    def test_real_pytest_plugin_records_pass_fail_skip_subtests_and_parent_lifecycle(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "inspectra_ci_event_ledger.py").write_text(
@@ -813,7 +834,15 @@ class PytestAccountingTests(unittest.TestCase):
                 "    def test_failed_subtest_is_parent_failure(self):\n"
                 "        for value in (1, 2):\n"
                 "            with self.subTest(value=value):\n"
-                "                self.assertLess(value, 2)\n",
+                "                self.assertLess(value, 2)\n"
+                "    def test_skipped_subtest_is_recorded(self):\n"
+                "        for value in (1, 2):\n"
+                "            with self.subTest(value=value):\n"
+                "                if value == 2: self.skipTest('windows-specific synthetic subtest skip')\n"
+                "                self.assertGreater(value, 0)\n"
+                "    def test_sensitive_subtest_context_is_redacted(self):\n"
+                "        with self.subTest(admin_token='synthetic-secret-token'):\n"
+                "            self.assertTrue(True)\n",
                 encoding="utf-8",
             )
             junit = root / "result.xml"
@@ -849,27 +878,53 @@ class PytestAccountingTests(unittest.TestCase):
             self.assertTrue(event_path.is_file(), "Nested pytest event ledger missing:\n" + diagnostic)
             self.assertTrue(junit.is_file(), "Nested pytest JUnit report missing:\n" + diagnostic)
             ledger = json.loads(event_path.read_text(encoding="utf-8"))
-            self.assertEqual(len(ledger["collected_node_ids"]), 2)
+            self.assertEqual(len(ledger["collected_node_ids"]), 4)
             self.assertEqual(ledger["selected_node_ids"], ledger["collected_node_ids"])
+            indexes = [report["report_index"] for report in ledger["reports"]]
+            self.assertEqual(indexes, list(range(len(indexes))))
+            self.assertTrue(all(report["pytest_report_class"] == "SubtestReport"
+                                for report in ledger["reports"] if report["report_type"] == "subtest"))
+            self.assertTrue(all(report["pytest_report_class"] == "TestReport"
+                                for report in ledger["reports"] if report["report_type"] == "parent"))
             failed = [
                 report for report in ledger["reports"]
-                if report["when"] == "call" and report["outcome"] == "failed"
+                if report["report_type"] == "subtest" and report["when"] == "call"
+                and report["outcome"] == "failed"
             ]
             self.assertEqual(len(failed), 1)
             self.assertIn("assertLess", failed[0]["longrepr"])
+            self.assertEqual(failed[0]["subtest_context"]["kwargs"], {"value": "2"})
+            self.assertEqual(sum(report["report_type"] == "subtest" and report["outcome"] == "passed"
+                                 for report in ledger["reports"]), 5)
+            sensitive = [report for report in ledger["reports"]
+                         if report["report_type"] == "subtest" and "admin_token" in report["subtest_context"]["kwargs"]]
+            self.assertEqual(len(sensitive), 1)
+            self.assertEqual(sensitive[0]["subtest_context"]["kwargs"]["admin_token"], "[redacted]")
+            self.assertNotIn("synthetic-secret-token", json.dumps(ledger))
+            skipped_subtests = [report for report in ledger["reports"]
+                                if report["report_type"] == "subtest" and report["outcome"] == "skipped"]
+            self.assertEqual(len(skipped_subtests), 1)
+            self.assertIn("windows-specific synthetic subtest skip", skipped_subtests[0]["longrepr"])
+            self.assertEqual(sum(report["report_type"] == "parent" and report["when"] == "call"
+                                 for report in ledger["reports"]), 4)
             root_xml = __import__("xml.etree.ElementTree", fromlist=["ElementTree"]).parse(junit).getroot()
             cases = list(root_xml.iter("testcase"))
-            self.assertEqual(len(cases), 2)
+            self.assertEqual(len(cases), 4)
             self.assertEqual(sum(case.find("failure") is not None for case in cases), 1)
-            self.assertGreater(int(root_xml.find("testsuite").attrib["tests"]), len(cases))
+            self.assertEqual(sum(case.find("skipped") is not None for case in cases), 1)
+            self.assertEqual(int(root_xml.find("testsuite").attrib["tests"]), 11)
+            self.assertEqual(int(root_xml.find("testsuite").attrib["failures"]), 1)
+            self.assertEqual(int(root_xml.find("testsuite").attrib["skipped"]), 1)
             reconciled = runner.reconcile_pytest_batch(
                 set(ledger["collected_node_ids"]), junit, event_path,
                 exit_code=result.returncode,
             )
             self.assertEqual(reconciled["status"], "FAILED")
-            self.assertEqual(reconciled["direct_testcases"], 2)
-            self.assertEqual(reconciled["aggregate_extra_tests"], 4)
+            self.assertEqual(reconciled["direct_testcases"], 4)
+            self.assertEqual(reconciled["aggregate_extra_tests"], 7)
             self.assertEqual(reconciled["direct_failed"], 1)
+            self.assertEqual(reconciled["direct_skipped"], 1)
+            self.assertEqual(reconciled["typed_subtest_reports"], 7)
 
 
 class NestedPytestDiagnosticsTests(unittest.TestCase):

@@ -191,9 +191,11 @@ def pytest_event_ledger_plugin_source() -> str:
     return r'''
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
 import pytest
+from _pytest.subtests import SubtestReport
 
 class InspectraEventLedger:
     def __init__(self):
@@ -213,20 +215,43 @@ class InspectraEventLedger:
         self.deselected = list((Counter(before) - Counter(after)).elements())
 
     def pytest_runtest_logreport(self, report):
-        self.reports.append({
+        is_subtest = isinstance(report, SubtestReport)
+        event = {
+            "report_index": len(self.reports),
             "nodeid": report.nodeid,
             "when": report.when,
             "outcome": report.outcome,
+            "report_type": "subtest" if is_subtest else "parent",
+            "pytest_report_class": type(report).__name__,
             "wasxfail": bool(getattr(report, "wasxfail", False)),
             "duration_seconds": float(report.duration),
-            "longrepr": str(report.longrepr)[:4000] if report.failed else "",
-        })
+            "longrepr": str(report.longrepr)[:4000] if report.failed or report.skipped else "",
+        }
+        if is_subtest:
+            # pytest 9.2's SubtestReport carries the structured unittest.subTest
+            # context. Its serializer converts values to safe repr strings.
+            context = report.context._to_json()
+            sensitive_key = re.compile(r"(?i)(token|secret|password|credential|authorization|api[_-]?key)")
+            sensitive_value = re.compile(
+                r"(?i)\b(token|secret|password|credential|authorization|api[_-]?key)\b"
+                r"(\s*[:=]\s*)([^\s,;]+)"
+            )
+            def redact_context_value(value):
+                return sensitive_value.sub(r"\1\2[redacted]", str(value))
+            event["subtest_context"] = {
+                "msg": redact_context_value(context.get("msg")) if context.get("msg") is not None else None,
+                "kwargs": {
+                    key: "[redacted]" if sensitive_key.search(key) else redact_context_value(value)
+                    for key, value in context.get("kwargs", {}).items()
+                },
+            }
+        self.reports.append(event)
 
     def pytest_sessionfinish(self, session, exitstatus):
         self.exitstatus = int(exitstatus)
         destination = Path(os.environ["INSPECTRA_CI_LEDGER_PATH"])
         payload = {
-            "schema": 1,
+            "schema": 2,
             "collected_node_ids": self.collected,
             "selected_node_ids": self.selected,
             "deselected_node_ids": self.deselected,
@@ -262,7 +287,7 @@ def reconcile_pytest_batch(expected_nodes: set[str], junit_path: Path, ledger_pa
         ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise VerificationError(f"Pytest event ledger malformed/unreadable: {exc}") from exc
-    if ledger.get("schema") != 1:
+    if ledger.get("schema") != 2:
         raise VerificationError("Unsupported pytest event ledger schema")
 
     def unique_ids(label: str, values: object) -> set[str]:
@@ -295,16 +320,49 @@ def reconcile_pytest_batch(expected_nodes: set[str], junit_path: Path, ledger_pa
     if not isinstance(reports, list):
         raise VerificationError("Pytest event ledger reports are missing or malformed")
     events_by_node: dict[str, list[dict[str, object]]] = defaultdict(list)
+    subtests_by_node: dict[str, list[dict[str, object]]] = defaultdict(list)
+    unapproved_skips: list[str] = []
     for event in reports:
         if not isinstance(event, dict) or not isinstance(event.get("nodeid"), str):
             errors.append("malformed pytest report event")
             continue
-        events_by_node[str(event["nodeid"])].append(event)
-    unexpected_events = set(events_by_node) - expected_nodes
+        nodeid = str(event["nodeid"])
+        report_type = event.get("report_type")
+        if report_type == "parent":
+            events_by_node[nodeid].append(event)
+        elif report_type == "subtest":
+            subtests_by_node[nodeid].append(event)
+        else:
+            errors.append(f"unknown pytest report type {report_type!r} for {nodeid}")
+    unexpected_events = (set(events_by_node) | set(subtests_by_node)) - expected_nodes
     if unexpected_events:
         errors.append(f"unexpected report node IDs: {sorted(unexpected_events)[:10]}")
 
     parent_outcomes: dict[str, str] = {}
+    parent_lifecycle_outcomes: dict[str, str] = {}
+    subtest_outcomes: Counter[str] = Counter()
+    subtest_event_count = 0
+    for nodeid, events in subtests_by_node.items():
+        for event in events:
+            subtest_event_count += 1
+            phase = event.get("when")
+            outcome = event.get("outcome")
+            context = event.get("subtest_context")
+            if phase != "call":
+                errors.append(f"subtest report has non-call phase {phase!r} for {nodeid}")
+            if outcome not in {"passed", "failed", "skipped"}:
+                errors.append(f"subtest report has unknown outcome {outcome!r} for {nodeid}")
+            else:
+                subtest_outcomes[str(outcome)] += 1
+            if not isinstance(context, dict) or not isinstance(context.get("kwargs"), dict):
+                errors.append(f"subtest report is missing structured context for {nodeid}")
+            if outcome == "skipped":
+                reason = str(event.get("longrepr", "")).lower()
+                context_text = json.dumps(context, ensure_ascii=False).lower() if isinstance(context, dict) else ""
+                if not any(allowed.lower() in reason or allowed.lower() in context_text
+                           for allowed in ALLOWED_SKIP_REASONS):
+                    unapproved = f"{nodeid} subtest {context_text[:160]}: {reason[:240]}"
+                    unapproved_skips.append(unapproved)
     for nodeid in sorted(expected_nodes):
         by_phase: dict[str, list[dict[str, object]]] = defaultdict(list)
         for event in events_by_node.get(nodeid, []):
@@ -335,14 +393,24 @@ def reconcile_pytest_batch(expected_nodes: set[str], junit_path: Path, ledger_pa
             errors.append(f"call report exists after non-passing setup for {nodeid}")
         phases = setup + call + teardown
         if any(event.get("outcome") in {"failed"} for event in phases):
-            parent_outcomes[nodeid] = "FAILED"
+            lifecycle_outcome = "FAILED"
         elif any(event.get("outcome") == "skipped" for event in phases):
-            parent_outcomes[nodeid] = "SKIPPED"
+            lifecycle_outcome = "SKIPPED"
         elif all(event.get("outcome") == "passed" for event in phases) and setup_outcome == "passed":
-            parent_outcomes[nodeid] = "PASSED"
+            lifecycle_outcome = "PASSED"
         else:
             errors.append(f"non-terminal or unknown phase result for {nodeid}")
-            parent_outcomes[nodeid] = "INCOMPLETE"
+            lifecycle_outcome = "INCOMPLETE"
+        parent_lifecycle_outcomes[nodeid] = lifecycle_outcome
+        node_subtests = subtests_by_node.get(nodeid, [])
+        if node_subtests and (setup_outcome != "passed" or len(call) != 1 or len(teardown) != 1):
+            errors.append(f"subtest reports lack one complete parent lifecycle for {nodeid}")
+        if lifecycle_outcome == "FAILED" or any(event.get("outcome") == "failed" for event in node_subtests):
+            parent_outcomes[nodeid] = "FAILED"
+        elif lifecycle_outcome == "SKIPPED" or any(event.get("outcome") == "skipped" for event in node_subtests):
+            parent_outcomes[nodeid] = "SKIPPED"
+        else:
+            parent_outcomes[nodeid] = lifecycle_outcome
 
     try:
         root = ET.parse(junit_path).getroot()
@@ -361,7 +429,6 @@ def reconcile_pytest_batch(expected_nodes: set[str], junit_path: Path, ledger_pa
         if key in key_to_node:
             errors.append(f"ambiguous JUnit identity for {nodeid}")
         key_to_node[key] = nodeid
-    unapproved_skips: list[str] = []
     direct_counts: Counter[str] = Counter()
     for case in testcase_elements:
         key = (case.attrib.get("classname", ""), case.attrib.get("name", ""))
@@ -396,18 +463,22 @@ def reconcile_pytest_batch(expected_nodes: set[str], junit_path: Path, ledger_pa
             )
     if unapproved_skips:
         errors.extend("unapproved skip " + item for item in unapproved_skips)
-    if aggregates["tests"] < len(testcase_elements):
-        errors.append("JUnit suite aggregate is smaller than direct testcase element count")
+    expected_aggregate_tests = len(expected_nodes) + subtest_event_count
+    if aggregates["tests"] != expected_aggregate_tests:
+        errors.append(
+            f"JUnit aggregate test count={aggregates['tests']} does not match "
+            f"parent nodes plus typed subtests={expected_aggregate_tests}"
+        )
     aggregate_direct_pairs = (
         ("failures", direct_counts["FAILED"]),
         ("errors", sum(bool(case.findall("error")) for case in testcase_elements)),
         ("skipped", direct_counts["SKIPPED"]),
     )
-    for aggregate_name, direct_count in aggregate_direct_pairs:
-        if aggregates[aggregate_name] < direct_count:
+    for aggregate_name, expected_count in aggregate_direct_pairs:
+        if aggregates[aggregate_name] != expected_count:
             errors.append(
                 f"JUnit aggregate {aggregate_name}={aggregates[aggregate_name]} "
-                f"is below direct testcase count={direct_count}"
+                f"does not match direct parent testcase outcomes={expected_count}"
             )
     if aggregates["failures"] or aggregates["errors"]:
         errors.append(
@@ -421,6 +492,10 @@ def reconcile_pytest_batch(expected_nodes: set[str], junit_path: Path, ledger_pa
         errors.append("batch has no passed parent test nodes")
     aggregates["direct_testcases"] = len(testcase_elements)
     aggregates["aggregate_extra_tests"] = aggregates["tests"] - len(testcase_elements)
+    aggregates["typed_subtest_reports"] = subtest_event_count
+    aggregates["subtest_passed"] = subtest_outcomes["passed"]
+    aggregates["subtest_failed"] = subtest_outcomes["failed"]
+    aggregates["subtest_skipped"] = subtest_outcomes["skipped"]
     aggregates["direct_passed"] = direct_counts["PASSED"]
     aggregates["direct_failed"] = direct_counts["FAILED"]
     aggregates["direct_skipped"] = direct_counts["SKIPPED"]
@@ -439,6 +514,7 @@ def reconcile_pytest_batch(expected_nodes: set[str], junit_path: Path, ledger_pa
     return {
         **aggregates,
         "parent_outcomes": parent_outcomes,
+        "parent_lifecycle_outcomes": parent_lifecycle_outcomes,
         "collected_node_ids": sorted(collected),
         "selected_node_ids": sorted(selected),
         "deselected_node_ids": sorted(deselected),

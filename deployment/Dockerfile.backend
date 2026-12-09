@@ -49,7 +49,7 @@ COPY backend/services/ /app/backend/services/
 COPY backend/storage/ /app/backend/storage/
 COPY src/mvtec_system/ /app/src/mvtec_system/
 COPY model/inference/ /app/model/inference/
-COPY scripts/run_training_worker.py scripts/build_patchcore_localization_artifacts.py /app/scripts/
+COPY scripts/run_training_worker.py scripts/build_patchcore_localization_artifacts.py scripts/verify_production_artifacts.py /app/scripts/
 
 RUN groupadd --gid 10001 inspectra \
     && useradd --uid 10001 --gid 10001 --home-dir /home/inspectra --create-home --shell /usr/sbin/nologin inspectra \

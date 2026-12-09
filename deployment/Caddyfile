@@ -1,0 +1,26 @@
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	encode zstd gzip
+
+	@api path /api /api/*
+	handle @api {
+		header Cache-Control "private, no-store"
+		reverse_proxy backend:8000
+	}
+
+	handle {
+		root * /srv
+		header {
+			Cache-Control "no-cache"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			X-Frame-Options "DENY"
+		}
+		try_files {path} {path}/ /index.html
+		file_server
+	}
+}

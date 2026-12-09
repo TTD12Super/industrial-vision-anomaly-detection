@@ -1,0 +1,123 @@
+name: inspectra-task2-2
+
+services:
+  backend:
+    image: inspectra-backend:task2.1
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile.backend
+      target: runtime
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 90s
+    expose:
+      - "8000"
+    env_file:
+      - ./.env.compose
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8000"
+      INSPECTRA_DEPLOYMENT_MODE: protected_cloud
+      INSPECTRA_ADMIN_ACCESS_MODE: protected_https
+      INSPECTRA_TRAINING_MANAGEMENT_ENABLED: "true"
+      PREDICTIONS_DIR: /var/lib/inspectra/predictions
+      INSPECTRA_TRAINING_MANAGEMENT_ROOT: /var/lib/inspectra/management
+      INSPECTRA_TRAINING_DINO_CACHE_DIR: /var/cache/inspectra/dinov2
+      TORCH_HOME: /var/cache/inspectra/torch
+      TMPDIR: /var/tmp/inspectra
+    volumes:
+      - type: volume
+        source: inspectra-state
+        target: /var/lib/inspectra
+      - type: volume
+        source: inspectra-cache
+        target: /var/cache/inspectra
+      - type: volume
+        source: inspectra-tmp
+        target: /var/tmp/inspectra
+      - type: bind
+        source: ${INSPECTRA_EXACT_KNN_HOST_PATH:?Set INSPECTRA_EXACT_KNN_HOST_PATH in deployment/.env.compose}
+        target: /opt/inspectra/artifacts/exact-knn
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${INSPECTRA_PATCHCORE_HOST_PATH:?Set INSPECTRA_PATCHCORE_HOST_PATH in deployment/.env.compose}
+        target: /opt/inspectra/artifacts/raw-patchcore
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - inspectra
+    healthcheck:
+      # Protected /api/health requires a verified Access identity; this is a
+      # private liveness probe for the listener, not model/database readiness.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; s=socket.create_connection(('127.0.0.1', 8000), timeout=2); s.close()"
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 120s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  caddy:
+    image: inspectra-caddy:task2.2
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile.caddy
+    user: "10001:10001"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${INSPECTRA_HTTP_PORT:-8080}:8080"
+    networks:
+      - inspectra
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+networks:
+  inspectra:
+    name: inspectra-task2-2
+
+volumes:
+  inspectra-state:
+    name: inspectra-task2-2-state
+  inspectra-cache:
+    name: inspectra-task2-2-cache
+  inspectra-tmp:
+    name: inspectra-task2-2-tmp

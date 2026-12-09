@@ -1,0 +1,22 @@
+# Keep the static site isolated from test fixtures and documentation.
+FROM caddy:2.10.2-alpine
+
+# The upstream binary carries cap_net_bind_service. Remove that file capability
+# because this container binds only 8080; otherwise no-new-privileges can make
+# exec fail with EPERM after Compose drops capabilities.
+RUN setcap -r /usr/bin/caddy
+
+COPY --chown=10001:10001 frontend/index.html /srv/index.html
+COPY --chown=10001:10001 frontend/src/ /srv/src/
+COPY --chown=10001:10001 deployment/Caddyfile /etc/caddy/Caddyfile
+
+# This image is served only behind Caddy, so explicitly select Task 1.3's
+# deployment-controlled same-origin API mode. Keep source frontend behavior
+# unchanged for separate-port local development.
+RUN sed -i 's#<meta name="inspectra-api-mode" content="auto" />#<meta name="inspectra-api-mode" content="same-origin" />#' /srv/index.html \
+    && grep -q '<meta name="inspectra-api-mode" content="same-origin" />' /srv/index.html
+
+USER 10001:10001
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

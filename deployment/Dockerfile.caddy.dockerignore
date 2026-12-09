@@ -1,0 +1,10 @@
+# Dockerfile-specific context: the Caddy image needs only static frontend
+# files and the reviewed proxy configuration. This excludes all other source,
+# tests, owner data, artifacts, environment files, and reports.
+**
+!frontend/
+!frontend/index.html
+!frontend/src/
+!frontend/src/**
+!deployment/
+!deployment/Caddyfile

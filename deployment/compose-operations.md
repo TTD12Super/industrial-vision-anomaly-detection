@@ -1,15 +1,135 @@
-# Compose startup and shutdown
+# Inspectra persistent storage and recovery
 
-This file documents the Task 2.2 local/reverse-proxy contract. The sample environment is intentionally not production-ready.
+## Filesystem layout
 
-1. Copy `compose.env.example` to `.env.compose` in this directory. Replace all placeholders with actual protected runtime configuration; keep `.env.compose` private and untracked and restrict it to the deployment operator (for example, `chmod 600 deployment/.env.compose` on Ubuntu).
-2. Point `INSPECTRA_EXACT_KNN_HOST_PATH` and `INSPECTRA_PATCHCORE_HOST_PATH` at the independently verified artifact directories. Both are mounted read-only. Keep the configured localization method disabled unless the raw PatchCore bundle is verified and intended to be enabled.
-3. Configure the private MongoDB URI. This Compose stack does not create or expose MongoDB.
-4. From the repository root, validate with `docker compose --env-file deployment/.env.compose -f deployment/compose.yaml config`.
-5. Build the small Caddy static image with `docker compose --env-file deployment/.env.compose -f deployment/compose.yaml build caddy`; the backend image is reused when already present. If the verified backend image is absent, build it explicitly with `docker compose --env-file deployment/.env.compose -f deployment/compose.yaml build backend`.
-6. Start using `docker compose --env-file deployment/.env.compose -f deployment/compose.yaml up -d --no-build`. Only Caddy is host-published, on loopback `127.0.0.1:8080` by default. FastAPI port 8000 has no host mapping.
-7. Check `docker compose --env-file deployment/.env.compose -f deployment/compose.yaml ps` and `docker compose --env-file deployment/.env.compose -f deployment/compose.yaml logs --tail=100 backend caddy`. The backend health check is listener liveness only; application readiness is separately reported by authenticated `/api/health` and depends on MongoDB and compatible AI artifacts.
-8. Open `http://127.0.0.1:8080`. The Caddy image's copied HTML explicitly selects same-origin API mode, so local reverse-proxy requests do not fall back to the browser's `localhost:8000`. `/api` and `/api/*` route to FastAPI; unknown API paths remain backend errors rather than frontend HTML.
-9. Graceful shutdown: `docker compose --env-file deployment/.env.compose -f deployment/compose.yaml stop --timeout 90`. Do not stop the stack during active training. This stop grace period and init process do not establish training-safe scheduled EC2 shutdown.
+For a single-volume EC2 layout, attach a dedicated EBS data volume and mount its ext4 or xfs filesystem at `/mnt/inspectra`. Do not format or mount a device until its EBS volume identity has been independently checked. Configure the mount by filesystem UUID in `/etc/fstab`; the Compose service must not start if that exact filesystem is absent.
 
-The host port is loopback-only so a host-installed Cloudflare Tunnel can later target `http://127.0.0.1:8080`; Cloudflare is not part of this stack. A future containerized tunnel must use an explicitly designed network path. This task's named volumes are Docker-local preparation, not an EBS backup/restore contract. Task 2.4 must map state and cache storage onto the intended persistent EBS filesystem and verify permissions, capacity, backup, and restore.
+```text
+/mnt/inspectra/                       EBS filesystem (UUID in .env.compose)
+├── state/                             UID/GID 10001; durable application state
+│   ├── predictions/                   prediction images and their resource files
+│   └── management/                    jobs.sqlite, registry.sqlite, activation.sqlite,
+│       ├── managed/                   imported managed datasets
+│       ├── upload-staging/            in-progress dataset imports
+│       ├── workers/candidates/        generated candidate artifacts
+│       └── evaluations/               evaluation receipts and outputs
+├── cache/                             UID/GID 10001; rebuildable/persistent caches
+│   ├── dinov2/                        managed-training DINO cache
+│   └── torch/hub/                     pinned Torch Hub source and weights
+├── tmp/                               UID/GID 10001; scratch, excluded from logical backups
+└── artifacts/                         frozen source bundles; mounted read-only in Backend
+    ├── exact-knn/
+    └── raw-patchcore/
+```
+
+MongoDB is a separate service and has a separate logical backup. The mounted application storage root contains predictions, SQLite state, datasets, candidate files, caches and scratch. The Exact-kNN and Raw PatchCore source files remain frozen and are mounted read-only into the container. Docker read-only mounts prevent container writes; keep the host artifact directories protected as well.
+
+The Backend runs as UID/GID `10001:10001`. Its persistent writable mounts are `/var/lib/inspectra`, `/var/cache/inspectra`, and `/var/tmp/inspectra`. The actual application paths are `PREDICTIONS_DIR=/var/lib/inspectra/predictions`, `INSPECTRA_TRAINING_MANAGEMENT_ROOT=/var/lib/inspectra/management`, and `INSPECTRA_TRAINING_DINO_CACHE_DIR=/var/cache/inspectra/dinov2`; `TORCH_HOME=/var/cache/inspectra/torch`. The management root also holds the jobs, model registry, and activation SQLite databases plus managed data, upload staging, worker candidates, and evaluation outputs. Temporary data is not an independent recovery source.
+
+## Provision and preflight the mount
+
+1. Create and mount the EBS filesystem through the separately reviewed EC2 procedure. Configure the host mount at `/mnt/inspectra` by UUID. The UUID used in `deployment/.env.compose` must be the UUID reported by `findmnt` for that exact mountpoint.
+2. Copy `deployment/compose.env.example` to the ignored `deployment/.env.compose`. Set `INSPECTRA_STORAGE_ROOT`, `INSPECTRA_STORAGE_UUID`, and the two artifact host paths to the mounted filesystem. Set the real protected-cloud secrets and MongoDB URI through the deployment secret process; never commit the completed file.
+3. After checking the EBS volume and filesystem identity, initialize the directories and UUID markers:
+
+   ```sh
+   sudo bash deployment/storage-preflight.sh init /mnt/inspectra '<filesystem-uuid>'
+   ```
+
+   Populate the two frozen artifact directories from the independently verified bundles. Keep the original frozen artifact manifests unchanged.
+4. Before every start or restart, run:
+
+   ```sh
+   sudo bash deployment/storage-preflight.sh check /mnt/inspectra '<filesystem-uuid>'
+   docker compose --env-file deployment/.env.compose -f deployment/compose.yaml config --quiet
+   docker compose --env-file deployment/.env.compose -f deployment/compose.yaml up -d --no-build
+   ```
+
+The preflight requires the mountpoint itself, an ext4/xfs filesystem, the expected UUID, UID/GID 10001 ownership for state/cache/tmp, non-group/world-writable directories, and both artifact directories. Compose uses required absolute source paths and `create_host_path: false`. A small container entrypoint also requires matching UUID marker files and writable mounts before it `exec`s the one-worker Uvicorn command. If a mount is missing or points at another filesystem, Backend exits before application startup; Caddy waits for Backend health. The UUID marker is a second guard, not a replacement for host mount verification.
+
+For a local filesystem smoke test, use a disposable storage root and matching synthetic marker files. Do not call that EBS verification: the host preflight is designed to require a real Linux mountpoint and UUID.
+
+## Consistent application-state backup
+
+State backup must be coordinated across SQLite metadata and the filesystem artifacts to which that metadata refers. Before backup, use the authorized management interface to confirm no training, evaluation, import, activation, or other state mutation is active. Stop Backend with its grace period, confirm all training workers have exited, and keep it stopped until the archive is complete. Do not use this procedure as a scheduled training-safe shutdown mechanism.
+
+Store archives on a separate backup filesystem or protected object storage, not under `/mnt/inspectra/state`. The script needs room for a staging copy and the compressed archive. It uses Python's SQLite online backup API for every SQLite database it finds, runs `PRAGMA quick_check`, hashes the complete payload tree, rejects symlinks, and excludes volume markers and SQLite WAL/SHM/journal sidecars. The quiescence requirement keeps jobs, registry, activation records, candidate files, datasets, and predictions at one application checkpoint.
+
+Run as UID/GID 10001 (or an equivalent account with write access to the backup destination):
+
+```sh
+python3 deployment/inspectra_state_backup.py backup \
+  --source /mnt/inspectra/state \
+  --archive /mnt/inspectra-backups/inspectra-state-UTC.tar.gz \
+  --confirm-quiesced
+python3 deployment/inspectra_state_backup.py verify \
+  --archive /mnt/inspectra-backups/inspectra-state-UTC.tar.gz
+```
+
+Never overwrite an existing archive. Verify the archive before off-host transfer. The tool excludes DINOv2/Torch caches, frozen model artifacts, and `/mnt/inspectra/tmp`; caches can be restored from their own backup or repopulated using the separately approved model-cache procedure. Keep the UUID marker out of the archive because a restored volume has a new filesystem UUID.
+
+## Isolated application-state restore
+
+Restore only to a new, empty path on a separately mounted recovery filesystem. Do not point `--destination` at the live state directory; the tool refuses an existing destination and validates every payload hash and SQLite database before publishing the restored directory.
+
+```sh
+python3 deployment/inspectra_state_backup.py restore \
+  --archive /mnt/inspectra-backups/inspectra-state-UTC.tar.gz \
+  --destination /mnt/inspectra-recovery/state.restore
+```
+
+Review the recovered file inventory and database integrity while the recovery stack is isolated. For a later cutover, stop all writers, preserve the existing state directory, move the verified restored directory into place on the same filesystem, then run `storage-preflight.sh init` with the recovery filesystem UUID to create its new markers and enforce UID/GID 10001 ownership. Start the recovery stack only after the marker and mount preflight pass. Never merge a restore into a live state tree.
+
+## Separate MongoDB backup and restore
+
+MongoDB data is not included in the EBS application-state archive. Back it up separately with MongoDB Database Tools, a protected credential source, and a write-quiescence window. For a standalone MongoDB deployment, pause application writes, stop Backend after confirming workers are idle, then dump the one configured database. For replica sets, choose a separately reviewed point-in-time method; `--oplog` has whole-replica-set scope and must not be mixed casually with a single-database dump.
+
+Example standalone logical backup (the tool prompts for the password; do not put it in shell history or process arguments):
+
+```sh
+mongodump --host '<private-mongo-host>' --port 27017 \
+  --username '<backup-user>' --password --authenticationDatabase admin \
+  --db '<configured-database>' --archive='/mnt/inspectra-backups/mongo-UTC.archive.gz' --gzip
+```
+
+Restore into a new, empty, separately named database on an isolated test/recovery MongoDB endpoint. Do not use `--drop`, do not target the production database, and verify collection counts and representative document checksums before any separately approved cutover.
+
+```sh
+mongorestore --host '<isolated-restore-host>' --port 27017 \
+  --username '<restore-user>' --password --authenticationDatabase admin \
+  --archive='/mnt/inspectra-backups/mongo-UTC.archive.gz' --gzip \
+  --nsFrom='<source-database>.*' --nsTo='<new-empty-restore-database>.*' --stopOnError
+```
+
+## Later EBS snapshot procedure
+
+No AWS resources were created for this task. For a later owner-approved AWS operation, verify the instance, EBS volume ID, mount UUID, and mountpoint; quiesce application writes and training; stop Backend; run `sync`; then freeze only the verified application-state mount around the authorized `CreateSnapshot` API call. Example for a reviewed volume ID (not executed here):
+
+```sh
+set -euo pipefail
+mountpoint=/mnt/inspectra
+volume_id='vol-REPLACE_AFTER_INDEPENDENT_VERIFICATION'
+snapshot_id=''
+frozen=0
+unfreeze() {
+  if [[ "$frozen" == 1 ]]; then
+    sudo fsfreeze --unfreeze "$mountpoint" || true
+    frozen=0
+  fi
+}
+trap unfreeze EXIT INT TERM
+sync
+sudo fsfreeze --freeze "$mountpoint"
+frozen=1
+snapshot_id=$(aws ec2 create-snapshot \
+  --volume-id "$volume_id" \
+  --description "Inspectra quiesced application state" \
+  --query SnapshotId --output text)
+unfreeze
+trap - EXIT INT TERM
+printf 'snapshot=%s volume=%s\n' "$snapshot_id" "$volume_id"
+```
+
+Record snapshot ID, source volume ID, filesystem UUID, timestamp, and application checkpoint. Restore testing must create a separate EBS volume from the snapshot, attach it to an isolated instance, mount it read-only first, and validate expected files and SQLite integrity before any writable recovery. MongoDB must use its own consistent backup or coordinated snapshot plan.
+
+This local Task 2.4 verifies bind-mount persistence and archive integrity only. It does not verify EBS provisioning, snapshot consistency, IAM, AWS restore, production MongoDB recovery, or EC2 performance.

@@ -1,5 +1,7 @@
 # Inspectra persistent storage and recovery
 
+For process restart, liveness/readiness interpretation, MongoDB outage response, and graceful service recovery, see [recovery-operations.md](recovery-operations.md).
+
 ## Filesystem layout
 
 For a single-volume EC2 layout, attach a dedicated EBS data volume and mount its ext4 or xfs filesystem at `/mnt/inspectra`. Do not format or mount a device until its EBS volume identity has been independently checked. Configure the mount by filesystem UUID in `/etc/fstab`; the Compose service must not start if that exact filesystem is absent.

@@ -28,6 +28,26 @@ require(torchvision.__version__ == "0.29.0+cpu", "unexpected torchvision build")
 require(torch.version.cuda is None, "CUDA runtime must not be present")
 subprocess.run([sys.executable, "-m", "pip", "check"], check=True)
 
+# The verifier imports the application in protected-cloud mode. Supply only
+# synthetic validation values so this import exercises the production settings
+# contract without inheriting or exposing any owner or deployment credentials.
+os.environ.update({
+    "APP_HOST": "0.0.0.0",
+    "INSPECTRA_DEPLOYMENT_MODE": "protected_cloud",
+    "INSPECTRA_ADMIN_ACCESS_MODE": "protected_https",
+    "INSPECTRA_TRAINING_MANAGEMENT_ENABLED": "true",
+    "INSPECTRA_ADMIN_TOKEN": "synthetic-ci-only-token-not-valid-in-production-0001",
+    "INSPECTRA_TRAINING_MANAGEMENT_ROOT": "/tmp/inspectra-ci-management",
+    "INSPECTRA_TRAINING_DINO_CACHE_DIR": "/tmp/inspectra-ci-dino-cache",
+    "INSPECTRA_TRAINING_NAMESPACE": "ci-smoke",
+    "INSPECTRA_ACCESS_ISSUER": "https://access.example.test",
+    "INSPECTRA_ACCESS_AUDIENCE": "synthetic-ci-audience-0001",
+    "INSPECTRA_ACCESS_OPERATOR_EMAILS": '["operator@example.test","admin@example.test"]',
+    "INSPECTRA_ACCESS_ADMIN_EMAILS": '["admin@example.test"]',
+    "INSPECTRA_ALLOWED_BROWSER_ORIGINS": "https://inspectra.example.test",
+    "CORS_ORIGINS": "https://inspectra.example.test",
+})
+
 # Exercise a native torchvision operator without loading data or weights.
 boxes = torch.tensor([[0, 0, 10, 10], [1, 1, 9, 9]], dtype=torch.float32)
 scores = torch.tensor([0.9, 0.8], dtype=torch.float32)

@@ -28,7 +28,7 @@ for test_path in "${tests[@]}"; do
 done
 docker run --rm --network none --read-only --user 10001:10001 \
   --cap-drop ALL --security-opt no-new-privileges:true \
-  --tmpfs /tmp:rw,size=768m,mode=1777,uid=10001,gid=10001 \
+  --tmpfs /tmp:rw,size=4g,mode=1777,uid=10001,gid=10001 \
   --mount "type=bind,source=$PWD/deployment/ci,target=/ci,readonly" \
   --env PYTHONDONTWRITEBYTECODE=1 --env TMPDIR=/tmp \
   --entrypoint python "$image" /ci/run_focused_tests.py "${tests[@]}"

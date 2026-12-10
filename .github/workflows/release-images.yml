@@ -11,9 +11,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  frontend-tests:
+    name: Frontend tests (read-only)
+    if: github.ref == 'refs/heads/release/inspectra-task3-1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout approved release-branch revision without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Node.js 24.13.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.13.0
+          package-manager-cache: false
+
+      - name: Run complete frontend test inventory
+        run: node deployment/ci/run_frontend_tests.mjs
+
   qualify-and-publish:
     name: Qualify then publish immutable image digests
     if: github.ref == 'refs/heads/release/inspectra-task3-1'
+    needs: frontend-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     environment:
@@ -153,7 +177,7 @@ jobs:
 
       - name: Push qualified immutable tags and record registry digests
         id: publish
-        if: ${{ success() && steps.preflight.outcome == 'success' && steps.compose_policy.outcome == 'success' && steps.build_backend_images.outcome == 'success' && steps.backend_runtime_smoke.outcome == 'success' && steps.backend_image_security.outcome == 'success' && steps.focused_tests.outcome == 'success' && steps.deployment_tests.outcome == 'success' && steps.caddy_validation.outcome == 'success' && steps.caddy_image_security.outcome == 'success' }}
+        if: ${{ success() && needs.frontend-tests.result == 'success' && steps.preflight.outcome == 'success' && steps.compose_policy.outcome == 'success' && steps.build_backend_images.outcome == 'success' && steps.backend_runtime_smoke.outcome == 'success' && steps.backend_image_security.outcome == 'success' && steps.focused_tests.outcome == 'success' && steps.deployment_tests.outcome == 'success' && steps.caddy_validation.outcome == 'success' && steps.caddy_image_security.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail

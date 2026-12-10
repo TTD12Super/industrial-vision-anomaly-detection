@@ -21,12 +21,14 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout without persisted credentials
+        id: checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
           fetch-depth: 1
 
       - name: Record runner resources and enforce disk budget
+        id: preflight
         shell: bash
         run: |
           set -euo pipefail
@@ -41,6 +43,7 @@ jobs:
           docker compose version
 
       - name: Render and verify Compose boundary
+        id: compose_policy
         shell: bash
         run: |
           set -euo pipefail
@@ -60,48 +63,61 @@ jobs:
           docker buildx inspect --bootstrap
 
       - name: Clean build official Backend runtime image
+        id: backend_runtime_build
         shell: bash
         run: |
           bash deployment/ci/run_build_with_disk_guard.sh backend-runtime 4294967296 -- \
             docker buildx build --load --platform linux/amd64 --target runtime \
             --tag "inspectra-backend:ci-${GITHUB_SHA}" -f deployment/Dockerfile.backend .
+          docker image inspect --format='Backend runtime image: ID={{.Id}} OS={{.Os}} arch={{.Architecture}} user={{.Config.User}}' "inspectra-backend:ci-${GITHUB_SHA}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Clean build official Backend test image
+        id: backend_test_build
         shell: bash
         run: |
           bash deployment/ci/run_build_with_disk_guard.sh backend-test 4294967296 -- \
             docker buildx build --load --platform linux/amd64 --target test \
             --tag "inspectra-backend:ci-test-${GITHUB_SHA}" -f deployment/Dockerfile.backend .
+          docker image inspect --format='Backend test image: ID={{.Id}} OS={{.Os}} arch={{.Architecture}} user={{.Config.User}}' "inspectra-backend:ci-test-${GITHUB_SHA}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Clean build official Caddy image
+        id: caddy_build
         shell: bash
         run: |
           bash deployment/ci/run_build_with_disk_guard.sh caddy 4294967296 -- \
             docker buildx build --load --platform linux/amd64 \
             --tag "inspectra-caddy:ci-${GITHUB_SHA}" -f deployment/Dockerfile.caddy .
+          docker image inspect --format='Caddy image: ID={{.Id}} OS={{.Os}} arch={{.Architecture}} user={{.Config.User}}' "inspectra-caddy:ci-${GITHUB_SHA}" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Verify Backend runtime contents and imports
+      - name: Verify Backend runtime imports and writable paths
+        id: backend_runtime_smoke
+        if: ${{ always() && steps.backend_runtime_build.outcome == 'success' }}
+        shell: bash
+        run: |
+          bash deployment/ci/verify_backend_image.sh smoke "inspectra-backend:ci-${GITHUB_SHA}"
+
+      - name: Verify Backend image metadata and history security
+        id: backend_image_security
+        if: ${{ always() && steps.backend_runtime_build.outcome == 'success' }}
+        shell: bash
+        run: bash deployment/ci/verify_backend_image.sh metadata "inspectra-backend:ci-${GITHUB_SHA}"
+
+      - name: Validate Caddy configuration
+        id: caddy_validation
+        if: ${{ always() && steps.caddy_build.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
-          image="inspectra-backend:ci-${GITHUB_SHA}"
+          image="inspectra-caddy:ci-${GITHUB_SHA}"
           docker run --rm --network none --read-only --user 10001:10001 \
             --cap-drop ALL --security-opt no-new-privileges:true \
-            --tmpfs /tmp:rw,size=256m,mode=1777,uid=10001,gid=10001 \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/deployment/ci,target=/ci,readonly" \
-            --env PYTHONDONTWRITEBYTECODE=1 --env TMPDIR=/tmp \
-            --env TORCH_HOME=/tmp/torch --env HF_HUB_OFFLINE=1 --env TRANSFORMERS_OFFLINE=1 \
-            --entrypoint python "$image" /ci/verify_backend_image.py
-          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
-          test "$(docker image inspect --format '{{.Config.User}}' "$image")" = 10001:10001
-          command=$(docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' "$image")
-          grep -q '"1"' <<<"$command"
-          ! grep -q -- '--reload' <<<"$command"
-          if docker history --no-trunc "$image" | grep -Eiq '(INSPECTRA_ADMIN_TOKEN|CF-Access-Client-Secret|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)'; then
-            echo 'Credential-like material found in Backend image history.' >&2; exit 1
-          fi
+            --tmpfs /tmp:rw,size=64m,mode=1777,uid=10001,gid=10001 \
+            --env XDG_DATA_HOME=/tmp/caddy-data --env XDG_CONFIG_HOME=/tmp/caddy-config \
+            --entrypoint caddy "$image" validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
-      - name: Verify Caddy image security metadata
+      - name: Verify Caddy image security metadata and contents
+        id: caddy_image_security
+        if: ${{ always() && steps.caddy_build.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -111,11 +127,6 @@ jobs:
           command=$(docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' "$image")
           grep -q 'caddy' <<<"$command"
           docker run --rm --network none --read-only --user 10001:10001 \
-            --cap-drop ALL --security-opt no-new-privileges:true \
-            --tmpfs /tmp:rw,size=64m,mode=1777,uid=10001,gid=10001 \
-            --env XDG_DATA_HOME=/tmp/caddy-data --env XDG_CONFIG_HOME=/tmp/caddy-config \
-            --entrypoint caddy "$image" validate --config /etc/caddy/Caddyfile --adapter caddyfile
-          docker run --rm --network none --read-only --user 10001:10001 \
             --cap-drop ALL --security-opt no-new-privileges:true --entrypoint sh "$image" -ec \
             'test -s /srv/index.html; test -d /srv/src; ! find /srv -type f \( -name "*.pem" -o -name "*.key" -o -name "*.sqlite" -o -name "*.db" -o -name "*.pt" -o -name "*.pth" \) -print -quit | grep -q .'
           if docker history --no-trunc "$image" | grep -Eiq '(INSPECTRA_ADMIN_TOKEN|CF-Access-Client-Secret|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)'; then
@@ -123,10 +134,14 @@ jobs:
           fi
 
       - name: Run focused synthetic regression suites in test image
+        id: focused_tests
+        if: ${{ always() && steps.backend_test_build.outcome == 'success' }}
         shell: bash
         run: bash deployment/ci/run_focused_tests.sh "inspectra-backend:ci-test-${GITHUB_SHA}"
 
       - name: Run standard-library deployment backup tests
+        id: deployment_tests
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
         shell: bash
         run: python3 -m unittest deployment.tests.test_inspectra_state_backup deployment.tests.test_ci_compose_policy -v
 

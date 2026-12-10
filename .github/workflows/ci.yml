@@ -27,6 +27,16 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
+      - name: Set up Node.js 24.13.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.13.0
+          package-manager-cache: false
+
+      - name: Run complete frontend test inventory
+        id: frontend_tests
+        run: node deployment/ci/run_frontend_tests.mjs
+
       - name: Record runner resources and enforce disk budget
         id: preflight
         shell: bash

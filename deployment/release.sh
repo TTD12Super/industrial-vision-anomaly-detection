@@ -20,6 +20,7 @@ esac
 [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || { echo "Deployment runner must be Linux x86_64." >&2; exit 64; }
 [[ ${EUID:-$(id -u)} -eq 0 ]] || { echo "Run as root so storage and Docker state checks are authoritative." >&2; exit 77; }
 [[ -f "$env_file" && ! -L "$env_file" ]] || { echo "Protected Compose environment file is missing or redirected." >&2; exit 78; }
+env_file=$(realpath -e -- "$env_file") || { echo "Protected Compose environment file cannot be resolved." >&2; exit 78; }
 [[ -f "$access_curl_config" && ! -L "$access_curl_config" ]] || { echo "Access curl configuration is missing or redirected." >&2; exit 78; }
 for file in "$env_file" "$access_curl_config"; do
   owner=$(stat -c '%u' -- "$file")
@@ -80,8 +81,11 @@ write_state() {
   python3 - "$release_state" "$1" "$2" "$3" "$4" <<'PY'
 import json, os, sys, tempfile
 root, backend, caddy, previous_backend, previous_caddy = sys.argv[1:]
+if bool(previous_backend) != bool(previous_caddy):
+    raise SystemExit("Previous release checkpoint must contain both images or neither")
 data = {"current": {"backend": backend, "caddy": caddy},
-        "previous": {"backend": previous_backend, "caddy": previous_caddy}}
+        "previous": ({"backend": previous_backend, "caddy": previous_caddy}
+                     if previous_backend else None)}
 fd, name = tempfile.mkstemp(prefix=".release-", dir=root)
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -99,11 +103,18 @@ except BaseException:
 PY
 }
 
-[[ -f "$state_file" && ! -L "$state_file" ]] || { echo "No valid current release checkpoint; initialize it from a reviewed running digest deployment." >&2; exit 78; }
-[[ $(stat -c '%u:%g:%a' "$state_file") == 0:0:600 ]] || { echo "Release checkpoint must be root-owned mode 0600." >&2; exit 78; }
-mapfile -t current_refs < <(read_pair current)
-[[ ${#current_refs[@]} -eq 2 ]] || { echo "No valid current release checkpoint; initialize it from a reviewed running digest deployment." >&2; exit 78; }
-old_backend=${current_refs[0]}; old_caddy=${current_refs[1]}
+bootstrap=0
+if [[ -e "$state_file" || -L "$state_file" ]]; then
+  [[ -f "$state_file" && ! -L "$state_file" ]] || { echo "Release checkpoint is not a regular file." >&2; exit 78; }
+  [[ $(stat -c '%u:%g:%a' "$state_file") == 0:0:600 ]] || { echo "Release checkpoint must be root-owned mode 0600." >&2; exit 78; }
+  mapfile -t current_refs < <(read_pair current)
+  [[ ${#current_refs[@]} -eq 2 ]] || { echo "No valid current release checkpoint." >&2; exit 78; }
+  old_backend=${current_refs[0]}; old_caddy=${current_refs[1]}
+else
+  [[ "$action" == deploy ]] || { echo "Rollback requires an existing release checkpoint." >&2; exit 78; }
+  bootstrap=1
+  old_backend=""; old_caddy=""
+fi
 if [[ "$action" == deploy ]]; then
   validate_ref backend "$requested_backend"
   validate_ref caddy "$requested_caddy"
@@ -116,7 +127,7 @@ fi
 
 validate_compose() {
   local backend=$1 caddy=$2 rendered
-  rendered=$(INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
+  rendered=$(INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
     docker compose --env-file "$env_file" -f "$compose_file" config --format json)
   printf '%s\n' "$rendered" | python3 deployment/ci/verify_compose_policy.py
 }
@@ -137,7 +148,7 @@ wait_health() {
     all_healthy=1
     for service in backend caddy; do
       id=$(INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
-        docker compose --env-file "$env_file" -f "$compose_file" ps -q "$service")
+        INSPECTRA_RUNTIME_ENV_FILE="$env_file" docker compose --env-file "$env_file" -f "$compose_file" ps -q "$service")
       if [[ -z "$id" ]]; then all_healthy=0; continue; fi
       status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")
       if [[ "$status" != healthy ]]; then
@@ -152,11 +163,16 @@ wait_health() {
   return 1
 }
 wait_authenticated_readiness() {
-  local url=${readiness_url%/}/api/health status attempt
+  local url=${readiness_url%/}/api/health status attempt remaining request_timeout
+  local deadline=$((SECONDS + 300))
   health_tmp=$(mktemp /run/inspectra-health.XXXXXX)
   chmod 0600 "$health_tmp"
   for ((attempt=0; attempt<60; attempt++)); do
-    status=$(curl --config "$access_curl_config" --max-time 12 --silent --show-error \
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || break
+    request_timeout=12
+    (( remaining < request_timeout )) && request_timeout=$remaining
+    status=$(curl --config "$access_curl_config" --max-time "$request_timeout" --silent --show-error \
       --output "$health_tmp" --write-out '%{http_code}' "$url" 2>/dev/null || true)
     if [[ "$status" == 200 ]] && python3 - "$health_tmp" <<'PY'
 import json, sys
@@ -174,7 +190,9 @@ PY
       rm -f "$health_tmp"; health_tmp=""
       return 0
     fi
-    sleep 5
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || break
+    (( remaining < 5 )) && sleep "$remaining" || sleep 5
   done
   rm -f "$health_tmp"; health_tmp=""
   echo "Authenticated application readiness did not pass; response body withheld." >&2
@@ -182,23 +200,56 @@ PY
 }
 apply_pair() {
   local backend=$1 caddy=$2
-  INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
+  if ! INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
     timeout --signal=TERM --kill-after=20s 600s \
-    docker compose --env-file "$env_file" -f "$compose_file" pull backend caddy
-  docker image inspect "$backend" >/dev/null
-  docker image inspect "$caddy" >/dev/null
-  verify_pair_revision "$backend" "$caddy"
-  INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
+    docker compose --env-file "$env_file" -f "$compose_file" pull backend caddy; then
+    echo "Image pull failed; this pair was not activated." >&2; return 1
+  fi
+  if ! docker image inspect "$backend" >/dev/null || ! docker image inspect "$caddy" >/dev/null; then
+    echo "Required digest image is not present after pull; this pair was not activated." >&2; return 1
+  fi
+  if ! verify_pair_revision "$backend" "$caddy"; then
+    echo "Source-revision validation failed; this pair was not activated." >&2; return 1
+  fi
+  if ! INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
     timeout --signal=TERM --kill-after=20s 120s \
-    docker compose --env-file "$env_file" -f "$compose_file" up --detach --no-build
-  wait_health "$backend" "$caddy"
-  wait_authenticated_readiness
+    docker compose --env-file "$env_file" -f "$compose_file" up --detach --no-build; then
+    echo "Compose activation failed for this image pair." >&2; return 1
+  fi
+  if ! wait_health "$backend" "$caddy"; then
+    echo "Service liveness verification failed." >&2; return 1
+  fi
+  if ! wait_authenticated_readiness; then
+    echo "Authenticated application readiness failed." >&2; return 1
+  fi
+  return 0
 }
 
 if apply_pair "$new_backend" "$new_caddy"; then
-  write_state "$new_backend" "$new_caddy" "$old_backend" "$old_caddy"
-  echo "Release accepted by liveness and authenticated readiness; persistent storage was retained."
-  exit 0
+  if write_state "$new_backend" "$new_caddy" "$old_backend" "$old_caddy"; then
+    if (( bootstrap )); then
+      echo "Initial release recorded only after liveness and authenticated readiness passed; persistent storage was retained."
+    else
+      echo "Release accepted by liveness and authenticated readiness; persistent storage was retained."
+    fi
+    exit 0
+  fi
+  echo "Release state could not be recorded after readiness; attempting to restore the previously recorded image pair." >&2
+  if (( bootstrap )); then
+    echo "Initial deployment is healthy but has no release checkpoint; preserve state and initialize it only after operator review." >&2
+    exit 70
+  fi
+  if apply_pair "$old_backend" "$old_caddy"; then
+    echo "Previous release restored after checkpoint-write failure; persistent storage was retained." >&2
+    exit 1
+  fi
+  echo "Checkpoint write and automatic image rollback both failed. Preserve persistent state and investigate." >&2
+  exit 70
+fi
+
+if (( bootstrap )); then
+  echo "Initial deployment failed readiness; no release checkpoint was recorded and no prior pair exists for automatic rollback. Preserve state and investigate." >&2
+  exit 1
 fi
 
 echo "New image pair failed health/readiness; restoring previous image digests." >&2

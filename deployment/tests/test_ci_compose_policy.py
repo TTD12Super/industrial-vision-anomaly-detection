@@ -9,6 +9,7 @@ import unittest
 
 POLICY = Path(__file__).parents[1] / "ci" / "verify_compose_policy.py"
 RUNNER = Path(__file__).parents[1] / "ci" / "run_focused_tests.py"
+DEPLOYMENT = Path(__file__).parents[1]
 
 
 def valid_config() -> dict:
@@ -64,6 +65,49 @@ class ComposePolicyTests(unittest.TestCase):
         config = valid_config()
         config["services"]["backend"]["command"][-1] = "2"
         self.assertNotEqual(self.check_config(config).returncode, 0)
+
+    def test_backend_receives_the_selected_single_runtime_environment_file(self) -> None:
+        compose = (DEPLOYMENT / "compose.yaml").read_text(encoding="utf-8")
+        example = (DEPLOYMENT / "compose.env.example").read_text(encoding="utf-8")
+        self.assertIn("${INSPECTRA_RUNTIME_ENV_FILE:-./.env.compose}", compose)
+        self.assertIn("INSPECTRA_RUNTIME_ENV_FILE=./.env.compose", example)
+
+    def test_release_pair_steps_fail_closed_before_activation(self) -> None:
+        script = (DEPLOYMENT / "release.sh").read_text(encoding="utf-8")
+        start = script.index("apply_pair() {")
+        end = script.index("\n}\n\nif apply_pair", start)
+        apply_pair = script[start:end]
+        pull = apply_pair.index("if ! INSPECTRA_RUNTIME_ENV_FILE=")
+        inspect = apply_pair.index("if ! docker image inspect")
+        revision = apply_pair.index("if ! verify_pair_revision")
+        activation_timeout = apply_pair.index("120s", pull)
+        activation = apply_pair.index("docker compose --env-file", activation_timeout)
+        liveness = apply_pair.index("if ! wait_health")
+        readiness = apply_pair.index("if ! wait_authenticated_readiness")
+        self.assertLess(pull, inspect)
+        self.assertLess(inspect, revision)
+        self.assertLess(revision, activation)
+        self.assertLess(activation, liveness)
+        self.assertLess(liveness, readiness)
+        self.assertIn("this pair was not activated.", apply_pair)
+
+    def test_initial_release_state_is_written_only_after_readiness(self) -> None:
+        script = (DEPLOYMENT / "release.sh").read_text(encoding="utf-8")
+        success = script.index('if apply_pair "$new_backend" "$new_caddy"; then')
+        write = script.index('if write_state "$new_backend"', success)
+        failure = script.index('if (( bootstrap )); then', write)
+        self.assertLess(success, write)
+        self.assertLess(write, failure)
+        self.assertIn("no release checkpoint was recorded", script)
+
+    def test_authenticated_readiness_has_a_five_minute_wall_clock_deadline(self) -> None:
+        script = (DEPLOYMENT / "release.sh").read_text(encoding="utf-8")
+        start = script.index("wait_authenticated_readiness() {")
+        end = script.index("\n}\napply_pair()", start)
+        readiness = script[start:end]
+        self.assertIn("deadline=$((SECONDS + 300))", readiness)
+        self.assertIn("remaining=$((deadline - SECONDS))", readiness)
+        self.assertIn('--max-time "$request_timeout"', readiness)
 
     def test_pytest_junit_contract_requires_real_passes_and_no_unapproved_skips(self) -> None:
         import importlib.util

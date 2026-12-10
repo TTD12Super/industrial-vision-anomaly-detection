@@ -28,7 +28,10 @@ services:
     expose:
       - "8000"
     env_file:
-      - ./.env.compose
+      # Use the same protected file supplied with `docker compose --env-file`.
+      # Set this to an absolute path on hosts; the relative default is for the
+      # repository-local development copy beside this Compose file.
+      - ${INSPECTRA_RUNTIME_ENV_FILE:-./.env.compose}
     environment:
       APP_HOST: 0.0.0.0
       APP_PORT: "8000"

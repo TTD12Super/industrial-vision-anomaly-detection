@@ -31,7 +31,7 @@ The Backend runs as UID/GID `10001:10001`. Its persistent writable mounts are `/
 ## Provision and preflight the mount
 
 1. Create and mount the EBS filesystem through the separately reviewed EC2 procedure. Configure the host mount at `/mnt/inspectra` by UUID. The UUID used in `deployment/.env.compose` must be the UUID reported by `findmnt` for that exact mountpoint.
-2. Copy `deployment/compose.env.example` to the ignored `deployment/.env.compose`. Set `INSPECTRA_STORAGE_ROOT`, `INSPECTRA_STORAGE_UUID`, both digest-pinned image references (`INSPECTRA_BACKEND_IMAGE` and `INSPECTRA_CADDY_IMAGE`), and the two artifact host paths to the mounted filesystem. Set the real protected-cloud secrets and MongoDB URI through the deployment secret process; never commit the completed file.
+2. For local operation, copy `deployment/compose.env.example` to the ignored `deployment/.env.compose` and retain `INSPECTRA_RUNTIME_ENV_FILE=./.env.compose`. On EC2, use one protected file outside the checkout (for example `/etc/inspectra/compose.env`) and set `INSPECTRA_RUNTIME_ENV_FILE` inside it to that same absolute path. The release script passes that exact path both to Compose interpolation and to the Backend service `env_file`, preventing configuration drift. Set storage root/UUID, both digest-pinned image references (`INSPECTRA_BACKEND_IMAGE` and `INSPECTRA_CADDY_IMAGE`), artifact host paths, MongoDB settings and protected-cloud configuration through the approved secret process; never commit the completed file.
 3. After checking the EBS volume and filesystem identity, initialize the directories and UUID markers:
 
    ```sh
@@ -43,9 +43,11 @@ The Backend runs as UID/GID `10001:10001`. Its persistent writable mounts are `/
 
    ```sh
    sudo bash deployment/storage-preflight.sh check /mnt/inspectra '<filesystem-uuid>'
-   docker compose --env-file deployment/.env.compose -f deployment/compose.yaml config --quiet
-   docker compose --env-file deployment/.env.compose -f deployment/compose.yaml up -d --no-build
+   INSPECTRA_RUNTIME_ENV_FILE="$PWD/deployment/.env.compose" docker compose --project-directory deployment --env-file deployment/.env.compose -f deployment/compose.yaml config --quiet
+   INSPECTRA_RUNTIME_ENV_FILE="$PWD/deployment/.env.compose" docker compose --project-directory deployment --env-file deployment/.env.compose -f deployment/compose.yaml up -d --no-build
    ```
+
+   For EC2 use the absolute protected path in both places: `INSPECTRA_RUNTIME_ENV_FILE=/etc/inspectra/compose.env docker compose --project-directory deployment --env-file /etc/inspectra/compose.env -f deployment/compose.yaml ...`. Do not fall back to a checkout-local environment file in production.
 
 The preflight requires the mountpoint itself, an ext4/xfs filesystem, the expected UUID, UID/GID 10001 ownership for state/cache/tmp, non-group/world-writable directories, and both artifact directories. Compose uses required absolute source paths and `create_host_path: false`. A small container entrypoint also requires matching UUID marker files and writable mounts before it `exec`s the one-worker Uvicorn command. If a mount is missing or points at another filesystem, Backend exits before application startup; Caddy waits for Backend health. The UUID marker is a second guard, not a replacement for host mount verification.
 
@@ -53,7 +55,7 @@ For a local filesystem smoke test, use a disposable storage root and matching sy
 
 ## Consistent application-state backup
 
-State backup must be coordinated across SQLite metadata and the filesystem artifacts to which that metadata refers. Before backup, use the authorized management interface to confirm no training, evaluation, import, activation, or other state mutation is active. Stop Backend with its grace period, confirm all training workers have exited, and keep it stopped until the archive is complete. Do not use this procedure as a scheduled training-safe shutdown mechanism.
+State backup must be coordinated across SQLite metadata and the filesystem artifacts to which that metadata refers. Before backup, an operator must confirm no training, evaluation, import, activation, or other state mutation is active; the current deployment tooling does not provide a race-free host lock against new application mutations. Stop Backend with its grace period, confirm all training workers have exited, and keep it stopped until the archive is complete. Do not use this procedure as a scheduled training-safe shutdown mechanism.
 
 Store archives on a separate backup filesystem or protected object storage, not under `/mnt/inspectra/state`. The script needs room for a staging copy and the compressed archive. It uses Python's SQLite online backup API for every SQLite database it finds, runs `PRAGMA quick_check`, hashes the complete payload tree, rejects symlinks, and excludes volume markers and SQLite WAL/SHM/journal sidecars. The quiescence requirement keeps jobs, registry, activation records, candidate files, datasets, and predictions at one application checkpoint.
 

@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+scratch_base=${RUNNER_TEMP:-/tmp}
+scratch_root=$(mktemp -d "$scratch_base/inspectra-release-mock.XXXXXX")
+cleanup() {
+  case "$(realpath -m -- "$scratch_root")" in
+    "$(realpath -m -- "$scratch_base")"/inspectra-release-mock.*)
+      sudo rm -rf -- "$scratch_root" ;;
+    *) echo "Refusing cleanup outside task-owned scratch root." >&2; return 1 ;;
+  esac
+}
+trap cleanup EXIT
+
+readonly OLD_REV=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+readonly NEW_REV=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+readonly OLD_BACKEND="ghcr.io/ttd12super/inspectra-backend@sha256:$(printf '1%.0s' {1..64})"
+readonly OLD_CADDY="ghcr.io/ttd12super/inspectra-caddy@sha256:$(printf '2%.0s' {1..64})"
+readonly NEW_BACKEND="ghcr.io/ttd12super/inspectra-backend@sha256:$(printf '3%.0s' {1..64})"
+readonly NEW_CADDY="ghcr.io/ttd12super/inspectra-caddy@sha256:$(printf '4%.0s' {1..64})"
+
+make_case() {
+  local name=$1 with_checkpoint=$2
+  CASE_ROOT="$scratch_root/$name"
+  REPO="$CASE_ROOT/repo"
+  MOCK_BIN="$CASE_ROOT/mock-bin"
+  STORAGE="$CASE_ROOT/storage"
+  STATE="$STORAGE/.inspectra-release-state"
+  mkdir -p "$REPO/deployment/ci" "$MOCK_BIN" "$STORAGE/state" "$STORAGE/cache" "$STORAGE/tmp"
+  cp "$repo_root/deployment/release.sh" "$REPO/deployment/release.sh"
+  cp "$repo_root/deployment/ci/verify_compose_policy.py" "$REPO/deployment/ci/verify_compose_policy.py"
+  : > "$REPO/deployment/compose.yaml"
+  cat > "$REPO/deployment/storage-preflight.sh" <<'SH'
+#!/bin/sh
+exit 0
+SH
+  ENV_FILE="$CASE_ROOT/compose.env"
+  ACCESS_FILE="$CASE_ROOT/access.curl"
+  DOCKER_LOG="$CASE_ROOT/docker.log"
+  CURL_COUNT="$CASE_ROOT/curl.count"
+  OUTPUT="$CASE_ROOT/output.log"
+  MOCK_CONFIG="$CASE_ROOT/compose.json"
+  cat > "$MOCK_CONFIG" <<'JSON'
+{"services":{"backend":{"init":true,"ports":[],"expose":["8000"],"command":["python","-m","uvicorn","backend.main:app","--workers","1"],"volumes":[{"target":"/opt/inspectra/artifacts/exact-knn","read_only":true},{"target":"/opt/inspectra/artifacts/raw-patchcore","read_only":true}]},"caddy":{"init":true,"read_only":true,"ports":[{"host_ip":"127.0.0.1","target":8080}],"depends_on":{"backend":{"condition":"service_healthy"}}}}}
+JSON
+  printf 'INSPECTRA_RUNTIME_ENV_FILE=%s\n' "$ENV_FILE" > "$ENV_FILE"
+  printf 'header = "Cookie: CF_Authorization=synthetic-ci-only"\n' > "$ACCESS_FILE"
+  printf 'synthetic persistent marker\n' > "$STORAGE/state/preserve.txt"
+  sudo chown root:root "$ENV_FILE" "$ACCESS_FILE"
+  sudo chmod 600 "$ENV_FILE" "$ACCESS_FILE"
+  if [[ $with_checkpoint == yes ]]; then
+    sudo install -d -o root -g root -m 0700 "$STATE"
+    sudo python3 - "$STATE/releases.json" "$OLD_BACKEND" "$OLD_CADDY" <<'PY'
+import json, os, sys
+path, backend, caddy = sys.argv[1:]
+previous = {"backend": backend, "caddy": caddy}
+with open(path, "w", encoding="utf-8") as stream:
+    json.dump({"current": previous, "previous": previous}, stream)
+os.chmod(path, 0o600)
+PY
+  fi
+
+  cat > "$MOCK_BIN/bash" <<'SH'
+#!/bin/bash
+if [[ ${1:-} == deployment/storage-preflight.sh ]]; then exit 0; fi
+exec /bin/bash "$@"
+SH
+  cat > "$MOCK_BIN/sleep" <<'SH'
+#!/bin/sh
+exit 0
+SH
+  cat > "$MOCK_BIN/docker" <<'SH'
+#!/bin/bash
+printf '%s|%s|%s\n' "${INSPECTRA_BACKEND_IMAGE:-}" "${INSPECTRA_CADDY_IMAGE:-}" "$*" >> "$MOCK_DOCKER_LOG"
+if [[ $1 == compose && $* == *"config --format json"* ]]; then cat "$MOCK_CONFIG"; exit 0; fi
+if [[ $1 == compose && $* == *" pull backend caddy"* ]]; then
+  [[ ${MOCK_PULL_FAIL_NEW:-0} != 1 || ${INSPECTRA_BACKEND_IMAGE:-} != "$MOCK_NEW_BACKEND" ]] || exit 31
+  exit 0
+fi
+if [[ $1 == image && $2 == inspect ]]; then
+  ref=${!#}
+  [[ ${MOCK_INSPECT_FAIL_NEW:-0} != 1 || $ref != "$MOCK_NEW_BACKEND" ]] || exit 32
+  if [[ $ref == "$MOCK_NEW_BACKEND" ]]; then
+    printf '%s\n' "$MOCK_NEW_REV"
+  elif [[ $ref == "$MOCK_NEW_CADDY" && ${MOCK_REVISION_MISMATCH:-0} == 1 ]]; then
+    printf '%s\n' "cccccccccccccccccccccccccccccccccccccccc"
+  elif [[ $ref == "$MOCK_NEW_CADDY" ]]; then
+    printf '%s\n' "$MOCK_NEW_REV"
+  else
+    printf '%s\n' "$MOCK_OLD_REV"
+  fi
+  exit 0
+fi
+if [[ $1 == compose && $* == *" ps -q backend"* ]]; then echo mock-backend; exit 0; fi
+if [[ $1 == compose && $* == *" ps -q caddy"* ]]; then echo mock-caddy; exit 0; fi
+if [[ $1 == inspect ]]; then echo healthy; exit 0; fi
+if [[ $1 == compose && $* == *" up --detach --no-build"* ]]; then
+  if [[ ${INSPECTRA_BACKEND_IMAGE:-} == "$MOCK_NEW_BACKEND" && ${MOCK_ACTIVATE_FAIL_NEW:-0} == 1 ]]; then exit 33; fi
+  if [[ ${INSPECTRA_BACKEND_IMAGE:-} == "$MOCK_OLD_BACKEND" && ${MOCK_ACTIVATE_FAIL_OLD:-0} == 1 ]]; then exit 34; fi
+  exit 0
+fi
+echo "Unexpected mocked Docker invocation: $*" >&2
+exit 90
+SH
+  cat > "$MOCK_BIN/curl" <<'SH'
+#!/bin/bash
+out=
+while (($#)); do
+  if [[ $1 == --output ]]; then out=$2; shift 2; else shift; fi
+done
+count=0
+[[ ! -f $MOCK_CURL_COUNT ]] || count=$(cat "$MOCK_CURL_COUNT")
+count=$((count + 1)); printf '%s\n' "$count" > "$MOCK_CURL_COUNT"
+code=200
+if [[ ${MOCK_READINESS_MODE:-success} == fail-all ]]; then code=503; fi
+if [[ ${MOCK_READINESS_MODE:-success} == fail-first && $count -le 60 ]]; then code=503; fi
+if [[ $code == 200 ]]; then
+  printf '{"status":"ok","database":"connected","ai":{"ready":true,"deployment_authorized":true,"integrity_verified":true}}\n' > "$out"
+else
+  printf '{"status":"unavailable"}\n' > "$out"
+fi
+printf '%s' "$code"
+SH
+  chmod 755 "$MOCK_BIN/bash" "$MOCK_BIN/sleep" "$MOCK_BIN/docker" "$MOCK_BIN/curl"
+  : > "$DOCKER_LOG"
+  sudo chown root:root "$DOCKER_LOG"
+  export CASE_ROOT REPO MOCK_BIN STORAGE STATE ENV_FILE ACCESS_FILE DOCKER_LOG CURL_COUNT OUTPUT MOCK_CONFIG
+}
+
+run_deploy() {
+  local mode=$1
+  set +e
+  (cd "$REPO" && sudo env \
+    "PATH=$MOCK_BIN:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    "MOCK_DOCKER_LOG=$DOCKER_LOG" "MOCK_CONFIG=$MOCK_CONFIG" "MOCK_CURL_COUNT=$CURL_COUNT" \
+    "MOCK_NEW_BACKEND=$NEW_BACKEND" "MOCK_NEW_CADDY=$NEW_CADDY" "MOCK_OLD_BACKEND=$OLD_BACKEND" \
+    "MOCK_OLD_CADDY=$OLD_CADDY" "MOCK_NEW_REV=$NEW_REV" "MOCK_OLD_REV=$OLD_REV" \
+    "MOCK_READINESS_MODE=$mode" "MOCK_PULL_FAIL_NEW=${MOCK_PULL_FAIL_NEW:-0}" \
+    "MOCK_INSPECT_FAIL_NEW=${MOCK_INSPECT_FAIL_NEW:-0}" "MOCK_REVISION_MISMATCH=${MOCK_REVISION_MISMATCH:-0}" \
+    "MOCK_ACTIVATE_FAIL_NEW=${MOCK_ACTIVATE_FAIL_NEW:-0}" "MOCK_ACTIVATE_FAIL_OLD=${MOCK_ACTIVATE_FAIL_OLD:-0}" \
+    /bin/bash "$REPO/deployment/release.sh" deploy "$NEW_BACKEND" "$NEW_CADDY" \
+    "$ENV_FILE" "$STORAGE" synthetic-uuid https://inspectra.example.test "$ACCESS_FILE") > "$OUTPUT" 2>&1
+  RESULT=$?
+  set -e
+}
+
+assert_no_candidate_activation() {
+  python3 - "$DOCKER_LOG" "$NEW_BACKEND" <<'PY'
+import sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    if sys.argv[2] in line and "up --detach --no-build" in line:
+        raise SystemExit("candidate pair reached Compose activation")
+PY
+}
+
+assert_current() {
+  local expected=$1 expected_previous=$2
+  sudo python3 - "$STATE/releases.json" "$expected" "$expected_previous" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["current"]["backend"] == sys.argv[2], data
+if sys.argv[3] == "null": assert data["previous"] is None, data
+else: assert data["previous"]["backend"] == sys.argv[3], data
+PY
+}
+
+expect() { [[ $RESULT -eq $1 ]] || { cat "$OUTPUT"; echo "Expected exit $1, got $RESULT" >&2; exit 1; }; }
+
+make_case pull-failure yes
+MOCK_PULL_FAIL_NEW=1; export MOCK_PULL_FAIL_NEW
+run_deploy success; expect 1; assert_no_candidate_activation; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+unset MOCK_PULL_FAIL_NEW
+echo "PASS: failed candidate pull never activated; previous pair retained"
+
+make_case inspect-failure yes
+MOCK_INSPECT_FAIL_NEW=1; export MOCK_INSPECT_FAIL_NEW
+run_deploy success; expect 1; assert_no_candidate_activation; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+unset MOCK_INSPECT_FAIL_NEW
+echo "PASS: candidate image inspection failure blocked activation"
+
+make_case revision-mismatch yes
+MOCK_REVISION_MISMATCH=1; export MOCK_REVISION_MISMATCH
+run_deploy success; expect 1; assert_no_candidate_activation; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+unset MOCK_REVISION_MISMATCH
+echo "PASS: mismatched source revisions blocked activation"
+
+make_case initial-readiness-failure no
+run_deploy fail-all; expect 1
+[[ ! -e "$STATE/releases.json" ]] || { echo "failed initial readiness wrote release state" >&2; exit 1; }
+echo "PASS: failed initial readiness wrote no accepted checkpoint"
+
+make_case initial-success no
+run_deploy success; expect 0; assert_current "$NEW_BACKEND" null
+echo "PASS: initial success recorded exactly the ready image pair"
+
+make_case activation-failure yes
+MOCK_ACTIVATE_FAIL_NEW=1; export MOCK_ACTIVATE_FAIL_NEW
+run_deploy success; expect 1; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+unset MOCK_ACTIVATE_FAIL_NEW
+echo "PASS: activation failure invoked verified rollback"
+
+make_case readiness-rollback yes
+run_deploy fail-first; expect 1; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+grep -Fxq 'synthetic persistent marker' "$STORAGE/state/preserve.txt"
+echo "PASS: readiness failure rolled back and preserved persistent fixture"
+
+make_case rollback-failure yes
+MOCK_ACTIVATE_FAIL_OLD=1; export MOCK_ACTIVATE_FAIL_OLD
+run_deploy fail-first; expect 70; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+grep -q 'Automatic image rollback did not pass' "$OUTPUT"
+unset MOCK_ACTIVATE_FAIL_OLD
+echo "PASS: rollback failure remained visible and nonzero"
+
+echo "All eight isolated release-script scenarios passed."

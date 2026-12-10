@@ -1,0 +1,189 @@
+name: Inspectra immutable image release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inspectra-ghcr-release
+  cancel-in-progress: false
+
+jobs:
+  qualify-and-publish:
+    name: Qualify then publish immutable image digests
+    if: github.ref == 'refs/heads/release/inspectra-task3-1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    environment:
+      name: ghcr-release
+      url: https://github.com/TTD12Super/industrial-vision-anomaly-detection/packages
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout approved release-branch revision without persisted credentials
+        id: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Enforce source, architecture, runner, and disk preflight
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/release/inspectra-task3-1 ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(uname -m)" == x86_64 ]]
+          printf 'Release source: %s\nRunner architecture: %s\n' "$GITHUB_SHA" "$(uname -m)"
+          nproc; free -h; df -h /; docker version; docker buildx version; docker compose version
+          available=$(df -PB1 / | awk 'NR==2 {print $4}')
+          (( available >= 8589934592 )) || { echo 'Need at least 8 GiB free before image qualification.' >&2; exit 75; }
+
+      - name: Authenticate the protected release job to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Reject any pre-existing source-commit image tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="sha-${GITHUB_SHA}"
+          bash deployment/ci/assert_ghcr_tag_absent.sh "ghcr.io/ttd12super/inspectra-backend:${tag}"
+          bash deployment/ci/assert_ghcr_tag_absent.sh "ghcr.io/ttd12super/inspectra-caddy:${tag}"
+
+      - name: Render and verify production Compose boundary
+        id: compose_policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp deployment/compose.env.example deployment/.env.compose
+          docker compose --project-directory deployment --env-file deployment/compose.env.example \
+            -f deployment/compose.yaml config --format json |
+            python3 deployment/ci/verify_compose_policy.py
+
+      - name: Build clean Backend runtime and test images
+        id: build_backend_images
+        shell: bash
+        run: |
+          set -euo pipefail
+          builder="inspectra-release-${GITHUB_RUN_ID}"
+          echo "$builder" > "$RUNNER_TEMP/inspectra-builder-name"
+          docker buildx create --name "$builder" --driver docker-container --use
+          docker buildx inspect --bootstrap
+          tag="sha-${GITHUB_SHA}"
+          bash deployment/ci/run_build_with_disk_guard.sh backend-runtime 4294967296 -- \
+            docker buildx build --load --platform linux/amd64 --target runtime \
+            --label "org.opencontainers.image.source=https://github.com/TTD12Super/industrial-vision-anomaly-detection" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "ghcr.io/ttd12super/inspectra-backend:${tag}" -f deployment/Dockerfile.backend .
+          docker image inspect --format='Backend runtime image: ID={{.Id}} OS={{.Os}} arch={{.Architecture}} user={{.Config.User}}' "ghcr.io/ttd12super/inspectra-backend:${tag}" | tee -a "$GITHUB_STEP_SUMMARY"
+          bash deployment/ci/run_build_with_disk_guard.sh backend-test 4294967296 -- \
+            docker buildx build --load --platform linux/amd64 --target test \
+            --tag "inspectra-backend:release-test-${GITHUB_SHA}" -f deployment/Dockerfile.backend .
+          docker image inspect --format='Backend test image: ID={{.Id}} OS={{.Os}} arch={{.Architecture}} user={{.Config.User}}' "inspectra-backend:release-test-${GITHUB_SHA}" | tee -a "$GITHUB_STEP_SUMMARY"
+          bash deployment/ci/run_build_with_disk_guard.sh caddy 4294967296 -- \
+            docker buildx build --load --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/TTD12Super/industrial-vision-anomaly-detection" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "ghcr.io/ttd12super/inspectra-caddy:${tag}" -f deployment/Dockerfile.caddy .
+          docker image inspect --format='Caddy image: ID={{.Id}} OS={{.Os}} arch={{.Architecture}} user={{.Config.User}}' "ghcr.io/ttd12super/inspectra-caddy:${tag}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify Backend runtime imports and writable paths
+        id: backend_runtime_smoke
+        if: ${{ always() && steps.build_backend_images.outcome == 'success' }}
+        shell: bash
+        run: bash deployment/ci/verify_backend_image.sh smoke "ghcr.io/ttd12super/inspectra-backend:sha-${GITHUB_SHA}"
+
+      - name: Verify Backend image metadata and history security
+        id: backend_image_security
+        if: ${{ always() && steps.build_backend_images.outcome == 'success' }}
+        shell: bash
+        run: bash deployment/ci/verify_backend_image.sh metadata "ghcr.io/ttd12super/inspectra-backend:sha-${GITHUB_SHA}" "$GITHUB_SHA"
+
+      - name: Run focused synthetic regression suites in test image
+        id: focused_tests
+        if: ${{ always() && steps.build_backend_images.outcome == 'success' }}
+        shell: bash
+        run: bash deployment/ci/run_focused_tests.sh "inspectra-backend:release-test-${GITHUB_SHA}"
+
+      - name: Run standard-library deployment backup and Compose policy tests
+        id: deployment_tests
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        shell: bash
+        run: python3 -m unittest deployment.tests.test_inspectra_state_backup deployment.tests.test_ci_compose_policy -v
+
+      - name: Validate Caddy configuration
+        id: caddy_validation
+        if: ${{ always() && steps.build_backend_images.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          caddy="ghcr.io/ttd12super/inspectra-caddy:sha-${GITHUB_SHA}"
+          docker run --rm --network none --read-only --user 10001:10001 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --tmpfs /tmp:rw,size=64m,mode=1777,uid=10001,gid=10001 \
+            --env XDG_DATA_HOME=/tmp/caddy-data --env XDG_CONFIG_HOME=/tmp/caddy-config \
+            --entrypoint caddy "$caddy" validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      - name: Verify Caddy image security metadata and contents
+        id: caddy_image_security
+        if: ${{ always() && steps.build_backend_images.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          caddy="ghcr.io/ttd12super/inspectra-caddy:sha-${GITHUB_SHA}"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$caddy")" = linux/amd64
+          test "$(docker image inspect --format '{{.Config.User}}' "$caddy")" = 10001:10001
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$caddy")" = "$GITHUB_SHA"
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' "$caddy" | grep -c caddy)" -ge 1
+          docker run --rm --network none --read-only --user 10001:10001 \
+            --cap-drop ALL --security-opt no-new-privileges:true --entrypoint sh "$caddy" -ec \
+            'test -s /srv/index.html; test -d /srv/src; ! find /srv -type f \( -name "*.pem" -o -name "*.key" -o -name "*.sqlite" -o -name "*.db" -o -name "*.pt" -o -name "*.pth" \) -print -quit | grep -q .'
+          if docker history --no-trunc "$caddy" | grep -Eiq '(INSPECTRA_ADMIN_TOKEN|CF-Access-Client-Secret|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)'; then
+            echo 'Credential-like material found in Caddy image history.' >&2; exit 1
+          fi
+
+      - name: Push qualified immutable tags and record registry digests
+        id: publish
+        if: ${{ success() && steps.preflight.outcome == 'success' && steps.compose_policy.outcome == 'success' && steps.build_backend_images.outcome == 'success' && steps.backend_runtime_smoke.outcome == 'success' && steps.backend_image_security.outcome == 'success' && steps.focused_tests.outcome == 'success' && steps.deployment_tests.outcome == 'success' && steps.caddy_validation.outcome == 'success' && steps.caddy_image_security.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="sha-${GITHUB_SHA}"
+          backend="ghcr.io/ttd12super/inspectra-backend:${tag}"
+          caddy="ghcr.io/ttd12super/inspectra-caddy:${tag}"
+          backend_log="$RUNNER_TEMP/backend-push.log"
+          caddy_log="$RUNNER_TEMP/caddy-push.log"
+          docker push "$backend" 2>&1 | tee "$backend_log"
+          backend_digest=$(awk '/digest: sha256:[a-f0-9]{64}/ {for (i=1;i<=NF;i++) if ($i ~ /^sha256:/) d=$i} END {print d}' "$backend_log")
+          [[ "$backend_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker push "$caddy" 2>&1 | tee "$caddy_log"
+          caddy_digest=$(awk '/digest: sha256:[a-f0-9]{64}/ {for (i=1;i<=NF;i++) if ($i ~ /^sha256:/) d=$i} END {print d}' "$caddy_log")
+          [[ "$caddy_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          {
+            echo '### Complete image pair published'
+            echo "Source commit: \`$GITHUB_SHA\`"
+            echo "Backend: \`ghcr.io/ttd12super/inspectra-backend@$backend_digest\`"
+            echo "Caddy: \`ghcr.io/ttd12super/inspectra-caddy@$caddy_digest\`"
+            echo 'Publication does not deploy these images.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "backend_digest=$backend_digest" >> "$GITHUB_OUTPUT"
+          echo "caddy_digest=$caddy_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Remove task-scoped builder and synthetic Compose env file
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          rm -f deployment/.env.compose
+          docker logout ghcr.io || true
+          if [[ -f "$RUNNER_TEMP/inspectra-builder-name" ]]; then
+            docker buildx rm --force "$(cat "$RUNNER_TEMP/inspectra-builder-name")" || true
+          fi

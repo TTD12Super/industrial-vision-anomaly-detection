@@ -102,7 +102,7 @@ services:
         max-file: "3"
 
   caddy:
-    image: inspectra-caddy:task2.2
+    image: ${INSPECTRA_CADDY_IMAGE:?Set INSPECTRA_CADDY_IMAGE to a verified Caddy image}
     platform: linux/amd64
     build:
       context: ..

@@ -31,7 +31,7 @@ The Backend runs as UID/GID `10001:10001`. Its persistent writable mounts are `/
 ## Provision and preflight the mount
 
 1. Create and mount the EBS filesystem through the separately reviewed EC2 procedure. Configure the host mount at `/mnt/inspectra` by UUID. The UUID used in `deployment/.env.compose` must be the UUID reported by `findmnt` for that exact mountpoint.
-2. Copy `deployment/compose.env.example` to the ignored `deployment/.env.compose`. Set `INSPECTRA_STORAGE_ROOT`, `INSPECTRA_STORAGE_UUID`, and the two artifact host paths to the mounted filesystem. Set the real protected-cloud secrets and MongoDB URI through the deployment secret process; never commit the completed file.
+2. Copy `deployment/compose.env.example` to the ignored `deployment/.env.compose`. Set `INSPECTRA_STORAGE_ROOT`, `INSPECTRA_STORAGE_UUID`, both digest-pinned image references (`INSPECTRA_BACKEND_IMAGE` and `INSPECTRA_CADDY_IMAGE`), and the two artifact host paths to the mounted filesystem. Set the real protected-cloud secrets and MongoDB URI through the deployment secret process; never commit the completed file.
 3. After checking the EBS volume and filesystem identity, initialize the directories and UUID markers:
 
    ```sh

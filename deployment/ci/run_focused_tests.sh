@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+image=${1:?usage: run_focused_tests.sh TEST_IMAGE}
+tests=(
+  backend/tests/test_backend_config.py
+  backend/tests/test_cloud_security.py
+  backend/tests/test_health_contract.py
+  backend/tests/test_detection.py
+  backend/tests/test_history.py
+  backend/tests/test_detection_request_limit.py
+  backend/tests/test_image_size_safety.py
+  backend/tests/test_runtime_safety.py
+  backend/tests/test_task14_localization_api.py
+  backend/tests/test_task27_runtime_api.py
+  backend/tests/test_training_management_composition.py
+  tests/unit/test_portable_fs.py
+  tests/unit/test_manifest_runtime.py
+  tests/unit/data/test_dataset_import.py
+  tests/unit/data/test_managed_validation.py
+  tests/unit/training/test_model_registry.py
+  tests/unit/training/test_model_activation.py
+  tests/unit/training/test_restart_safety.py
+  tests/unit/production/test_artifacts_only.py
+  tests/unit/production/test_exact_first.py
+)
+for test_path in "${tests[@]}"; do
+  [[ -f "$test_path" ]] || { echo "Required test module missing: $test_path" >&2; exit 2; }
+done
+docker run --rm --network none --read-only --user 10001:10001 \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  --tmpfs /tmp:rw,size=768m,mode=1777,uid=10001,gid=10001 \
+  --mount "type=bind,source=$PWD/deployment/ci,target=/ci,readonly" \
+  --env PYTHONDONTWRITEBYTECODE=1 --env TMPDIR=/tmp \
+  --entrypoint python "$image" /ci/run_focused_tests.py "${tests[@]}"

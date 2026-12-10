@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# Linux host-side, digest-pinned Compose deploy/rollback. This script is not
+# invoked by GitHub Actions and is not a live deployment automation hook.
+set -Eeuo pipefail
+umask 077
+
+usage() {
+  echo "Usage: sudo bash deployment/release.sh deploy BACKEND@sha256:... CADDY@sha256:... ENV_FILE STORAGE_ROOT STORAGE_UUID HTTPS_READINESS_URL ACCESS_CURL_CONFIG" >&2
+  echo "   or: sudo bash deployment/release.sh rollback ENV_FILE STORAGE_ROOT STORAGE_UUID HTTPS_READINESS_URL ACCESS_CURL_CONFIG" >&2
+  exit 64
+}
+[[ $# -ge 1 ]] || usage
+action=$1; shift
+case "$action" in
+  deploy) [[ $# -eq 7 ]] || usage; requested_backend=$1; requested_caddy=$2; env_file=$3; storage_root=$4; storage_uuid=$5; readiness_url=$6; access_curl_config=$7 ;;
+  rollback) [[ $# -eq 5 ]] || usage; requested_backend=; requested_caddy=; env_file=$1; storage_root=$2; storage_uuid=$3; readiness_url=$4; access_curl_config=$5 ;;
+  *) usage ;;
+esac
+
+[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || { echo "Deployment runner must be Linux x86_64." >&2; exit 64; }
+[[ ${EUID:-$(id -u)} -eq 0 ]] || { echo "Run as root so storage and Docker state checks are authoritative." >&2; exit 77; }
+[[ -f "$env_file" && ! -L "$env_file" ]] || { echo "Protected Compose environment file is missing or redirected." >&2; exit 78; }
+[[ -f "$access_curl_config" && ! -L "$access_curl_config" ]] || { echo "Access curl configuration is missing or redirected." >&2; exit 78; }
+for file in "$env_file" "$access_curl_config"; do
+  owner=$(stat -c '%u' -- "$file")
+  mode=$(stat -c '%a' -- "$file")
+  [[ $owner == 0 && $mode =~ ^[0-7]+$ ]] || { echo "Sensitive deployment file must be root-owned." >&2; exit 78; }
+  (( (8#$mode & 0077) == 0 )) || { echo "Sensitive deployment file permissions must exclude group and other access." >&2; exit 78; }
+done
+while IFS= read -r line || [[ -n "$line" ]]; do
+  [[ -z "$line" || "$line" == \#* || "$line" =~ ^[[:space:]]*header[[:space:]]*=[[:space:]]*\"(Cookie:[[:space:]]CF_Authorization=|CF-Access-Client-(Id|Secret):)[[:print:]]+\"[[:space:]]*$ ]] || {
+    echo "Access curl config may contain only a Cloudflare Access session cookie or service-token headers." >&2; exit 78;
+  }
+done < "$access_curl_config"
+
+compose_file=deployment/compose.yaml
+preflight=deployment/storage-preflight.sh
+[[ -f "$compose_file" && -f "$preflight" ]] || { echo "Run from the repository root with deployment files present." >&2; exit 78; }
+python3 - "$readiness_url" <<'PY'
+from urllib.parse import urlsplit
+import sys
+url = urlsplit(sys.argv[1])
+if (url.scheme != "https" or not url.hostname or url.username or url.password
+        or url.path not in ("", "/") or url.query or url.fragment):
+    raise SystemExit("Readiness URL must be a fixed HTTPS origin without credentials, path, query, or fragment.")
+PY
+exec 9>/run/lock/inspectra-release.lock
+flock -n 9 || { echo "Another deployment operation holds the release lock." >&2; exit 75; }
+
+bash "$preflight" check "$storage_root" "$storage_uuid"
+release_state="$storage_root/.inspectra-release-state"
+[[ ! -L "$release_state" ]] || { echo "Refusing redirected release-state directory." >&2; exit 78; }
+install -d -o root -g root -m 0700 -- "$release_state"
+[[ $(stat -c '%u:%g:%a' "$release_state") == 0:0:700 ]] || { echo "Release state must be root-owned mode 0700." >&2; exit 78; }
+state_file="$release_state/releases.json"
+health_tmp=""
+cleanup() { [[ -z "$health_tmp" ]] || rm -f "$health_tmp"; }
+trap cleanup EXIT
+
+validate_ref() {
+  local component=$1 ref=$2
+  [[ $ref =~ ^ghcr\.io/ttd12super/inspectra-${component}@sha256:[a-f0-9]{64}$ ]] || {
+    echo "Refusing non-digest or unexpected $component image reference." >&2; return 1;
+  }
+}
+read_pair() {
+  python3 - "$state_file" "$1" <<'PY'
+import json, re, sys
+with open(sys.argv[1], encoding="utf-8") as stream: data = json.load(stream)
+pair = data.get(sys.argv[2])
+if not isinstance(pair, dict): raise SystemExit("Release checkpoint pair is missing")
+for key, name in (("backend", "backend"), ("caddy", "caddy")):
+    value = pair.get(key)
+    if not isinstance(value, str) or not re.fullmatch(rf"ghcr\.io/ttd12super/inspectra-{name}@sha256:[a-f0-9]{{64}}", value):
+        raise SystemExit("Invalid release checkpoint image reference")
+    print(value)
+PY
+}
+write_state() {
+  python3 - "$release_state" "$1" "$2" "$3" "$4" <<'PY'
+import json, os, sys, tempfile
+root, backend, caddy, previous_backend, previous_caddy = sys.argv[1:]
+data = {"current": {"backend": backend, "caddy": caddy},
+        "previous": {"backend": previous_backend, "caddy": previous_caddy}}
+fd, name = tempfile.mkstemp(prefix=".release-", dir=root)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(data, stream, sort_keys=True); stream.write("\n")
+        stream.flush(); os.fsync(stream.fileno())
+    os.chmod(name, 0o600)
+    os.replace(name, os.path.join(root, "releases.json"))
+    dirfd = os.open(root, os.O_DIRECTORY)
+    try: os.fsync(dirfd)
+    finally: os.close(dirfd)
+except BaseException:
+    try: os.unlink(name)
+    except FileNotFoundError: pass
+    raise
+PY
+}
+
+[[ -f "$state_file" && ! -L "$state_file" ]] || { echo "No valid current release checkpoint; initialize it from a reviewed running digest deployment." >&2; exit 78; }
+[[ $(stat -c '%u:%g:%a' "$state_file") == 0:0:600 ]] || { echo "Release checkpoint must be root-owned mode 0600." >&2; exit 78; }
+mapfile -t current_refs < <(read_pair current)
+[[ ${#current_refs[@]} -eq 2 ]] || { echo "No valid current release checkpoint; initialize it from a reviewed running digest deployment." >&2; exit 78; }
+old_backend=${current_refs[0]}; old_caddy=${current_refs[1]}
+if [[ "$action" == deploy ]]; then
+  validate_ref backend "$requested_backend"
+  validate_ref caddy "$requested_caddy"
+  new_backend=$requested_backend; new_caddy=$requested_caddy
+else
+  mapfile -t target_refs < <(read_pair previous)
+  [[ ${#target_refs[@]} -eq 2 ]] || { echo "Invalid previous release checkpoint." >&2; exit 78; }
+  new_backend=${target_refs[0]}; new_caddy=${target_refs[1]}
+fi
+
+validate_compose() {
+  local backend=$1 caddy=$2 rendered
+  rendered=$(INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
+    docker compose --env-file "$env_file" -f "$compose_file" config --format json)
+  printf '%s\n' "$rendered" | python3 deployment/ci/verify_compose_policy.py
+}
+validate_compose "$new_backend" "$new_caddy"
+verify_pair_revision() {
+  local backend=$1 caddy=$2 backend_revision caddy_revision
+  backend_revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$backend")
+  caddy_revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$caddy")
+  [[ "$backend_revision" =~ ^[0-9a-f]{40}$ && "$caddy_revision" =~ ^[0-9a-f]{40}$ \
+      && "$backend_revision" == "$caddy_revision" ]] || {
+    echo "Backend and Caddy images do not form a complete same-source release pair; refusing activation." >&2
+    return 1
+  }
+}
+wait_health() {
+  local backend=$1 caddy=$2 deadline=$((SECONDS + 300)) service id status all_healthy
+  while (( SECONDS < deadline )); do
+    all_healthy=1
+    for service in backend caddy; do
+      id=$(INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
+        docker compose --env-file "$env_file" -f "$compose_file" ps -q "$service")
+      if [[ -z "$id" ]]; then all_healthy=0; continue; fi
+      status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")
+      if [[ "$status" != healthy ]]; then
+        if [[ "$status" == unhealthy || "$status" == exited || "$status" == dead ]]; then return 1; fi
+        all_healthy=0
+      fi
+    done
+    if (( all_healthy )); then return 0; fi
+    sleep 3
+  done
+  echo "Service liveness health checks did not become healthy before timeout." >&2
+  return 1
+}
+wait_authenticated_readiness() {
+  local url=${readiness_url%/}/api/health status attempt
+  health_tmp=$(mktemp /run/inspectra-health.XXXXXX)
+  chmod 0600 "$health_tmp"
+  for ((attempt=0; attempt<60; attempt++)); do
+    status=$(curl --config "$access_curl_config" --max-time 12 --silent --show-error \
+      --output "$health_tmp" --write-out '%{http_code}' "$url" 2>/dev/null || true)
+    if [[ "$status" == 200 ]] && python3 - "$health_tmp" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream: data = json.load(stream)
+    ai = data.get("ai") or {}
+    ok = (data.get("status") == "ok" and data.get("database") == "connected"
+          and ai.get("ready") is True and ai.get("deployment_authorized") is True
+          and ai.get("integrity_verified") is True)
+except Exception:
+    ok = False
+raise SystemExit(0 if ok else 1)
+PY
+    then
+      rm -f "$health_tmp"; health_tmp=""
+      return 0
+    fi
+    sleep 5
+  done
+  rm -f "$health_tmp"; health_tmp=""
+  echo "Authenticated application readiness did not pass; response body withheld." >&2
+  return 1
+}
+apply_pair() {
+  local backend=$1 caddy=$2
+  INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
+    timeout --signal=TERM --kill-after=20s 600s \
+    docker compose --env-file "$env_file" -f "$compose_file" pull backend caddy
+  docker image inspect "$backend" >/dev/null
+  docker image inspect "$caddy" >/dev/null
+  verify_pair_revision "$backend" "$caddy"
+  INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
+    timeout --signal=TERM --kill-after=20s 120s \
+    docker compose --env-file "$env_file" -f "$compose_file" up --detach --no-build
+  wait_health "$backend" "$caddy"
+  wait_authenticated_readiness
+}
+
+if apply_pair "$new_backend" "$new_caddy"; then
+  write_state "$new_backend" "$new_caddy" "$old_backend" "$old_caddy"
+  echo "Release accepted by liveness and authenticated readiness; persistent storage was retained."
+  exit 0
+fi
+
+echo "New image pair failed health/readiness; restoring previous image digests." >&2
+if apply_pair "$old_backend" "$old_caddy"; then
+  echo "Previous release restored and authenticated readiness passed. Persistent storage was not altered." >&2
+  exit 1
+fi
+echo "Automatic image rollback did not pass health/readiness. Preserve state and investigate; no storage restore was attempted." >&2
+exit 70

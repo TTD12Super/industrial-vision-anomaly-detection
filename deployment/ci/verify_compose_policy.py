@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import sys
 
+REQUIRED_MONGO_NETWORK = "inspectra-db-net"
+
 def main() -> int:
     config = json.load(sys.stdin)
     services = config.get("services", {})
@@ -33,6 +35,21 @@ def main() -> int:
         "/opt/inspectra/artifacts/exact-knn", "/opt/inspectra/artifacts/raw-patchcore"}]
     if len(frozen) != 2 or any(mount.get("read_only") is not True for mount in frozen):
         raise SystemExit("Both frozen artifact mounts must remain read-only")
+    if "--require-private-mongodb" in sys.argv[1:]:
+        backend_networks = backend.get("networks", {})
+        caddy_networks = caddy.get("networks", {})
+        if not isinstance(backend_networks, dict) or not isinstance(caddy_networks, dict):
+            raise SystemExit("Production services must use named networks")
+        if REQUIRED_MONGO_NETWORK not in backend_networks:
+            raise SystemExit("Production Backend must join the private MongoDB network")
+        if REQUIRED_MONGO_NETWORK in caddy_networks:
+            raise SystemExit("Caddy must not join the private MongoDB network")
+        network = config.get("networks", {}).get(REQUIRED_MONGO_NETWORK, {})
+        if network.get("external") is not True or network.get("name") != REQUIRED_MONGO_NETWORK:
+            raise SystemExit("MongoDB network must be the existing external inspectra-db-net")
+        if "inspectra" not in backend_networks or "inspectra" not in caddy_networks:
+            raise SystemExit("Backend and Caddy must retain the application network")
+        print("Production MongoDB policy passed: only Backend joins external inspectra-db-net.")
     print("Compose policy passed: private single-worker Backend, loopback Caddy, read-only artifacts.")
     return 0
 

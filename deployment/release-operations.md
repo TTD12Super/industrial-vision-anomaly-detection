@@ -50,7 +50,7 @@ This is a design only. It is not implemented or activated because AWS account, r
 
 Before a production start, independently verify the EC2 identity/architecture, the mounted EBS filesystem UUID and type, storage ownership, read-only frozen artifact trees, pinned DINOv2 cache availability, private MongoDB connectivity, and protected runtime configuration. Backend runs non-root as UID/GID `10001:10001`, uses one Uvicorn worker, exposes only private port 8000, and receives read-only Exact-kNN/PatchCore mounts. Caddy publishes only on host loopback for the planned Tunnel path. Restrict security groups to the approved tunnel/management design; do not expose Backend or MongoDB. AWS describes security groups as stateful firewalls and recommends least-privilege ingress. [EC2 security groups](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/creating-security-group.html)
 
-Prepare `/etc/inspectra/compose.env` through the approved secret process. Include the exact accepted image digests above until a later exact-SHA release supersedes them. Set `INSPECTRA_RUNTIME_ENV_FILE=/etc/inspectra/compose.env`. Set `INSPECTRA_STORAGE_ROOT`, `INSPECTRA_STORAGE_UUID`, both artifact host paths, MongoDB settings, application security settings, and matching origin/CORS allowlists. Never copy a live environment file into the repository.
+Prepare `/etc/inspectra/compose.env` through the approved secret process. Include the exact accepted image digests above until a later exact-SHA release supersedes them. Set `INSPECTRA_RUNTIME_ENV_FILE=/etc/inspectra/compose.env`. Set `INSPECTRA_STORAGE_ROOT`, `INSPECTRA_STORAGE_UUID`, both artifact host paths, MongoDB settings, application security settings, and matching origin/CORS allowlists. For this EC2 MongoDB service use hostname `inspectra-mongodb`, database `industrial_anomaly_detection`, and `authSource=industrial_anomaly_detection`; keep its password only in the protected file and URL-encode reserved characters. The release script validates both Compose files and refuses image pulls unless `inspectra-db-net` is already an internal bridge. Never copy a live environment file into the repository.
 
 Run from the reviewed source checkout on the host. Validate files and storage before Compose:
 
@@ -58,14 +58,14 @@ Run from the reviewed source checkout on the host. Validate files and storage be
 sudo bash deployment/storage-preflight.sh check /mnt/inspectra '<verified-filesystem-uuid>'
 sudo INSPECTRA_RUNTIME_ENV_FILE=/etc/inspectra/compose.env docker compose \
   --project-directory deployment --env-file /etc/inspectra/compose.env \
-  -f deployment/compose.yaml config --quiet
+  -f deployment/compose.yaml -f deployment/compose.production.yaml config --quiet
 ```
 
 ### First deployment (no previous release checkpoint)
 
 There is no prior image pair to restore on a first install. `release.sh deploy` now supports an absent `releases.json`: it validates the digest refs and same-source image labels, pulls both images, activates the pair, then requires liveness and authenticated application readiness. It atomically records the first current pair only after those checks pass. If readiness fails, it writes no checkpoint and does not claim automatic rollback; preserve the data and follow the first-install recovery procedure. Do not create a fake prior release entry.
 
-The standard release script requires a previous recorded pair for an upgrade rollback. For the first deployment, use the same validation sequence explicitly: check the EBS mount and artifacts, render Compose policy, pull the two accepted digest images, verify matching revision labels, start with `up --detach --no-build`, verify Docker liveness and authenticated `/api/health`, and only then create the root-owned `0700` state directory and atomically initialized `0600` `releases.json` containing that verified pair as `current` and `previous: null`. The implementation path for first install is the `deploy` action without an existing checkpoint; it performs this sequence and records state after readiness. Do not initialize release state before readiness.
+The standard release script requires a previous recorded pair for an upgrade rollback. For the first deployment, use the same validation sequence explicitly: check the EBS mount and artifacts, render the base Compose file together with `compose.production.yaml`, pull the two accepted digest images, verify matching revision labels, start with `up --detach --no-build`, verify Docker liveness and authenticated `/api/health`, and only then create the root-owned `0700` state directory and atomically initialized `0600` `releases.json` containing that verified pair as `current` and `previous: null`. The implementation path for first install is the `deploy` action without an existing checkpoint; it performs this sequence and records state after readiness. Do not initialize release state before readiness.
 
 ### Upgrade and rollback
 

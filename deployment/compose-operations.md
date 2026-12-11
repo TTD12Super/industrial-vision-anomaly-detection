@@ -47,7 +47,24 @@ The Backend runs as UID/GID `10001:10001`. Its persistent writable mounts are `/
    INSPECTRA_RUNTIME_ENV_FILE="$PWD/deployment/.env.compose" docker compose --project-directory deployment --env-file deployment/.env.compose -f deployment/compose.yaml up -d --no-build
    ```
 
-   For EC2 use the absolute protected path in both places: `INSPECTRA_RUNTIME_ENV_FILE=/etc/inspectra/compose.env docker compose --project-directory deployment --env-file /etc/inspectra/compose.env -f deployment/compose.yaml ...`. Do not fall back to a checkout-local environment file in production.
+   For EC2, use the production overlay in both validation and startup. The overlay joins only Backend to the existing systemd-managed MongoDB network; it does not define or manage the MongoDB container:
+
+   ```sh
+   INSPECTRA_RUNTIME_ENV_FILE=/etc/inspectra/compose.env docker compose --project-directory deployment --env-file /etc/inspectra/compose.env -f deployment/compose.yaml -f deployment/compose.production.yaml config --quiet
+   INSPECTRA_RUNTIME_ENV_FILE=/etc/inspectra/compose.env docker compose --project-directory deployment --env-file /etc/inspectra/compose.env -f deployment/compose.yaml -f deployment/compose.production.yaml up -d --no-build
+   ```
+
+   The release deploy and rollback commands always use this same production overlay. The standalone base file remains suitable for CI/local environments without `inspectra-db-net`. Before pulling or activating images, the release script requires the existing network to report exactly `inspectra-db-net|bridge|true`; do not let Compose create a replacement network.
+
+## Production MongoDB network
+
+The EC2 MongoDB service is an independent systemd-managed container named `inspectra-mongodb` on the internal Docker network `inspectra-db-net`. The production overlay attaches Backend to both `inspectra-task2-2` (application/Caddy routing) and `inspectra-db-net`; Caddy remains attached only to the application network. MongoDB has no published host port and is not part of the Compose project lifecycle.
+
+Set `MONGODB_URI` only in the root-owned mode-0600 runtime environment file, using the documented shape `mongodb://inspectra:REPLACE_DATABASE_PASSWORD@inspectra-mongodb:27017/industrial_anomaly_detection?authSource=industrial_anomaly_detection`. Replace the placeholder via the approved secret process; URL-encode reserved characters in the password component. Keep database, collection, timeout, and URI consistent with the separately operated MongoDB service. Never print or pass the password as a command-line argument.
+
+The current 30 GiB application EBS volume also holds frozen artifacts, caches, application state, and scratch. The example runtime limits cap one import archive at 1 GiB, one extracted file at 4 GiB, and total extracted import content at 4 GiB. This is a configuration example, not proof the volume has enough free space: before import, ensure free capacity covers the compressed upload, extraction/staging plus managed publication overhead, and the application's 1 GiB minimum-free guard. Pause imports if that headroom is unavailable; monitor volume use and configure host alerts before production use.
+
+MongoDB currently has no TLS. Docker bridge isolation and no host-published port constrain reachability but do not encrypt traffic. A later reviewed change should issue a private service certificate for `inspectra-mongodb` (or its stable internal DNS name), configure MongoDB to require TLS, mount the CA/certificate material read-only, configure PyMongo to validate the CA and hostname, then test authenticated TLS connectivity and rotation in an isolated environment before scheduling a coordinated production change. Do not set `tlsAllowInvalidCertificates` or `tlsAllowInvalidHostnames`.
 
 The preflight requires the mountpoint itself, an ext4/xfs filesystem, the expected UUID, UID/GID 10001 ownership for state/cache/tmp, non-group/world-writable directories, and both artifact directories. Compose uses required absolute source paths and `create_host_path: false`. A small container entrypoint also requires matching UUID marker files and writable mounts before it `exec`s the one-worker Uvicorn command. If a mount is missing or points at another filesystem, Backend exits before application startup; Caddy waits for Backend health. The UUID marker is a second guard, not a replacement for host mount verification.
 

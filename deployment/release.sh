@@ -35,8 +35,12 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 done < "$access_curl_config"
 
 compose_file=deployment/compose.yaml
+mongo_network_overlay=deployment/compose.production.yaml
 preflight=deployment/storage-preflight.sh
-[[ -f "$compose_file" && -f "$preflight" ]] || { echo "Run from the repository root with deployment files present." >&2; exit 78; }
+[[ -f "$compose_file" && -f "$mongo_network_overlay" && -f "$preflight" ]] || { echo "Run from the repository root with deployment files present." >&2; exit 78; }
+compose() {
+  docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" "$@"
+}
 python3 - "$readiness_url" <<'PY'
 from urllib.parse import urlsplit
 import sys
@@ -128,9 +132,21 @@ fi
 validate_compose() {
   local backend=$1 caddy=$2 rendered
   rendered=$(INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
-    docker compose --env-file "$env_file" -f "$compose_file" config --format json)
-  printf '%s\n' "$rendered" | python3 deployment/ci/verify_compose_policy.py
+    compose config --format json)
+  printf '%s\n' "$rendered" | python3 deployment/ci/verify_compose_policy.py --require-private-mongodb
 }
+verify_mongo_network() {
+  local actual
+  actual=$(docker network inspect --format '{{.Name}}|{{.Driver}}|{{.Internal}}' inspectra-db-net) || {
+    echo "Required existing MongoDB network inspectra-db-net is unavailable; refusing deployment." >&2
+    return 1
+  }
+  [[ "$actual" == "inspectra-db-net|bridge|true" ]] || {
+    echo "MongoDB network must be the existing internal bridge inspectra-db-net; refusing deployment." >&2
+    return 1
+  }
+}
+verify_mongo_network
 validate_compose "$new_backend" "$new_caddy"
 verify_pair_revision() {
   local backend=$1 caddy=$2 backend_revision caddy_revision
@@ -148,7 +164,7 @@ wait_health() {
     all_healthy=1
     for service in backend caddy; do
       id=$(INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
-        INSPECTRA_RUNTIME_ENV_FILE="$env_file" docker compose --env-file "$env_file" -f "$compose_file" ps -q "$service")
+        INSPECTRA_RUNTIME_ENV_FILE="$env_file" compose ps -q "$service")
       if [[ -z "$id" ]]; then all_healthy=0; continue; fi
       status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")
       if [[ "$status" != healthy ]]; then
@@ -202,7 +218,7 @@ apply_pair() {
   local backend=$1 caddy=$2
   if ! INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
     timeout --signal=TERM --kill-after=20s 600s \
-    docker compose --env-file "$env_file" -f "$compose_file" pull backend caddy; then
+    docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" pull backend caddy; then
     echo "Image pull failed; this pair was not activated." >&2; return 1
   fi
   if ! docker image inspect "$backend" >/dev/null || ! docker image inspect "$caddy" >/dev/null; then
@@ -213,7 +229,7 @@ apply_pair() {
   fi
   if ! INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
     timeout --signal=TERM --kill-after=20s 120s \
-    docker compose --env-file "$env_file" -f "$compose_file" up --detach --no-build; then
+    docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" up --detach --no-build; then
     echo "Compose activation failed for this image pair." >&2; return 1
   fi
   if ! wait_health "$backend" "$caddy"; then

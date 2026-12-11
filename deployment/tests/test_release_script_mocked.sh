@@ -30,6 +30,7 @@ make_case() {
   mkdir -p "$REPO/deployment/ci" "$MOCK_BIN" "$STORAGE/state" "$STORAGE/cache" "$STORAGE/tmp"
   cp "$repo_root/deployment/release.sh" "$REPO/deployment/release.sh"
   cp "$repo_root/deployment/ci/verify_compose_policy.py" "$REPO/deployment/ci/verify_compose_policy.py"
+  cp "$repo_root/deployment/compose.production.yaml" "$REPO/deployment/compose.production.yaml"
   : > "$REPO/deployment/compose.yaml"
   cat > "$REPO/deployment/storage-preflight.sh" <<'SH'
 #!/bin/sh
@@ -42,7 +43,7 @@ SH
   OUTPUT="$CASE_ROOT/output.log"
   MOCK_CONFIG="$CASE_ROOT/compose.json"
   cat > "$MOCK_CONFIG" <<'JSON'
-{"services":{"backend":{"init":true,"ports":[],"expose":["8000"],"command":["python","-m","uvicorn","backend.main:app","--workers","1"],"volumes":[{"target":"/opt/inspectra/artifacts/exact-knn","read_only":true},{"target":"/opt/inspectra/artifacts/raw-patchcore","read_only":true}]},"caddy":{"init":true,"read_only":true,"ports":[{"host_ip":"127.0.0.1","target":8080}],"depends_on":{"backend":{"condition":"service_healthy"}}}}}
+{"services":{"backend":{"init":true,"ports":[],"expose":["8000"],"command":["python","-m","uvicorn","backend.main:app","--workers","1"],"volumes":[{"target":"/opt/inspectra/artifacts/exact-knn","read_only":true},{"target":"/opt/inspectra/artifacts/raw-patchcore","read_only":true}],"networks":{"inspectra":{},"inspectra-db-net":{}}},"caddy":{"init":true,"read_only":true,"ports":[{"host_ip":"127.0.0.1","target":8080}],"depends_on":{"backend":{"condition":"service_healthy"}},"networks":{"inspectra":{}}}},"networks":{"inspectra-db-net":{"external":true,"name":"inspectra-db-net"}}}
 JSON
   printf 'INSPECTRA_RUNTIME_ENV_FILE=%s\n' "$ENV_FILE" > "$ENV_FILE"
   printf 'header = "Cookie: CF_Authorization=synthetic-ci-only"\n' > "$ACCESS_FILE"
@@ -74,6 +75,7 @@ SH
 #!/bin/bash
 printf '%s|%s|%s\n' "${INSPECTRA_BACKEND_IMAGE:-}" "${INSPECTRA_CADDY_IMAGE:-}" "$*" >> "$MOCK_DOCKER_LOG"
 if [[ $1 == compose && $* == *"config --format json"* ]]; then cat "$MOCK_CONFIG"; exit 0; fi
+if [[ $1 == network && $2 == inspect ]]; then echo "${MOCK_MONGO_NETWORK:-inspectra-db-net|bridge|true}"; exit 0; fi
 if [[ $1 == compose && $* == *" pull backend caddy"* ]]; then
   [[ ${MOCK_PULL_FAIL_NEW:-0} != 1 || ${INSPECTRA_BACKEND_IMAGE:-} != "$MOCK_NEW_BACKEND" ]] || exit 31
   exit 0
@@ -139,6 +141,7 @@ run_deploy() {
     "MOCK_READINESS_MODE=$mode" "MOCK_PULL_FAIL_NEW=${MOCK_PULL_FAIL_NEW:-0}" \
     "MOCK_INSPECT_FAIL_NEW=${MOCK_INSPECT_FAIL_NEW:-0}" "MOCK_REVISION_MISMATCH=${MOCK_REVISION_MISMATCH:-0}" \
     "MOCK_ACTIVATE_FAIL_NEW=${MOCK_ACTIVATE_FAIL_NEW:-0}" "MOCK_ACTIVATE_FAIL_OLD=${MOCK_ACTIVATE_FAIL_OLD:-0}" \
+    "MOCK_MONGO_NETWORK=${MOCK_MONGO_NETWORK:-inspectra-db-net|bridge|true}" \
     /bin/bash "$REPO/deployment/release.sh" deploy "$NEW_BACKEND" "$NEW_CADDY" \
     "$ENV_FILE" "$STORAGE" synthetic-uuid https://inspectra.example.test "$ACCESS_FILE") > "$OUTPUT" 2>&1
   RESULT=$?
@@ -166,6 +169,13 @@ PY
 }
 
 expect() { [[ $RESULT -eq $1 ]] || { cat "$OUTPUT"; echo "Expected exit $1, got $RESULT" >&2; exit 1; }; }
+
+make_case wrong-mongo-network yes
+MOCK_MONGO_NETWORK='inspectra-db-net|bridge|false'; export MOCK_MONGO_NETWORK
+run_deploy success; expect 1; assert_no_candidate_activation
+! grep -q ' pull backend caddy' "$DOCKER_LOG" || { echo "invalid MongoDB network was allowed to pull images" >&2; exit 1; }
+unset MOCK_MONGO_NETWORK
+echo "PASS: non-internal MongoDB network blocked image pull and activation"
 
 make_case pull-failure yes
 MOCK_PULL_FAIL_NEW=1; export MOCK_PULL_FAIL_NEW
@@ -212,4 +222,4 @@ grep -q 'Automatic image rollback did not pass' "$OUTPUT"
 unset MOCK_ACTIVATE_FAIL_OLD
 echo "PASS: rollback failure remained visible and nonzero"
 
-echo "All eight isolated release-script scenarios passed."
+echo "All nine isolated release-script scenarios passed."

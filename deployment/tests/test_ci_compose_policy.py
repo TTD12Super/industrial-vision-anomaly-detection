@@ -35,12 +35,46 @@ def valid_config() -> dict:
     }
 
 
+def valid_production_network_config() -> dict:
+    config = valid_config()
+    config["services"]["backend"]["networks"] = {
+        "inspectra": {}, "inspectra-db-net": {}
+    }
+    config["services"]["caddy"]["networks"] = {"inspectra": {}}
+    config["networks"] = {
+        "inspectra-db-net": {"external": True, "name": "inspectra-db-net"}
+    }
+    return config
+
+
 class ComposePolicyTests(unittest.TestCase):
-    def check_config(self, config: dict) -> subprocess.CompletedProcess[str]:
+    def check_config(self, config: dict, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(POLICY)], input=json.dumps(config),
+            [sys.executable, str(POLICY), *args], input=json.dumps(config),
             text=True, capture_output=True, check=False,
         )
+
+    def test_accepts_backend_only_membership_on_external_production_mongo_network(self) -> None:
+        result = self.check_config(valid_production_network_config(), "--require-private-mongodb")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_production_policy_rejects_caddy_membership_on_mongo_network(self) -> None:
+        config = valid_production_network_config()
+        config["services"]["caddy"]["networks"]["inspectra-db-net"] = {}
+        self.assertNotEqual(self.check_config(config, "--require-private-mongodb").returncode, 0)
+
+    def test_production_policy_requires_existing_external_mongo_network(self) -> None:
+        config = valid_production_network_config()
+        config["networks"]["inspectra-db-net"]["external"] = False
+        self.assertNotEqual(self.check_config(config, "--require-private-mongodb").returncode, 0)
+
+    def test_production_overlay_is_optional_and_preserves_base_compose_boundary(self) -> None:
+        base = (DEPLOYMENT / "compose.yaml").read_text(encoding="utf-8")
+        overlay = (DEPLOYMENT / "compose.production.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("inspectra-db-net", base)
+        self.assertIn("inspectra-db-net", overlay)
+        self.assertIn("- inspectra", overlay)
+        self.assertIn("- inspectra-db-net", overlay)
 
     def test_accepts_private_backend_and_loopback_caddy_contract(self) -> None:
         result = self.check_config(valid_config())
@@ -81,7 +115,7 @@ class ComposePolicyTests(unittest.TestCase):
         inspect = apply_pair.index("if ! docker image inspect")
         revision = apply_pair.index("if ! verify_pair_revision")
         activation_timeout = apply_pair.index("120s", pull)
-        activation = apply_pair.index("docker compose --env-file", activation_timeout)
+        activation = apply_pair.index("up --detach --no-build", activation_timeout)
         liveness = apply_pair.index("if ! wait_health")
         readiness = apply_pair.index("if ! wait_authenticated_readiness")
         self.assertLess(pull, inspect)
@@ -90,6 +124,10 @@ class ComposePolicyTests(unittest.TestCase):
         self.assertLess(activation, liveness)
         self.assertLess(liveness, readiness)
         self.assertIn("this pair was not activated.", apply_pair)
+        self.assertIn("deployment/compose.production.yaml", script)
+        self.assertIn("--require-private-mongodb", script)
+        self.assertIn("inspectra-db-net|bridge|true", script)
+        self.assertLess(script.index("verify_mongo_network\nvalidate_compose"), script.index('apply_pair "$new_backend"'))
 
     def test_initial_release_state_is_written_only_after_readiness(self) -> None:
         script = (DEPLOYMENT / "release.sh").read_text(encoding="utf-8")

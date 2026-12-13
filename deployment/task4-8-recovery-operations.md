@@ -18,7 +18,7 @@ Readiness levels remain distinct:
 
 ## Install and enable (future approved maintenance window)
 
-Run only after the Task 4.8 source is present at `/opt/inspectra/releases/task4-3-mongodb-network`, `/etc/inspectra/compose.env` is root-owned mode `0600`, the EBS filesystem UUID is confirmed, and operators have confirmed all model/data lifecycle operations are idle. Public readiness credentials are not part of this installation. Do not run during this task.
+Run only after the Task 4.8 source is present at `/opt/inspectra/releases/task4-8-automatic-recovery`, `/etc/inspectra/compose.env` is root-owned mode `0600`, the EBS filesystem UUID is confirmed, and operators have confirmed all model/data lifecycle operations are idle. Keep `/opt/inspectra/releases/task4-3-mongodb-network` unchanged as the accepted rollback source. Public readiness credentials are not part of this installation. Do not run during this task.
 
 First record the existing configuration state. The backup directory must be new; do not overwrite an earlier backup:
 
@@ -39,18 +39,37 @@ for p in \
 done
 ```
 
-Install the host storage guard and existing preflight, then install only these Task 4.8 units/drop-ins. The files under `/etc/systemd/system` are systemd configuration; preserve unrelated drop-ins:
+The staged source contains the startup helper and storage guard; do not copy files into the Task 4.3 worktree. Install only these Task 4.8 units/drop-ins. The files under `/etc/systemd/system` are systemd configuration; preserve unrelated drop-ins:
 
 ```sh
-cd /opt/inspectra/releases/task4-3-mongodb-network
-sudo install -d -o root -g root -m 0755 /usr/local/lib/inspectra
-sudo install -o root -g root -m 0750 deployment/systemd/storage-guard /usr/local/lib/inspectra/storage-guard
-sudo install -o root -g root -m 0644 deployment/storage-preflight.sh /usr/local/lib/inspectra/storage-preflight.sh
+cd /opt/inspectra/releases/task4-8-automatic-recovery
 sudo install -D -o root -g root -m 0644 deployment/systemd/inspectra-app.service /etc/systemd/system/inspectra-app.service
 sudo install -D -o root -g root -m 0644 deployment/systemd/docker.service.d/inspectra-storage.conf /etc/systemd/system/docker.service.d/inspectra-storage.conf
 sudo install -D -o root -g root -m 0644 deployment/systemd/inspectra-mongodb.service.d/docker-order.conf /etc/systemd/system/inspectra-mongodb.service.d/docker-order.conf
 sudo install -D -o root -g root -m 0644 deployment/systemd/inspectra-cloudflared.service.d/app-order.conf /etc/systemd/system/inspectra-cloudflared.service.d/app-order.conf
 ```
+
+Before installing live units or running `daemon-reload`, validate the candidate in an isolated temporary unit search directory. This overlays the candidate app unit and drop-ins while resolving existing Docker, MongoDB, Cloudflared and mount units from their current host unit paths. It does not install units or contact PID 1. Confirm the exact executable/source paths referenced by the candidate are present first:
+
+```sh
+set -eu
+source_root=/opt/inspectra/releases/task4-8-automatic-recovery
+test -x /usr/bin/python3
+test -x /bin/sh
+test -r "$source_root/deployment/systemd/inspectra_app.py"
+test -r "$source_root/deployment/systemd/storage-guard"
+test -r "$source_root/deployment/storage-preflight.sh"
+stage=$(sudo mktemp -d /run/inspectra-task4-8-verify.XXXXXX)
+trap 'sudo rm -rf -- "$stage"' EXIT
+sudo install -D -m 0644 "$source_root/deployment/systemd/inspectra-app.service" "$stage/inspectra-app.service"
+sudo install -D -m 0644 "$source_root/deployment/systemd/docker.service.d/inspectra-storage.conf" "$stage/docker.service.d/inspectra-storage.conf"
+sudo install -D -m 0644 "$source_root/deployment/systemd/inspectra-mongodb.service.d/docker-order.conf" "$stage/inspectra-mongodb.service.d/docker-order.conf"
+sudo install -D -m 0644 "$source_root/deployment/systemd/inspectra-cloudflared.service.d/app-order.conf" "$stage/inspectra-cloudflared.service.d/app-order.conf"
+sudo env SYSTEMD_UNIT_PATH="$stage:/etc/systemd/system:/usr/local/lib/systemd/system:/usr/lib/systemd/system:/lib/systemd/system:/run/systemd/generator" \
+  systemd-analyze verify --recursive-errors=yes inspectra-app.service docker.service inspectra-mongodb.service inspectra-cloudflared.service
+```
+
+If verification fails, do not install or enable the candidate. After successful staged validation, continue with the live unit installation below; only then use `daemon-reload` and verify the installed unit graph.
 
 Before reboot, existing Backend and Caddy containers created by the previous Compose revision may still have `unless-stopped`. While the stack is healthy and workload-idle, change only these two known containers' policies; this does not restart them. Verify exact names and project labels before proceeding:
 
@@ -63,7 +82,7 @@ sudo docker inspect --format '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}' insp
 Stop if names/project labels differ or the second command does not show `no` for both. Then validate and activate without pulling or rebuilding:
 
 ```sh
-sudo bash deployment/storage-preflight.sh check /mnt/inspectra 1d6ae6a8-a402-4ce7-b90b-6d8c732fe976
+sudo bash /opt/inspectra/releases/task4-8-automatic-recovery/deployment/storage-preflight.sh check /mnt/inspectra 1d6ae6a8-a402-4ce7-b90b-6d8c732fe976
 sudo systemctl daemon-reload
 sudo systemd-analyze verify inspectra-app.service docker.service inspectra-mongodb.service inspectra-cloudflared.service
 sudo systemctl enable inspectra-app.service
@@ -77,12 +96,12 @@ The start helper reads the accepted image references from the release checkpoint
 After local startup passes, perform public authenticated readiness only when an authorized, nonexpired Access identity is available and produces the required application operator email claim. Create the curl config through the approved secret process as root-owned mode `0600`, do not put its values in shell arguments/history/logs, run the following check, then securely remove the temporary config. If no suitable noninteractive Access identity and protected credential-delivery mechanism exists, record public readiness as pending; do not use an interactive browser cookie as a permanent boot dependency:
 
 ```sh
-sudo /usr/bin/python3 deployment/systemd/public_readiness.py \
+sudo /usr/bin/python3 /opt/inspectra/releases/task4-8-automatic-recovery/deployment/systemd/public_readiness.py \
   --url https://lamkhang.site/api/health \
   --curl-config /etc/inspectra/access-readiness.curl --timeout 300
 ```
 
-`release.sh deploy/rollback` also requires a currently valid operator-authorized readiness credential. Startup and releases use the same `/run/lock/inspectra-release.lock`; startup fails quickly if a release owns the lock, and a release fails quickly if startup owns it. Do not run `systemctl stop/restart docker`, `inspectra-mongodb`, or the host during an active release. After a Docker/Mongo service restart, those bound units remain stopped until an operator verifies the release has ended and the workload is idle, starts Docker/MongoDB, and then starts the app. This avoids concurrent Compose mutations; it is not a crash watchdog. The shared nonblocking lock does not queue a system shutdown behind a release operation.
+`release.sh deploy/rollback` also requires a currently valid operator-authorized readiness credential. While Task 4.8 is active, run release operations from `/opt/inspectra/releases/task4-8-automatic-recovery` so the release script, Compose definitions and application startup helper use the same source revision. Startup and releases use the same `/run/lock/inspectra-release.lock`; startup fails quickly if a release owns the lock, and a release fails quickly if startup owns it. Do not run `systemctl stop/restart docker`, `inspectra-mongodb`, or the host during an active release. After a Docker/Mongo service restart, those bound units remain stopped until an operator verifies the release has ended and the workload is idle, starts Docker/MongoDB, and then starts the app. This avoids concurrent Compose mutations; it is not a crash watchdog. The shared nonblocking lock does not queue a system shutdown behind a release operation.
 
 ## Rollback
 
@@ -113,8 +132,6 @@ for rel in \
     exit 1
   fi
 done
-sudo git -C /opt/inspectra/releases/task4-3-mongodb-network show 5b0cc2f631e47726112d2ba7108a40a585aeb310:deployment/compose.yaml \
-  | sudo tee /opt/inspectra/releases/task4-3-mongodb-network/deployment/compose.yaml >/dev/null
 sudo systemctl daemon-reload
 sudo systemd-analyze verify docker.service inspectra-mongodb.service inspectra-cloudflared.service
 sudo docker inspect --format '{{.Name}}|{{index .Config.Labels "com.docker.compose.project"}}' inspectra-task2-2-backend-1 inspectra-task2-2-caddy-1
@@ -124,9 +141,10 @@ sudo docker inspect --format '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}' insp
 
 Verify project labels and confirm `unless-stopped` for both containers. Start the existing systemd MongoDB service, then use the prior accepted Compose operating procedure to start Backend/Caddy and Cloudflared. Do not reset `releases.json`, delete storage, or modify MongoDB data. If rolling back image versions too, use the existing `deployment/release.sh rollback` procedure; it preserves storage and independently checks readiness. That operation still requires a currently valid authenticated readiness credential.
 
-To restore service without reboot, after confirming MongoDB and workload-idle run the storage preflight and start the existing pair without build or pull:
+The original Task 4.3 worktree is the rollback source. Verify its accepted commit and use its tracked files in place; do not copy into or overwrite that worktree. To restore service without reboot, after confirming MongoDB and workload-idle run the storage preflight and start the existing pair without build or pull:
 
 ```sh
+test "$(sudo git -C /opt/inspectra/releases/task4-3-mongodb-network rev-parse HEAD)" = 5b0cc2f631e47726112d2ba7108a40a585aeb310
 sudo bash /opt/inspectra/releases/task4-3-mongodb-network/deployment/storage-preflight.sh check /mnt/inspectra 1d6ae6a8-a402-4ce7-b90b-6d8c732fe976
 sudo systemctl start inspectra-mongodb.service
 sudo docker compose --project-directory /opt/inspectra/releases/task4-3-mongodb-network/deployment \
@@ -169,4 +187,4 @@ Acceptance requires storage UUID/preflight pass before Docker, MongoDB service a
 
 ## Local verification boundary
 
-The production host, systemd, Docker daemon, MongoDB, Cloudflared and HTTPS endpoint were not accessed by Task 4.8 implementation. Validate scripts and dependency graph locally; run `systemd-analyze verify` on Ubuntu 24.04 before any EC2 installation. The accepted Task 2.5 evidence established local Compose recovery behavior but did not prove cached MongoClient recovery on EC2.
+Staged Linux verification was performed against commit `f112af00f7619640fda287420f16caceff14d552`: Ubuntu 24.04, systemd 255.4, 31/31 focused tests and shell syntax validation passed. The production services were not activated or rebooted. The accepted Task 2.5 evidence established local Compose recovery behavior but did not prove cached MongoClient recovery on EC2.

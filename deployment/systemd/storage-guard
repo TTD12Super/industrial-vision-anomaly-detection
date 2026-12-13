@@ -3,7 +3,8 @@
 # Validate the dedicated EBS mount before allowing dockerd to start.
 set -eu
 
-PREFLIGHT=/usr/local/lib/inspectra/storage-preflight.sh
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PREFLIGHT="$SCRIPT_DIR/../storage-preflight.sh"
 STORAGE_ROOT=/mnt/inspectra
 STORAGE_UUID=1d6ae6a8-a402-4ce7-b90b-6d8c732fe976
 

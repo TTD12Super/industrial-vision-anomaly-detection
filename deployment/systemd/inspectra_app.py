@@ -20,7 +20,7 @@ except ImportError:  # Lets Windows run static/unit checks; deployment is Linux-
     fcntl = None  # type: ignore[assignment]
 
 
-SOURCE_ROOT = Path("/opt/inspectra/releases/task4-3-mongodb-network")
+SOURCE_ROOT = Path("/opt/inspectra/releases/task4-8-automatic-recovery")
 DEFAULT_ENV_FILE = Path("/etc/inspectra/compose.env")
 DEFAULT_STORAGE_ROOT = Path("/mnt/inspectra")
 DEFAULT_STORAGE_UUID = "1d6ae6a8-a402-4ce7-b90b-6d8c732fe976"

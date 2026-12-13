@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
@@ -18,6 +19,7 @@ from .middleware.dataset_import_request_limit import DatasetImportRequestLimitMi
 from .middleware.security_headers import SecurityHeadersMiddleware
 from .middleware.detection_request_limit import DetectionRequestLimitMiddleware
 from .middleware.protected_api_auth import ProtectedApiAuthMiddleware
+from .middleware.lifecycle_admission import LifecycleAdmissionMiddleware
 from .security.access import require_operator
 
 logger = logging.getLogger("backend")
@@ -123,6 +125,12 @@ app.add_middleware(DetectionRequestLimitMiddleware,
                    max_request_bytes=settings.max_upload_bytes + 1024 * 1024)
 app.add_middleware(SecurityHeadersMiddleware, deployment_mode=settings.deployment_mode,
                    allowed_origins=settings.allowed_browser_origins)
+# Added before auth so ProtectedApiAuthMiddleware remains the outer middleware:
+# invalid remote credentials are rejected before lifecycle state is consulted.
+if settings.deployment_mode == "protected_cloud":
+    app.add_middleware(LifecycleAdmissionMiddleware,
+                       root=os.environ.get("INSPECTRA_LIFECYCLE_ROOT",
+                                           "/var/lib/inspectra/management/lifecycle"))
 app.add_middleware(ProtectedApiAuthMiddleware, settings=settings)
 
 

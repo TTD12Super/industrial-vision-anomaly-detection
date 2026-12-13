@@ -20,7 +20,7 @@ except ImportError:  # Lets Windows run static/unit checks; deployment is Linux-
     fcntl = None  # type: ignore[assignment]
 
 
-SOURCE_ROOT = Path("/opt/inspectra/releases/task4-8-automatic-recovery")
+SOURCE_ROOT = Path("/opt/inspectra/releases/task4-9-training-safe-shutdown")
 DEFAULT_ENV_FILE = Path("/etc/inspectra/compose.env")
 DEFAULT_STORAGE_ROOT = Path("/mnt/inspectra")
 DEFAULT_STORAGE_UUID = "1d6ae6a8-a402-4ce7-b90b-6d8c732fe976"
@@ -384,6 +384,12 @@ def stop_stack() -> int:
     """Stop only the known Compose containers in reverse dependency order."""
     lock = _lock_release()
     try:
+        lifecycle = _run(["/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
+                          "verify-stop-safe"], timeout=8)
+        if lifecycle.returncode != 0:
+            print("Inspectra stop refused because lifecycle admission is open or workload state is active/unknown.",
+                  file=sys.stderr)
+            return 1
         caddy_ok = _stop_service("caddy", 15)
         backend_ok = _stop_service("backend", 90)
         if not caddy_ok or not backend_ok:
@@ -404,6 +410,12 @@ def start_stack() -> int:
         _check_storage(storage_root, storage_uuid)
         refs = load_checkpoint(storage_root / STATE_RELATIVE)
         _check_images(refs)  # local immutable images only; no pull during boot
+        lifecycle_probe = _run([
+            "/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
+            "verify-image", refs["backend"], str(env_file),
+        ], timeout=45)
+        if lifecycle_probe.returncode != 0:
+            raise StartupError("checkpoint Backend image does not enforce lifecycle admission")
         _check_database_network()
         mongo_state = _run(["systemctl", "is-active", "--quiet", MONGO_SERVICE], timeout=8)
         if mongo_state.returncode != 0:
@@ -413,6 +425,10 @@ def start_stack() -> int:
         if not _container_running(MONGO_CONTAINER):
             raise StartupError("systemd-managed MongoDB container is not running")
         _wait_for_database(env_file, refs["backend"])
+        lifecycle = _run(["/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
+                          "recover-start"], timeout=10)
+        if lifecycle.returncode != 0:
+            raise StartupError("lifecycle admission could not be safely recovered for startup")
         command = _compose_up_command(env_file)
         activated = True  # Compose may partially create/start services before returning failure.
         result = _run(command, timeout=180, env=env)
@@ -424,10 +440,16 @@ def start_stack() -> int:
     except StartupError as exc:
         print(f"Inspectra startup refused: {exc}", file=sys.stderr)
         if activated:
-            caddy_ok = _stop_service("caddy", 15)
-            backend_ok = _stop_service("backend", 90)
-            if not caddy_ok or not backend_ok:
-                print("Task-owned partial startup cleanup was incomplete.", file=sys.stderr)
+            lifecycle = _run(["/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
+                              "fail-start"], timeout=70)
+            if lifecycle.returncode == 0:
+                caddy_ok = _stop_service("caddy", 15)
+                backend_ok = _stop_service("backend", 90)
+                if not caddy_ok or not backend_ok:
+                    print("Task-owned partial startup cleanup was incomplete.", file=sys.stderr)
+            else:
+                print("Partial startup is retained behind closed admission because safe cleanup could not be proven.",
+                      file=sys.stderr)
         return 1
     finally:
         lock.close()

@@ -1,6 +1,7 @@
 # Inspectra persistent storage and recovery
 
 For process restart, liveness/readiness interpretation, MongoDB outage response, and graceful service recovery, see [recovery-operations.md](recovery-operations.md).
+For the planned workload-aware EC2 shutdown gate and Scheduler/SSM handoff, see [training-safe-shutdown-operations.md](training-safe-shutdown-operations.md).
 
 ## Filesystem layout
 

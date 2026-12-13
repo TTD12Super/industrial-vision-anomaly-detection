@@ -14,6 +14,7 @@ from typing import Any
 
 from backend.api.training_management import TrainingManagementServices
 from backend.services.active_runtime_service import ActiveRuntimeService
+from backend.services.lifecycle_admission import LifecycleGate, LifecycleGateError
 
 logger = logging.getLogger(__name__)
 
@@ -21,24 +22,38 @@ logger = logging.getLogger(__name__)
 class LocalTrainingDispatcher:
     """One bounded local dispatcher owning the configured worker namespace."""
 
-    def __init__(self, manager: Any, *, namespace: str, poll_seconds: float) -> None:
+    def __init__(self, manager: Any, *, namespace: str, poll_seconds: float,
+                 lifecycle_gate: LifecycleGate | None = None) -> None:
         self.manager = manager
         self.context = _local_context(namespace)
         self.poll_seconds = poll_seconds
+        self.lifecycle_gate = lifecycle_gate
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lease = None
 
     def start(self) -> None:
         if self._thread is not None:
             raise RuntimeError("training dispatcher is already started")
-        self.manager.recover(self.context)
-        self.manager.reconcile_all(self.context)
+        lease = (self.lifecycle_gate.admit_internal(purposes={"release_maintenance"})
+                 if self.lifecycle_gate is not None else None)
+        if lease is not None:
+            lease.__enter__()
+        try:
+            self.manager.recover(self.context)
+            self.manager.reconcile_all(self.context)
+        finally:
+            if lease is not None:
+                lease.__exit__(None, None, None)
         self._thread = threading.Thread(target=self._run, name="inspectra-training-dispatcher", daemon=False)
         self._thread.start()
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
+                if self._lease is None and self.lifecycle_gate is not None:
+                    self._lease = self.lifecycle_gate.admit()
+                    self._lease.__enter__()
                 records = self.manager.list(self.context, limit=100, offset=0)
                 active = [item for item in records if item.state in {
                     "STARTING", "RUNNING", "CANCEL_REQUESTED", "UNRESOLVED",
@@ -50,10 +65,31 @@ class LocalTrainingDispatcher:
                         logger.warning("Training job observer retained an unresolved execution (%s).",
                                        type(exc).__name__)
                 if not active:
+                    # A lease used to observe an earlier active job cannot
+                    # authorize a later queued dispatch after host closure.
+                    # Drop it and pass through the serialized OPEN check again
+                    # immediately before starting any queued work.
+                    if self._lease is not None:
+                        self._lease.__exit__(None, None, None)
+                        self._lease = None
+                    if self.lifecycle_gate is not None:
+                        self._lease = self.lifecycle_gate.admit()
+                        self._lease.__enter__()
                     self.manager.dispatch_next(self.context)
+                    records = self.manager.list(self.context, limit=100, offset=0)
+                    active = [item for item in records if item.state in {
+                        "STARTING", "RUNNING", "CANCEL_REQUESTED", "UNRESOLVED",
+                    }]
+                if self._lease is not None and not active:
+                    self._lease.__exit__(None, None, None)
+                    self._lease = None
+            except LifecycleGateError:
+                if self._lease is not None:
+                    self._lease.__exit__(None, None, None)
+                    self._lease = None
             except Exception as exc:
-                # A transient database or supervisor issue must not kill the
-                # lifecycle thread or trigger an automatic retry.
+                # Keep an acquired lease when status is unknown. A host stop
+                # must not infer idle from an unreadable job registry.
                 logger.warning("Training dispatcher iteration failed (%s).", type(exc).__name__)
             self._stop.wait(self.poll_seconds)
 
@@ -78,6 +114,9 @@ class LocalTrainingDispatcher:
             if self._thread.is_alive():
                 raise RuntimeError("training dispatcher did not stop within its configured bound")
             self._thread = None
+        if self._lease is not None:
+            self._lease.__exit__(None, None, None)
+            self._lease = None
 
 
 class ActivationRuntimeProxy:
@@ -240,7 +279,9 @@ def compose_training_management(settings: Any) -> tuple[TrainingManagementServic
 
     evaluator = CandidateEvaluator(encoder_factory, protected_roots=protected,
                                    evaluation_root=root / "evaluations")
-    evaluation = BoundedEvaluationExecutor(evaluator, maximum_pending=1)
+    lifecycle_gate = (LifecycleGate(root / "lifecycle")
+                      if getattr(settings, "deployment_mode", "local") == "protected_cloud" else None)
+    evaluation = BoundedEvaluationExecutor(evaluator, maximum_pending=1, lifecycle_gate=lifecycle_gate)
     allowlist = {
         (model_id, version_id): (exact_sha, patch_sha)
         for model_id, version_id, exact_sha, patch_sha in settings.training_activation_allowlist
@@ -277,7 +318,8 @@ def compose_training_management(settings: Any) -> tuple[TrainingManagementServic
         active_runtime_service=selected_service,
     )
     dispatcher = LocalTrainingDispatcher(jobs, namespace=settings.training_namespace,
-                                         poll_seconds=settings.training_dispatch_poll_ms / 1000.0)
+                                         poll_seconds=settings.training_dispatch_poll_ms / 1000.0,
+                                         lifecycle_gate=lifecycle_gate)
     # The caller swaps this process-local dependency only in the explicitly
     # enabled isolated application lifespan and restores it on shutdown.
     return services, dispatcher

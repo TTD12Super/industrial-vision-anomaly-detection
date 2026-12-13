@@ -45,6 +45,7 @@ services:
       PATCHCORE_LOCALIZATION_ARTIFACT_DIR: /opt/inspectra/artifacts/raw-patchcore
       PREDICTIONS_DIR: /var/lib/inspectra/predictions
       INSPECTRA_TRAINING_MANAGEMENT_ROOT: /var/lib/inspectra/management
+      INSPECTRA_LIFECYCLE_ROOT: /var/lib/inspectra/management/lifecycle
       INSPECTRA_TRAINING_DINO_CACHE_DIR: /var/cache/inspectra/dinov2
       TORCH_HOME: /var/cache/inspectra/torch
       TMPDIR: /var/tmp/inspectra

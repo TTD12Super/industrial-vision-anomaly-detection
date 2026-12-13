@@ -37,7 +37,8 @@ done < "$access_curl_config"
 compose_file=deployment/compose.yaml
 mongo_network_overlay=deployment/compose.production.yaml
 preflight=deployment/storage-preflight.sh
-[[ -f "$compose_file" && -f "$mongo_network_overlay" && -f "$preflight" ]] || { echo "Run from the repository root with deployment files present." >&2; exit 78; }
+safe_stop_helper=deployment/systemd/inspectra_safe_stop.py
+[[ -f "$compose_file" && -f "$mongo_network_overlay" && -f "$preflight" && -f "$safe_stop_helper" ]] || { echo "Run from the repository root with deployment files present." >&2; exit 78; }
 compose() {
   docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" "$@"
 }
@@ -241,8 +242,20 @@ apply_pair() {
   return 0
 }
 
+# Close application admission only after holding the shared release/start lock.
+# The host helper drains request, training, and evaluation leases and fails
+# closed if persistent workload state cannot be established as idle.
+if ! python3 "$safe_stop_helper" maintenance-begin; then
+  echo "Release refused: Inspectra lifecycle work did not drain safely." >&2
+  exit 75
+fi
+
 if apply_pair "$new_backend" "$new_caddy"; then
   if write_state "$new_backend" "$new_caddy" "$old_backend" "$old_caddy"; then
+    if ! python3 "$safe_stop_helper" open-admission; then
+      echo "Release is healthy but lifecycle admission remains closed; operator recovery is required." >&2
+      exit 70
+    fi
     if (( bootstrap )); then
       echo "Initial release recorded only after liveness and authenticated readiness passed; persistent storage was retained."
     else
@@ -256,6 +269,10 @@ if apply_pair "$new_backend" "$new_caddy"; then
     exit 70
   fi
   if apply_pair "$old_backend" "$old_caddy"; then
+    if ! python3 "$safe_stop_helper" open-admission; then
+      echo "Previous release was restored but lifecycle admission remains closed; operator recovery is required." >&2
+      exit 70
+    fi
     echo "Previous release restored after checkpoint-write failure; persistent storage was retained." >&2
     exit 1
   fi
@@ -270,6 +287,10 @@ fi
 
 echo "New image pair failed health/readiness; restoring previous image digests." >&2
 if apply_pair "$old_backend" "$old_caddy"; then
+  if ! python3 "$safe_stop_helper" open-admission; then
+    echo "Previous release is healthy but lifecycle admission remains closed; operator recovery is required." >&2
+    exit 70
+  fi
   echo "Previous release restored and authenticated readiness passed. Persistent storage was not altered." >&2
   exit 1
 fi

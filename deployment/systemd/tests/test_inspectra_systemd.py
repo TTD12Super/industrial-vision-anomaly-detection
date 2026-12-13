@@ -174,27 +174,39 @@ class StartupSafetyTests(unittest.TestCase):
 
 class LifecycleOrderingTests(unittest.TestCase):
     def test_active_source_paths_agree_across_unit_helper_and_runbook(self):
-        active_root = "/opt/inspectra/releases/task4-8-automatic-recovery"
-        old_root = "/opt/inspectra/releases/task4-3-mongodb-network"
+        active_root = "/opt/inspectra/releases/task4-9-training-safe-shutdown"
+        previous_root = "/opt/inspectra/releases/task4-8-automatic-recovery"
+        rollback_root = "/opt/inspectra/releases/task4-3-mongodb-network"
         unit = (SYSTEMD / "inspectra-app.service").read_text(encoding="utf-8")
+        safe_service = (SYSTEMD / "inspectra-safe-stop.service").read_text(encoding="utf-8")
+        request_service = (SYSTEMD / "inspectra-safe-stop-request.service").read_text(encoding="utf-8")
         docker_dropin = (SYSTEMD / "docker.service.d" / "inspectra-storage.conf").read_text(encoding="utf-8")
         helper = (SYSTEMD / "inspectra_app.py").read_text(encoding="utf-8")
+        safe_helper = (SYSTEMD / "inspectra_safe_stop.py").read_text(encoding="utf-8")
         runbook = (ROOT / "deployment" / "task4-8-recovery-operations.md").read_text(encoding="utf-8")
+        lifecycle_runbook = (ROOT / "deployment" / "training-safe-shutdown-operations.md").read_text(encoding="utf-8")
         self.assertEqual(app.SOURCE_ROOT.as_posix(), active_root)
         self.assertIn("ExecStartPre=/bin/sh ", docker_dropin)
         for path in (
-            f"{active_root}/deployment/task4-8-recovery-operations.md",
+            f"{active_root}/deployment/training-safe-shutdown-operations.md",
             f"{active_root}/deployment/systemd/inspectra_app.py",
+            f"{active_root}/deployment/systemd/inspectra_safe_stop.py",
             f"{active_root}/deployment/systemd/storage-guard",
         ):
-            self.assertIn(path, unit + docker_dropin)
-        self.assertIn(f"cd {active_root}", runbook)
-        self.assertIn(f"from `{active_root}`", runbook)
-        self.assertNotIn(old_root, unit + docker_dropin + helper)
-        self.assertIn("SYSTEMD_UNIT_PATH=", runbook)
-        self.assertIn(old_root, runbook)
-        rollback = runbook.split("## Rollback", 1)[1]
-        self.assertNotIn("tee /opt/inspectra/releases/task4-3-mongodb-network/deployment/compose.yaml", rollback)
+            self.assertIn(path, unit + safe_service + request_service + docker_dropin)
+        self.assertIn(f"source_root={active_root}", lifecycle_runbook)
+        self.assertIn(f"cd {active_root}", lifecycle_runbook)
+        self.assertIn(f"candidate={active_root}", lifecycle_runbook)
+        self.assertIn("SYSTEMD_UNIT_PATH=", lifecycle_runbook)
+        self.assertNotIn(previous_root, unit + safe_service + request_service + docker_dropin + helper + safe_helper)
+        self.assertNotIn(rollback_root, unit + safe_service + request_service + docker_dropin + helper + safe_helper)
+        self.assertIn(previous_root, lifecycle_runbook)
+        self.assertIn(rollback_root, lifecycle_runbook)
+        self.assertIn("from `/opt/inspectra/releases/task4-8-automatic-recovery`", runbook)
+        self.assertIn("Scheduler", lifecycle_runbook)
+        self.assertIn("maintenance-begin", lifecycle_runbook)
+        rollback = lifecycle_runbook.split("## Rollback", 1)[1]
+        self.assertNotIn(f"tee {rollback_root}/deployment/compose.yaml", rollback)
 
     def test_ordering_graph_is_acyclic_and_has_required_edges(self):
         contents = service_unit_contents()

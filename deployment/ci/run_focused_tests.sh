@@ -15,6 +15,8 @@ tests=(
   backend/tests/test_training_management_composition.py
   backend/tests/test_lifecycle_admission_coordination.py
   backend/tests/test_lifecycle_admission_posix.py
+  deployment/systemd/tests/test_training_safe_shutdown.py
+  deployment/systemd/tests/test_inspectra_systemd.py
   tests/unit/test_portable_fs.py
   tests/unit/test_manifest_runtime.py
   tests/unit/data/test_dataset_import.py
@@ -34,5 +36,6 @@ docker run --rm --network none --read-only --user 10001:10001 \
   --cap-drop ALL --security-opt no-new-privileges:true \
   --tmpfs /tmp:rw,size=4g,mode=1777,uid=10001,gid=10001 \
   --mount "type=bind,source=$PWD/deployment/ci,target=/ci,readonly" \
+  --mount "type=bind,source=$PWD/deployment,target=/app/deployment,readonly" \
   --env PYTHONDONTWRITEBYTECODE=1 --env TMPDIR=/tmp \
   --entrypoint python "$image" /ci/run_focused_tests.py "${tests[@]}"

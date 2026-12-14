@@ -99,6 +99,14 @@ image pair is active in the release checkpoint:
    ```sh
    sudo /usr/bin/python3 /opt/inspectra/releases/task4-9-training-safe-shutdown/deployment/systemd/inspectra_safe_stop.py initialize-open
    ```
+   When bootstrapping the first lifecycle-capable Backend through the Task 4.8
+   Compose configuration, explicitly configure
+   `INSPECTRA_LIFECYCLE_ROOT=/var/lib/inspectra/management/lifecycle` in the
+   protected `/etc/inspectra/compose.env` before starting Backend. The current
+   `deployment/compose.yaml` sets this same container path directly; verify the
+   rendered Compose environment contains the exact value and that its bind
+   mount maps to `/mnt/inspectra/state/management/lifecycle` on EBS. Do not
+   rely on an implicit application default.
 3. Use the currently active Task 4.8 `release.sh deploy` procedure with the
    new immutable Backend/Caddy digests. It writes the release checkpoint only
    after liveness and authenticated public readiness pass. If deployment

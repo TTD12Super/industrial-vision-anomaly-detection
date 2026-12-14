@@ -42,6 +42,15 @@ gate_module = load("inspectra_lifecycle_admission_test", ROOT / "backend/service
 safe = load("inspectra_safe_stop_test", ROOT / "deployment/systemd/inspectra_safe_stop.py")
 
 
+def frozen_datetime(now):
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now
+
+    return FrozenDateTime
+
+
 class LifecycleGateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -115,6 +124,101 @@ class LifecycleGateTests(unittest.TestCase):
 
 
 class HostShutdownPolicyTests(unittest.TestCase):
+    def _request_in_isolated_gate(self, now, request_id=None):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "lifecycle"
+            root.mkdir()
+            gate = gate_module.LifecycleGate(root)
+            gate.set_open(allow_missing=True)
+            release_lock = Path(folder) / "release.lock"
+            fixed_datetime = frozen_datetime(now)
+
+            with patch.object(safe, "GATE_ROOT", root), \
+                    patch.object(safe, "SOURCE_ROOT", ROOT), \
+                    patch.object(safe, "RELEASE_LOCK", release_lock), \
+                    patch.object(safe, "datetime", fixed_datetime), \
+                    patch.object(safe, "_check_storage"), \
+                    patch.object(safe, "_verify_running_backend_gate"), \
+                    patch.object(safe, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+                result = safe.request(request_id)
+            return result, gate.state()
+
+    def test_default_request_ids_use_utc_at_2000_and_2100_vietnam_time(self):
+        expected = {
+            "2026-12-14T20:00:00+07:00": "scheduler-20261214T130000Z",
+            "2026-12-14T21:00:00+07:00": "scheduler-20261214T140000Z",
+        }
+        for local_time, expected_id in expected.items():
+            with self.subTest(local_time=local_time):
+                result, state = self._request_in_isolated_gate(datetime.fromisoformat(local_time))
+                self.assertEqual(result, 0)
+                self.assertEqual(state["request_id"], expected_id)
+                self.assertEqual(state["status"], "CLOSING")
+
+    def test_request_without_id_closes_open_gate_and_duplicate_is_idempotent(self):
+        now = datetime.fromisoformat("2026-12-14T20:00:00+07:00")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "lifecycle"
+            root.mkdir()
+            gate = gate_module.LifecycleGate(root)
+            gate.set_open(allow_missing=True)
+            release_lock = Path(folder) / "release.lock"
+            fixed_datetime = frozen_datetime(now)
+            with patch.object(safe, "GATE_ROOT", root), \
+                    patch.object(safe, "SOURCE_ROOT", ROOT), \
+                    patch.object(safe, "RELEASE_LOCK", release_lock), \
+                    patch.object(safe, "datetime", fixed_datetime), \
+                    patch.object(safe, "_check_storage"), \
+                    patch.object(safe, "_verify_running_backend_gate"), \
+                    patch.object(safe, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+                self.assertEqual(safe.request(), 0)
+                first = gate.state()
+                self.assertEqual(safe.request(), 0)
+            self.assertEqual(first["status"], "CLOSING")
+            self.assertEqual(gate.state(), first)
+
+    def test_explicit_request_ids_are_validated_and_preserved(self):
+        now = datetime.fromisoformat("2026-12-14T21:00:00+07:00")
+        result, state = self._request_in_isolated_gate(now, "operator.request-1:night")
+        self.assertEqual(result, 0)
+        self.assertEqual(state["request_id"], "operator.request-1:night")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "lifecycle"
+            root.mkdir()
+            gate = gate_module.LifecycleGate(root)
+            gate.set_open(allow_missing=True)
+            release_lock = Path(folder) / "release.lock"
+            with patch.object(safe, "GATE_ROOT", root), \
+                    patch.object(safe, "SOURCE_ROOT", ROOT), \
+                    patch.object(safe, "RELEASE_LOCK", release_lock), \
+                    patch.object(safe, "datetime", frozen_datetime(now)), \
+                    patch.object(safe, "_check_storage"), \
+                    patch.object(safe, "_verify_running_backend_gate"), \
+                    patch.object(safe, "_acquire_release") as acquire, \
+                    self.assertRaises(safe.SafeStopError):
+                safe.request("invalid+identifier")
+            acquire.assert_not_called()
+            self.assertEqual(gate.state()["status"], "OPEN")
+
+    def test_default_request_is_rejected_during_daytime_operating_window(self):
+        now = datetime.fromisoformat("2026-12-14T19:59:59+07:00")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "lifecycle"
+            root.mkdir()
+            gate = gate_module.LifecycleGate(root)
+            gate.set_open(allow_missing=True)
+            with patch.object(safe, "GATE_ROOT", root), \
+                    patch.object(safe, "SOURCE_ROOT", ROOT), \
+                    patch.object(safe, "datetime", frozen_datetime(now)), \
+                    patch.object(safe, "_check_storage"), \
+                    patch.object(safe, "_verify_running_backend_gate"), \
+                    patch.object(safe, "_acquire_release") as acquire, \
+                    self.assertRaises(safe.SafeStopError):
+                safe.request()
+            acquire.assert_not_called()
+            self.assertEqual(gate.state()["status"], "OPEN")
+
     def test_timer_is_armed_before_request_closes_admission(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "lifecycle"

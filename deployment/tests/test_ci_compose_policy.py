@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
@@ -108,9 +109,9 @@ class ComposePolicyTests(unittest.TestCase):
 
     def test_release_pair_steps_fail_closed_before_activation(self) -> None:
         script = (DEPLOYMENT / "release.sh").read_text(encoding="utf-8")
-        start = script.index("apply_pair() {")
-        end = script.index("\n}\n\nif apply_pair", start)
-        apply_pair = script[start:end]
+        match = re.search(r"(?ms)^apply_pair\(\) \{\r?\n(.*?)^\}", script)
+        self.assertIsNotNone(match, "release.sh must define the apply_pair function")
+        apply_pair = match.group(1)
         pull = apply_pair.index("if ! INSPECTRA_RUNTIME_ENV_FILE=")
         inspect = apply_pair.index("if ! docker image inspect")
         revision = apply_pair.index("if ! verify_pair_revision")

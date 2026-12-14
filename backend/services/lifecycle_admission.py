@@ -270,5 +270,3 @@ class LifecycleGate:
             yield
         finally:
             os.close(fd)
-
-\n

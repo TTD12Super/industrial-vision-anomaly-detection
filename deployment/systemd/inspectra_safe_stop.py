@@ -225,7 +225,9 @@ def request(request_id: str | None = None) -> int:
     now = datetime.now(TZ)
     if _window(now):
         raise SafeStopError("scheduled shutdown requests are not accepted during the operating window")
-    request_id = request_id or f"scheduler-{now.strftime('%Y%m%dT%H%M%S%z')}"
+    request_id = request_id or (
+        f"scheduler-{now.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    )
     if not ID_RE.fullmatch(request_id):
         raise SafeStopError("shutdown request identifier is invalid")
     lock_fd = _acquire_release()

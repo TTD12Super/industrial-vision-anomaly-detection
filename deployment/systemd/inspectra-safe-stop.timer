@@ -1,0 +1,11 @@
+[Unit]
+Description=Recheck Inspectra safe-stop requests at bounded intervals
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=inspectra-safe-stop.service
+
+[Install]
+WantedBy=timers.target

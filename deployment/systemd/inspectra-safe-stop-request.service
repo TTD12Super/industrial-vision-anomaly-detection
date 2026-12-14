@@ -1,0 +1,17 @@
+[Unit]
+Description=Record a bounded Inspectra safe-stop request
+After=local-fs.target
+RequiresMountsFor=/mnt/inspectra
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/inspectra/releases/task4-9-training-safe-shutdown/deployment/systemd/inspectra_safe_stop.py request
+TimeoutStartSec=30
+Restart=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/mnt/inspectra/state/management/lifecycle /run/lock

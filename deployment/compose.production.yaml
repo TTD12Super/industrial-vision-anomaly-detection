@@ -1,0 +1,12 @@
+# Production-only overlay. The standalone MongoDB container is managed
+# independently by systemd and is never created or lifecycle-managed here.
+services:
+  backend:
+    networks:
+      - inspectra
+      - inspectra-db-net
+
+networks:
+  inspectra-db-net:
+    external: true
+    name: inspectra-db-net

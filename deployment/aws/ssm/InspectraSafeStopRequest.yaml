@@ -1,0 +1,11 @@
+schemaVersion: '2.2'
+description: >-
+  Request the local Inspectra workload-aware safe stop. The instance performs
+  admission closure, work draining, bounded rechecks, and the final host stop.
+mainSteps:
+  - action: aws:runShellScript
+    name: requestInspectraSafeStop
+    inputs:
+      timeoutSeconds: '30'
+      runCommand:
+        - /usr/bin/systemctl start inspectra-safe-stop-request.service

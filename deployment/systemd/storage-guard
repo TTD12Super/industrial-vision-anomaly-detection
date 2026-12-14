@@ -1,0 +1,15 @@
+#!/bin/sh
+# Docker may honor container restart policies as soon as its daemon starts.
+# Validate the dedicated EBS mount before allowing dockerd to start.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PREFLIGHT="$SCRIPT_DIR/../storage-preflight.sh"
+STORAGE_ROOT=/mnt/inspectra
+STORAGE_UUID=1d6ae6a8-a402-4ce7-b90b-6d8c732fe976
+
+if [ ! -f "$PREFLIGHT" ] || [ -L "$PREFLIGHT" ]; then
+    echo "Inspectra Docker storage guard is not installed safely." >&2
+    exit 78
+fi
+exec /bin/bash "$PREFLIGHT" check "$STORAGE_ROOT" "$STORAGE_UUID" >/dev/null

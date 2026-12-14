@@ -1,6 +1,6 @@
 # Inspectra service recovery operations
 
-This guide describes the recovery behavior of the Task 2.5 Compose stack. It does not establish production readiness or scheduled-shutdown safety.
+This guide describes the recovery behavior of the Compose stack. It does not establish production readiness or scheduled-shutdown safety. For workload-aware admission, safe-stop behavior, and the EventBridge/SSM proposal, see [training-safe-shutdown-operations.md](training-safe-shutdown-operations.md).
 
 ## Liveness, readiness, and restart behavior
 

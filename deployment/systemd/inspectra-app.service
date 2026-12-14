@@ -1,0 +1,30 @@
+[Unit]
+Description=Inspectra application stack (storage and MongoDB gated)
+Documentation=file:/opt/inspectra/releases/task4-9-training-safe-shutdown/deployment/training-safe-shutdown-operations.md
+Requires=docker.service inspectra-mongodb.service
+BindsTo=docker.service inspectra-mongodb.service
+After=docker.service inspectra-mongodb.service mnt-inspectra.mount network-online.target
+RequiresMountsFor=/mnt/inspectra
+Wants=network-online.target inspectra-cloudflared.service
+Before=inspectra-cloudflared.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+UMask=0077
+WorkingDirectory=/opt/inspectra/releases/task4-9-training-safe-shutdown
+Environment=INSPECTRA_RUNTIME_ENV_FILE=/etc/inspectra/compose.env
+Environment=INSPECTRA_STORAGE_ROOT=/mnt/inspectra
+Environment=INSPECTRA_STORAGE_UUID=1d6ae6a8-a402-4ce7-b90b-6d8c732fe976
+ExecStart=/usr/bin/python3 /opt/inspectra/releases/task4-9-training-safe-shutdown/deployment/systemd/inspectra_app.py start
+ExecStop=/usr/bin/python3 /opt/inspectra/releases/task4-9-training-safe-shutdown/deployment/systemd/inspectra_app.py stop
+TimeoutStartSec=600
+TimeoutStopSec=180
+Restart=no
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

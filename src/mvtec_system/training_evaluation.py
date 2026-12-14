@@ -403,10 +403,12 @@ class BoundedEvaluationExecutor:
     restart recovery should persist these receipts and add a managed queue.
     """
 
-    def __init__(self, evaluator: CandidateEvaluator, *, maximum_pending: int = 2) -> None:
+    def __init__(self, evaluator: CandidateEvaluator, *, maximum_pending: int = 2,
+                 lifecycle_gate: Any | None = None) -> None:
         if type(maximum_pending) is not int or not 1 <= maximum_pending <= 16:
             raise ValueError("maximum_pending must be between 1 and 16")
         self.evaluator = evaluator
+        self.lifecycle_gate = lifecycle_gate
         self.maximum_pending = maximum_pending
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inspectra-evaluation")
         self._lock = threading.Lock()
@@ -414,7 +416,12 @@ class BoundedEvaluationExecutor:
         self._futures: dict[str, Future] = {}
 
     def submit(self, candidate_root: str | Path, dataset_root: str | Path) -> dict[str, Any]:
+        lease = self.lifecycle_gate.admit() if self.lifecycle_gate is not None else None
+        if lease is not None:
+            lease.__enter__()
         if not self._slots.acquire(blocking=False):
+            if lease is not None:
+                lease.__exit__(None, None, None)
             raise CandidateEvaluationError("evaluation queue is full")
         evaluation_id = uuid.uuid4().hex
         output = self.evaluator.evaluation_root / f"{evaluation_id}.json"
@@ -423,10 +430,16 @@ class BoundedEvaluationExecutor:
                                            evaluation_id=evaluation_id, output_path=output)
         except Exception:
             self._slots.release()
+            if lease is not None:
+                lease.__exit__(None, None, None)
             raise
         with self._lock:
             self._futures[evaluation_id] = future
-        future.add_done_callback(lambda _future: self._slots.release())
+        def completed(_future: Future) -> None:
+            self._slots.release()
+            if lease is not None:
+                lease.__exit__(None, None, None)
+        future.add_done_callback(completed)
         return {"evaluation_id": evaluation_id, "status": "queued"}
 
     def get(self, evaluation_id: str) -> dict[str, Any]:

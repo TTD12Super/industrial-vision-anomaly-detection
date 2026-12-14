@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
@@ -9,6 +10,7 @@ import unittest
 
 POLICY = Path(__file__).parents[1] / "ci" / "verify_compose_policy.py"
 RUNNER = Path(__file__).parents[1] / "ci" / "run_focused_tests.py"
+DEPLOYMENT = Path(__file__).parents[1]
 
 
 def valid_config() -> dict:
@@ -34,12 +36,46 @@ def valid_config() -> dict:
     }
 
 
+def valid_production_network_config() -> dict:
+    config = valid_config()
+    config["services"]["backend"]["networks"] = {
+        "inspectra": {}, "inspectra-db-net": {}
+    }
+    config["services"]["caddy"]["networks"] = {"inspectra": {}}
+    config["networks"] = {
+        "inspectra-db-net": {"external": True, "name": "inspectra-db-net"}
+    }
+    return config
+
+
 class ComposePolicyTests(unittest.TestCase):
-    def check_config(self, config: dict) -> subprocess.CompletedProcess[str]:
+    def check_config(self, config: dict, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(POLICY)], input=json.dumps(config),
+            [sys.executable, str(POLICY), *args], input=json.dumps(config),
             text=True, capture_output=True, check=False,
         )
+
+    def test_accepts_backend_only_membership_on_external_production_mongo_network(self) -> None:
+        result = self.check_config(valid_production_network_config(), "--require-private-mongodb")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_production_policy_rejects_caddy_membership_on_mongo_network(self) -> None:
+        config = valid_production_network_config()
+        config["services"]["caddy"]["networks"]["inspectra-db-net"] = {}
+        self.assertNotEqual(self.check_config(config, "--require-private-mongodb").returncode, 0)
+
+    def test_production_policy_requires_existing_external_mongo_network(self) -> None:
+        config = valid_production_network_config()
+        config["networks"]["inspectra-db-net"]["external"] = False
+        self.assertNotEqual(self.check_config(config, "--require-private-mongodb").returncode, 0)
+
+    def test_production_overlay_is_optional_and_preserves_base_compose_boundary(self) -> None:
+        base = (DEPLOYMENT / "compose.yaml").read_text(encoding="utf-8")
+        overlay = (DEPLOYMENT / "compose.production.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("inspectra-db-net", base)
+        self.assertIn("inspectra-db-net", overlay)
+        self.assertIn("- inspectra", overlay)
+        self.assertIn("- inspectra-db-net", overlay)
 
     def test_accepts_private_backend_and_loopback_caddy_contract(self) -> None:
         result = self.check_config(valid_config())
@@ -64,6 +100,53 @@ class ComposePolicyTests(unittest.TestCase):
         config = valid_config()
         config["services"]["backend"]["command"][-1] = "2"
         self.assertNotEqual(self.check_config(config).returncode, 0)
+
+    def test_backend_receives_the_selected_single_runtime_environment_file(self) -> None:
+        compose = (DEPLOYMENT / "compose.yaml").read_text(encoding="utf-8")
+        example = (DEPLOYMENT / "compose.env.example").read_text(encoding="utf-8")
+        self.assertIn("${INSPECTRA_RUNTIME_ENV_FILE:-./.env.compose}", compose)
+        self.assertIn("INSPECTRA_RUNTIME_ENV_FILE=./.env.compose", example)
+
+    def test_release_pair_steps_fail_closed_before_activation(self) -> None:
+        script = (DEPLOYMENT / "release.sh").read_text(encoding="utf-8")
+        match = re.search(r"(?ms)^apply_pair\(\) \{\r?\n(.*?)^\}", script)
+        self.assertIsNotNone(match, "release.sh must define the apply_pair function")
+        apply_pair = match.group(1)
+        pull = apply_pair.index("if ! INSPECTRA_RUNTIME_ENV_FILE=")
+        inspect = apply_pair.index("if ! docker image inspect")
+        revision = apply_pair.index("if ! verify_pair_revision")
+        activation_timeout = apply_pair.index("120s", pull)
+        activation = apply_pair.index("up --detach --no-build", activation_timeout)
+        liveness = apply_pair.index("if ! wait_health")
+        readiness = apply_pair.index("if ! wait_authenticated_readiness")
+        self.assertLess(pull, inspect)
+        self.assertLess(inspect, revision)
+        self.assertLess(revision, activation)
+        self.assertLess(activation, liveness)
+        self.assertLess(liveness, readiness)
+        self.assertIn("this pair was not activated.", apply_pair)
+        self.assertIn("deployment/compose.production.yaml", script)
+        self.assertIn("--require-private-mongodb", script)
+        self.assertIn("inspectra-db-net|bridge|true", script)
+        self.assertLess(script.index("verify_mongo_network\nvalidate_compose"), script.index('apply_pair "$new_backend"'))
+
+    def test_initial_release_state_is_written_only_after_readiness(self) -> None:
+        script = (DEPLOYMENT / "release.sh").read_text(encoding="utf-8")
+        success = script.index('if apply_pair "$new_backend" "$new_caddy"; then')
+        write = script.index('if write_state "$new_backend"', success)
+        failure = script.index('if (( bootstrap )); then', write)
+        self.assertLess(success, write)
+        self.assertLess(write, failure)
+        self.assertIn("no release checkpoint was recorded", script)
+
+    def test_authenticated_readiness_has_a_five_minute_wall_clock_deadline(self) -> None:
+        script = (DEPLOYMENT / "release.sh").read_text(encoding="utf-8")
+        start = script.index("wait_authenticated_readiness() {")
+        end = script.index("\n}\napply_pair()", start)
+        readiness = script[start:end]
+        self.assertIn("deadline=$((SECONDS + 300))", readiness)
+        self.assertIn("remaining=$((deadline - SECONDS))", readiness)
+        self.assertIn('--max-time "$request_timeout"', readiness)
 
     def test_pytest_junit_contract_requires_real_passes_and_no_unapproved_skips(self) -> None:
         import importlib.util

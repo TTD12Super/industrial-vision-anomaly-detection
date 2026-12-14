@@ -1,0 +1,32 @@
+name: Inspectra deployment release-script verification
+
+on:
+  push:
+    branches:
+      - codex/task3-6-3-7-deployment
+
+permissions:
+  contents: read
+
+jobs:
+  release-script-mocks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout task branch without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Validate Bash syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          for script in deployment/release.sh deployment/tests/test_release_script_mocked.sh; do
+            bash -n "$script"
+          done
+
+      - name: Exercise isolated release and rollback scenarios
+        shell: bash
+        run: bash deployment/tests/test_release_script_mocked.sh

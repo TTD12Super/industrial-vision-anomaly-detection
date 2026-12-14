@@ -1,0 +1,17 @@
+[Unit]
+Description=Inspectra workload-aware safe-stop attempt
+After=local-fs.target docker.service inspectra-mongodb.service
+RequiresMountsFor=/mnt/inspectra
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/inspectra/releases/task4-9-training-safe-shutdown/deployment/systemd/inspectra_safe_stop.py attempt
+TimeoutStartSec=360
+Restart=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/mnt/inspectra/state/management/lifecycle /run/lock

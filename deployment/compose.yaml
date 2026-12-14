@@ -9,7 +9,9 @@ services:
       dockerfile: deployment/Dockerfile.backend
       target: runtime
     init: true
-    restart: unless-stopped
+    # Host boot and Docker daemon startup are sequenced by inspectra-app.service.
+    # Avoid Docker restarting the Backend before storage and authenticated MongoDB checks.
+    restart: "no"
     stop_grace_period: 90s
     entrypoint:
       - /bin/sh
@@ -28,7 +30,10 @@ services:
     expose:
       - "8000"
     env_file:
-      - ./.env.compose
+      # Use the same protected file supplied with `docker compose --env-file`.
+      # Set this to an absolute path on hosts; the relative default is for the
+      # repository-local development copy beside this Compose file.
+      - ${INSPECTRA_RUNTIME_ENV_FILE:-./.env.compose}
     environment:
       APP_HOST: 0.0.0.0
       APP_PORT: "8000"
@@ -40,6 +45,7 @@ services:
       PATCHCORE_LOCALIZATION_ARTIFACT_DIR: /opt/inspectra/artifacts/raw-patchcore
       PREDICTIONS_DIR: /var/lib/inspectra/predictions
       INSPECTRA_TRAINING_MANAGEMENT_ROOT: /var/lib/inspectra/management
+      INSPECTRA_LIFECYCLE_ROOT: /var/lib/inspectra/management/lifecycle
       INSPECTRA_TRAINING_DINO_CACHE_DIR: /var/cache/inspectra/dinov2
       TORCH_HOME: /var/cache/inspectra/torch
       TMPDIR: /var/tmp/inspectra
@@ -109,7 +115,8 @@ services:
       dockerfile: deployment/Dockerfile.caddy
     user: "10001:10001"
     init: true
-    restart: unless-stopped
+    # Caddy is activated after Backend liveness by inspectra-app.service.
+    restart: "no"
     stop_grace_period: 15s
     read_only: true
     tmpfs:

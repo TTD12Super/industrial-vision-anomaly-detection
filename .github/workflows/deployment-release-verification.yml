@@ -3,7 +3,7 @@ name: Inspectra deployment release-script verification
 on:
   push:
     branches:
-      - codex/task3-6-3-7-deployment
+      - codex/task3-6-3-7-production
 
 permissions:
   contents: read
@@ -30,3 +30,6 @@ jobs:
       - name: Exercise isolated release and rollback scenarios
         shell: bash
         run: bash deployment/tests/test_release_script_mocked.sh
+
+      - name: Verify production delivery and Compose policy
+        run: python3 -m unittest deployment.tests.test_production_delivery deployment.tests.test_ci_compose_policy -v

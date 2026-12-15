@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Linux host-side, digest-pinned Compose deploy/rollback. This script is not
-# invoked by GitHub Actions and is not a live deployment automation hook.
+# Linux host-side, digest-pinned Compose deploy/rollback.
 set -Eeuo pipefail
 umask 077
+SECONDS=0
+preflight_deadline=1200
+preflight_active=1
+activation_uncertain=0
 
 usage() {
   echo "Usage: sudo bash deployment/release.sh deploy BACKEND@sha256:... CADDY@sha256:... ENV_FILE STORAGE_ROOT STORAGE_UUID HTTPS_READINESS_URL ACCESS_CURL_CONFIG" >&2
@@ -39,10 +42,21 @@ mongo_network_overlay=deployment/compose.production.yaml
 preflight=deployment/storage-preflight.sh
 safe_stop_helper=deployment/systemd/inspectra_safe_stop.py
 [[ -f "$compose_file" && -f "$mongo_network_overlay" && -f "$preflight" && -f "$safe_stop_helper" ]] || { echo "Run from the repository root with deployment files present." >&2; exit 78; }
-compose() {
-  docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" "$@"
+bounded() {
+  local limit=$1 grace=$2 remaining
+  shift 2
+  if (( preflight_active )); then
+    remaining=$((preflight_deadline - SECONDS - grace))
+    (( remaining > 0 )) || return 124
+    (( limit <= remaining )) || limit=$remaining
+  fi
+  timeout --signal=TERM --kill-after="${grace}s" "${limit}s" "$@"
 }
-python3 - "$readiness_url" <<'PY'
+docker_check() { bounded 10 2 docker "$@"; }
+compose() {
+  bounded 15 2 docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" "$@"
+}
+bounded 15 2 python3 - "$readiness_url" <<'PY'
 from urllib.parse import urlsplit
 import sys
 url = urlsplit(sys.argv[1])
@@ -53,7 +67,7 @@ PY
 exec 9>/run/lock/inspectra-release.lock
 flock -n 9 || { echo "Another deployment operation holds the release lock." >&2; exit 75; }
 
-bash "$preflight" check "$storage_root" "$storage_uuid"
+bounded 30 2 bash "$preflight" check "$storage_root" "$storage_uuid"
 release_state="$storage_root/.inspectra-release-state"
 [[ ! -L "$release_state" ]] || { echo "Refusing redirected release-state directory." >&2; exit 78; }
 install -d -o root -g root -m 0700 -- "$release_state"
@@ -70,7 +84,7 @@ validate_ref() {
   }
 }
 read_pair() {
-  python3 - "$state_file" "$1" <<'PY'
+  bounded 15 2 python3 - "$state_file" "$1" <<'PY'
 import json, re, sys
 with open(sys.argv[1], encoding="utf-8") as stream: data = json.load(stream)
 pair = data.get(sys.argv[2])
@@ -82,31 +96,8 @@ for key, name in (("backend", "backend"), ("caddy", "caddy")):
     print(value)
 PY
 }
-write_state() {
-  python3 - "$release_state" "$1" "$2" "$3" "$4" <<'PY'
-import json, os, sys, tempfile
-root, backend, caddy, previous_backend, previous_caddy = sys.argv[1:]
-if bool(previous_backend) != bool(previous_caddy):
-    raise SystemExit("Previous release checkpoint must contain both images or neither")
-data = {"current": {"backend": backend, "caddy": caddy},
-        "previous": ({"backend": previous_backend, "caddy": previous_caddy}
-                     if previous_backend else None)}
-fd, name = tempfile.mkstemp(prefix=".release-", dir=root)
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(data, stream, sort_keys=True); stream.write("\n")
-        stream.flush(); os.fsync(stream.fileno())
-    os.chmod(name, 0o600)
-    os.replace(name, os.path.join(root, "releases.json"))
-    dirfd = os.open(root, os.O_DIRECTORY)
-    try: os.fsync(dirfd)
-    finally: os.close(dirfd)
-except BaseException:
-    try: os.unlink(name)
-    except FileNotFoundError: pass
-    raise
-PY
-}
+release_control() { bounded 30 5 python3 deployment/release_state.py "$@"; }
+release_control clear "$release_state" || exit 70
 
 bootstrap=0
 if [[ -e "$state_file" || -L "$state_file" ]]; then
@@ -134,11 +125,11 @@ validate_compose() {
   local backend=$1 caddy=$2 rendered
   rendered=$(INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
     compose config --format json)
-  printf '%s\n' "$rendered" | python3 deployment/ci/verify_compose_policy.py --require-private-mongodb
+  printf '%s\n' "$rendered" | bounded 15 2 python3 deployment/ci/verify_compose_policy.py --require-private-mongodb
 }
 verify_mongo_network() {
   local actual
-  actual=$(docker network inspect --format '{{.Name}}|{{.Driver}}|{{.Internal}}' inspectra-db-net) || {
+  actual=$(docker_check network inspect --format '{{.Name}}|{{.Driver}}|{{.Internal}}' inspectra-db-net) || {
     echo "Required existing MongoDB network inspectra-db-net is unavailable; refusing deployment." >&2
     return 1
   }
@@ -151,8 +142,8 @@ verify_mongo_network
 validate_compose "$new_backend" "$new_caddy"
 verify_pair_revision() {
   local backend=$1 caddy=$2 backend_revision caddy_revision
-  backend_revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$backend")
-  caddy_revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$caddy")
+  backend_revision=$(docker_check image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$backend") || return 1
+  caddy_revision=$(docker_check image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$caddy") || return 1
   [[ "$backend_revision" =~ ^[0-9a-f]{40}$ && "$caddy_revision" =~ ^[0-9a-f]{40}$ \
       && "$backend_revision" == "$caddy_revision" ]] || {
     echo "Backend and Caddy images do not form a complete same-source release pair; refusing activation." >&2
@@ -165,9 +156,9 @@ wait_health() {
     all_healthy=1
     for service in backend caddy; do
       id=$(INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
-        INSPECTRA_RUNTIME_ENV_FILE="$env_file" compose ps -q "$service")
+        INSPECTRA_RUNTIME_ENV_FILE="$env_file" compose ps -q "$service") || return 1
       if [[ -z "$id" ]]; then all_healthy=0; continue; fi
-      status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")
+      status=$(docker_check inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id") || return 1
       if [[ "$status" != healthy ]]; then
         if [[ "$status" == unhealthy || "$status" == exited || "$status" == dead ]]; then return 1; fi
         all_healthy=0
@@ -191,7 +182,7 @@ wait_authenticated_readiness() {
     (( remaining < request_timeout )) && request_timeout=$remaining
     status=$(curl --config "$access_curl_config" --max-time "$request_timeout" --silent --show-error \
       --output "$health_tmp" --write-out '%{http_code}' "$url" 2>/dev/null || true)
-    if [[ "$status" == 200 ]] && python3 - "$health_tmp" <<'PY'
+    if [[ "$status" == 200 ]] && bounded 5 2 python3 - "$health_tmp" <<'PY'
 import json, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as stream: data = json.load(stream)
@@ -215,23 +206,57 @@ PY
   echo "Authenticated application readiness did not pass; response body withheld." >&2
   return 1
 }
-apply_pair() {
+prepare_pair() {
   local backend=$1 caddy=$2
   if ! INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
-    timeout --signal=TERM --kill-after=20s 600s \
+    bounded 600 20 \
     docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" pull backend caddy; then
     echo "Image pull failed; this pair was not activated." >&2; return 1
   fi
-  if ! docker image inspect "$backend" >/dev/null || ! docker image inspect "$caddy" >/dev/null; then
+  if ! docker_check image inspect "$backend" >/dev/null || ! docker_check image inspect "$caddy" >/dev/null; then
     echo "Required digest image is not present after pull; this pair was not activated." >&2; return 1
   fi
   if ! verify_pair_revision "$backend" "$caddy"; then
     echo "Source-revision validation failed; this pair was not activated." >&2; return 1
   fi
-  if ! INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
-    timeout --signal=TERM --kill-after=20s 120s \
-    docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" up --detach --no-build; then
+  if ! bounded 40 5 python3 "$safe_stop_helper" verify-image "$backend" "$env_file"; then
+    echo "Backend lifecycle compatibility failed; this pair was not activated." >&2; return 1
+  fi
+  if [[ ${INSPECTRA_REQUIRE_MACHINE_READINESS:-0} == 1 ]]; then
+    if ! bounded 45 5 docker run --rm --pull never --network none \
+      --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges:true \
+      --env-file "$env_file" --entrypoint python "$backend" -c \
+      'from backend.security.access import require_health_identity; from backend.config import get_settings; assert get_settings().access_readiness_service_ids'; then
+      echo "Backend machine-readiness compatibility failed; this pair was not activated." >&2; return 1
+    fi
+  fi
+}
+
+verify_running_pair() {
+  local backend=$1 caddy=$2 service expected id actual
+  for service in backend caddy; do
+    if [[ $service == backend ]]; then expected=$backend; else expected=$caddy; fi
+    id=$(INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" compose ps -q "$service") || return 1
+    [[ -n $id && $id != *$'\n'* ]] || return 1
+    actual=$(docker_check inspect --format '{{.State.Running}}|{{.Config.Image}}' "$id") || return 1
+    [[ $actual == "true|$expected" ]] || return 1
+  done
+}
+
+apply_pair() {
+  local backend=$1 caddy=$2
+  local result
+  if INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
+    bounded 120 20 \
+    docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" up --detach --no-build --pull never; then
+    :
+  else
+    result=$?
+    if (( result == 124 || result == 137 )); then activation_uncertain=1; fi
     echo "Compose activation failed for this image pair." >&2; return 1
+  fi
+  if ! verify_running_pair "$backend" "$caddy"; then
+    echo "Running image identity did not match the requested pair." >&2; return 1
   fi
   if ! wait_health "$backend" "$caddy"; then
     echo "Service liveness verification failed." >&2; return 1
@@ -242,57 +267,53 @@ apply_pair() {
   return 0
 }
 
-# Close application admission only after holding the shared release/start lock.
-# The host helper drains request, training, and evaluation leases and fails
-# closed if persistent workload state cannot be established as idle.
-if ! python3 "$safe_stop_helper" maintenance-begin; then
-  echo "Release refused: Inspectra lifecycle work did not drain safely." >&2
+# A production release requires a compatible rollback pair.
+(( ! bootstrap )) || { echo "Production deployment requires an existing checkpoint." >&2; exit 78; }
+release_control window || { echo "Outside the safe deployment window." >&2; exit 75; }
+prepare_pair "$new_backend" "$new_caddy" || exit 78
+if [[ -n ${INSPECTRA_EXPECTED_IMAGE_REVISION:-} ]]; then
+  revision=$(docker_check image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$new_backend")
+  [[ $revision =~ ^[a-f0-9]{40}$ && $revision == "$INSPECTRA_EXPECTED_IMAGE_REVISION" ]] || {
+    echo "Candidate source revision differs from approved release." >&2; exit 78;
+  }
+fi
+verify_running_pair "$old_backend" "$old_caddy" || { echo "Running pair differs from checkpoint." >&2; exit 70; }
+if [[ $new_backend == "$old_backend" && $new_caddy == "$old_caddy" ]]; then
+  wait_health "$old_backend" "$old_caddy" && wait_authenticated_readiness || exit 1
+  echo "Current pair already accepted. Checkpoint history was preserved."
+  exit 0
+fi
+prepare_pair "$old_backend" "$old_caddy" || { echo "Rollback pair is not lifecycle compatible." >&2; exit 78; }
+release_control window || { echo "Insufficient time remains for deployment and restoration." >&2; exit 75; }
+(( SECONDS < preflight_deadline )) || { echo "Preflight exceeded its execution budget." >&2; exit 75; }
+preflight_active=0
+release_control begin "$release_state" "$old_backend" "$old_caddy" "$new_backend" "$new_caddy" || exit 70
+if ! bounded 390 5 python3 "$safe_stop_helper" maintenance-begin; then
+  echo "Admission drain failed. Transaction retained for operator reconciliation." >&2
   exit 75
 fi
-
 if apply_pair "$new_backend" "$new_caddy"; then
-  if write_state "$new_backend" "$new_caddy" "$old_backend" "$old_caddy"; then
-    if ! python3 "$safe_stop_helper" open-admission; then
-      echo "Release is healthy but lifecycle admission remains closed; operator recovery is required." >&2
-      exit 70
-    fi
-    if (( bootstrap )); then
-      echo "Initial release recorded only after liveness and authenticated readiness passed; persistent storage was retained."
-    else
-      echo "Release accepted by liveness and authenticated readiness; persistent storage was retained."
-    fi
-    exit 0
-  fi
-  echo "Release state could not be recorded after readiness; attempting to restore the previously recorded image pair." >&2
-  if (( bootstrap )); then
-    echo "Initial deployment is healthy but has no release checkpoint; preserve state and initialize it only after operator review." >&2
+  if ! release_control write "$release_state"; then
+    echo "Checkpoint persistence is uncertain. Admission remains closed. Reconcile the transaction." >&2
     exit 70
   fi
-  if apply_pair "$old_backend" "$old_caddy"; then
-    if ! python3 "$safe_stop_helper" open-admission; then
-      echo "Previous release was restored but lifecycle admission remains closed; operator recovery is required." >&2
-      exit 70
-    fi
-    echo "Previous release restored after checkpoint-write failure; persistent storage was retained." >&2
-    exit 1
+  if ! bounded 60 5 python3 "$safe_stop_helper" open-admission; then
+    echo "Checkpoint matches the healthy pair. Admission remains closed. Reconcile the transaction." >&2
+    exit 70
   fi
-  echo "Checkpoint write and automatic image rollback both failed. Preserve persistent state and investigate." >&2
+  release_control finish "$release_state" || exit 70
+  echo "Release accepted. Persistent storage was retained."
+  exit 0
+fi
+if (( activation_uncertain )); then
+  echo "Compose activation outcome is uncertain. Preserve the transaction and reconcile running containers before restoration." >&2
   exit 70
 fi
-
-if (( bootstrap )); then
-  echo "Initial deployment failed readiness; no release checkpoint was recorded and no prior pair exists for automatic rollback. Preserve state and investigate." >&2
+echo "Candidate failed. Restoring the preverified compatible pair." >&2
+if apply_pair "$old_backend" "$old_caddy" && bounded 60 5 python3 "$safe_stop_helper" open-admission; then
+  release_control finish "$release_state" || exit 70
+  echo "Previous pair restored and authenticated readiness passed." >&2
   exit 1
 fi
-
-echo "New image pair failed health/readiness; restoring previous image digests." >&2
-if apply_pair "$old_backend" "$old_caddy"; then
-  if ! python3 "$safe_stop_helper" open-admission; then
-    echo "Previous release is healthy but lifecycle admission remains closed; operator recovery is required." >&2
-    exit 70
-  fi
-  echo "Previous release restored and authenticated readiness passed. Persistent storage was not altered." >&2
-  exit 1
-fi
-echo "Automatic image rollback did not pass health/readiness. Preserve state and investigate; no storage restore was attempted." >&2
+echo "Restoration or admission reopening failed. Preserve the transaction and reconcile manually." >&2
 exit 70

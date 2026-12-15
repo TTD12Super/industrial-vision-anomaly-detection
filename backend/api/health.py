@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Response
 from ..dependencies import get_ai_status, get_app_settings, get_database_status
 from ..schemas.common import HealthResponse
 from ..config import Settings
-from ..security.access import require_operator
+from ..security.access import require_health_identity
 
 router = APIRouter(tags=["health"])
 
@@ -18,7 +18,7 @@ router = APIRouter(tags=["health"])
 )
 def get_health(
     response: Response,
-    _identity=Depends(require_operator),
+    _identity=Depends(require_health_identity),
     database: str = Depends(get_database_status),
     ai: dict = Depends(get_ai_status),
     settings: Settings = Depends(get_app_settings),

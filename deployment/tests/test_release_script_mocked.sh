@@ -29,6 +29,21 @@ make_case() {
   STATE="$STORAGE/.inspectra-release-state"
   mkdir -p "$REPO/deployment/ci" "$MOCK_BIN" "$STORAGE/state" "$STORAGE/cache" "$STORAGE/tmp"
   cp "$repo_root/deployment/release.sh" "$REPO/deployment/release.sh"
+  # Keep even the host lock and readiness scratch files inside this test case.
+  python3 - "$REPO/deployment/release.sh" "$CASE_ROOT" <<'PY'
+from pathlib import Path
+import sys
+script, root = Path(sys.argv[1]), sys.argv[2]
+text = script.read_text(encoding="utf-8")
+assert "/run/lock/inspectra-release.lock" in text and "/run/inspectra-health.XXXXXX" in text
+text = text.replace("/run/lock/inspectra-release.lock", root + "/release.lock")
+text = text.replace("/run/inspectra-health.XXXXXX", root + "/health.XXXXXX")
+script.write_text(text, encoding="utf-8")
+PY
+  cp "$repo_root/deployment/release_state.py" "$REPO/deployment/release_state.py"
+  mkdir -p "$REPO/deployment/systemd"
+  : > "$REPO/deployment/systemd/inspectra_safe_stop.py"
+  printf '%s\n%s\n' "$OLD_BACKEND" "$OLD_CADDY" > "$CASE_ROOT/running"
   cp "$repo_root/deployment/ci/verify_compose_policy.py" "$REPO/deployment/ci/verify_compose_policy.py"
   cp "$repo_root/deployment/compose.production.yaml" "$REPO/deployment/compose.production.yaml"
   : > "$REPO/deployment/compose.yaml"
@@ -71,6 +86,19 @@ SH
 #!/bin/sh
 exit 0
 SH
+  cat > "$MOCK_BIN/python3" <<'SH'
+#!/bin/bash
+if [[ ${1:-} == deployment/release_state.py && ${2:-} == window ]]; then exit 0; fi
+if [[ ${1:-} == deployment/systemd/inspectra_safe_stop.py ]]; then
+  case ${2:-} in
+    verify-image) [[ ${MOCK_INCOMPATIBLE:-} != "$3" ]]; exit $? ;;
+    maintenance-begin) [[ ${MOCK_DRAIN_FAIL:-0} != 1 ]] || exit 1; touch "$MOCK_CASE/gate-closed"; exit 0 ;;
+    open-admission) [[ ${MOCK_OPEN_FAIL:-0} != 1 ]] || exit 1; rm -f "$MOCK_CASE/gate-closed"; exit 0 ;;
+  esac
+  exit 1
+fi
+exec /usr/bin/python3 "$@"
+SH
   cat > "$MOCK_BIN/docker" <<'SH'
 #!/bin/bash
 printf '%s|%s|%s\n' "${INSPECTRA_BACKEND_IMAGE:-}" "${INSPECTRA_CADDY_IMAGE:-}" "$*" >> "$MOCK_DOCKER_LOG"
@@ -96,10 +124,18 @@ if [[ $1 == image && $2 == inspect ]]; then
 fi
 if [[ $1 == compose && $* == *" ps -q backend"* ]]; then echo mock-backend; exit 0; fi
 if [[ $1 == compose && $* == *" ps -q caddy"* ]]; then echo mock-caddy; exit 0; fi
-if [[ $1 == inspect ]]; then echo healthy; exit 0; fi
+if [[ $1 == inspect ]]; then
+  if [[ $3 == *Config.Image* ]]; then
+    if [[ ${!#} == mock-backend ]]; then ref=$(sed -n '1p' "$MOCK_CASE/running"); else ref=$(sed -n '2p' "$MOCK_CASE/running"); fi
+    printf 'true|%s\n' "$ref"
+  else echo healthy; fi
+  exit 0
+fi
 if [[ $1 == compose && $* == *" up --detach --no-build"* ]]; then
+  if [[ ${INSPECTRA_BACKEND_IMAGE:-} == "$MOCK_NEW_BACKEND" && ${MOCK_ACTIVATE_TIMEOUT_NEW:-0} == 1 ]]; then exit 124; fi
   if [[ ${INSPECTRA_BACKEND_IMAGE:-} == "$MOCK_NEW_BACKEND" && ${MOCK_ACTIVATE_FAIL_NEW:-0} == 1 ]]; then exit 33; fi
   if [[ ${INSPECTRA_BACKEND_IMAGE:-} == "$MOCK_OLD_BACKEND" && ${MOCK_ACTIVATE_FAIL_OLD:-0} == 1 ]]; then exit 34; fi
+  printf '%s\n%s\n' "$INSPECTRA_BACKEND_IMAGE" "$INSPECTRA_CADDY_IMAGE" > "$MOCK_CASE/running"
   exit 0
 fi
 echo "Unexpected mocked Docker invocation: $*" >&2
@@ -116,7 +152,7 @@ count=0
 count=$((count + 1)); printf '%s\n' "$count" > "$MOCK_CURL_COUNT"
 code=200
 if [[ ${MOCK_READINESS_MODE:-success} == fail-all ]]; then code=503; fi
-if [[ ${MOCK_READINESS_MODE:-success} == fail-first && $count -le 60 ]]; then code=503; fi
+if [[ ${MOCK_READINESS_MODE:-success} == fail-first && $(sed -n '1p' "$MOCK_CASE/running") == "$MOCK_NEW_BACKEND" ]]; then code=503; fi
 if [[ $code == 200 ]]; then
   printf '{"status":"ok","database":"connected","ai":{"ready":true,"deployment_authorized":true,"integrity_verified":true}}\n' > "$out"
 else
@@ -124,7 +160,7 @@ else
 fi
 printf '%s' "$code"
 SH
-  chmod 755 "$MOCK_BIN/bash" "$MOCK_BIN/sleep" "$MOCK_BIN/docker" "$MOCK_BIN/curl"
+  chmod 755 "$MOCK_BIN/bash" "$MOCK_BIN/sleep" "$MOCK_BIN/docker" "$MOCK_BIN/curl" "$MOCK_BIN/python3"
   : > "$DOCKER_LOG"
   sudo chown root:root "$DOCKER_LOG"
   export CASE_ROOT REPO MOCK_BIN STORAGE STATE ENV_FILE ACCESS_FILE DOCKER_LOG CURL_COUNT OUTPUT MOCK_CONFIG
@@ -139,10 +175,13 @@ run_deploy() {
     "MOCK_NEW_BACKEND=$NEW_BACKEND" "MOCK_NEW_CADDY=$NEW_CADDY" "MOCK_OLD_BACKEND=$OLD_BACKEND" \
     "MOCK_OLD_CADDY=$OLD_CADDY" "MOCK_NEW_REV=$NEW_REV" "MOCK_OLD_REV=$OLD_REV" \
     "MOCK_READINESS_MODE=$mode" "MOCK_PULL_FAIL_NEW=${MOCK_PULL_FAIL_NEW:-0}" \
+    "MOCK_CASE=$CASE_ROOT" "MOCK_INCOMPATIBLE=${MOCK_INCOMPATIBLE:-}" "MOCK_DRAIN_FAIL=${MOCK_DRAIN_FAIL:-0}" \
+    "MOCK_OPEN_FAIL=${MOCK_OPEN_FAIL:-0}" \
     "MOCK_INSPECT_FAIL_NEW=${MOCK_INSPECT_FAIL_NEW:-0}" "MOCK_REVISION_MISMATCH=${MOCK_REVISION_MISMATCH:-0}" \
     "MOCK_ACTIVATE_FAIL_NEW=${MOCK_ACTIVATE_FAIL_NEW:-0}" "MOCK_ACTIVATE_FAIL_OLD=${MOCK_ACTIVATE_FAIL_OLD:-0}" \
+    "MOCK_ACTIVATE_TIMEOUT_NEW=${MOCK_ACTIVATE_TIMEOUT_NEW:-0}" \
     "MOCK_MONGO_NETWORK=${MOCK_MONGO_NETWORK:-inspectra-db-net|bridge|true}" \
-    /bin/bash "$REPO/deployment/release.sh" deploy "$NEW_BACKEND" "$NEW_CADDY" \
+    /bin/bash "$REPO/deployment/release.sh" deploy "${TARGET_BACKEND:-$NEW_BACKEND}" "${TARGET_CADDY:-$NEW_CADDY}" \
     "$ENV_FILE" "$STORAGE" synthetic-uuid https://inspectra.example.test "$ACCESS_FILE") > "$OUTPUT" 2>&1
   RESULT=$?
   set -e
@@ -179,36 +218,61 @@ echo "PASS: non-internal MongoDB network blocked image pull and activation"
 
 make_case pull-failure yes
 MOCK_PULL_FAIL_NEW=1; export MOCK_PULL_FAIL_NEW
-run_deploy success; expect 1; assert_no_candidate_activation; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+run_deploy success; expect 78; assert_no_candidate_activation; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
 unset MOCK_PULL_FAIL_NEW
 echo "PASS: failed candidate pull never activated; previous pair retained"
 
 make_case inspect-failure yes
 MOCK_INSPECT_FAIL_NEW=1; export MOCK_INSPECT_FAIL_NEW
-run_deploy success; expect 1; assert_no_candidate_activation; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+run_deploy success; expect 78; assert_no_candidate_activation; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
 unset MOCK_INSPECT_FAIL_NEW
 echo "PASS: candidate image inspection failure blocked activation"
 
 make_case revision-mismatch yes
 MOCK_REVISION_MISMATCH=1; export MOCK_REVISION_MISMATCH
-run_deploy success; expect 1; assert_no_candidate_activation; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+run_deploy success; expect 78; assert_no_candidate_activation; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
 unset MOCK_REVISION_MISMATCH
 echo "PASS: mismatched source revisions blocked activation"
 
 make_case initial-readiness-failure no
-run_deploy fail-all; expect 1
+run_deploy fail-all; expect 78
 [[ ! -e "$STATE/releases.json" ]] || { echo "failed initial readiness wrote release state" >&2; exit 1; }
-echo "PASS: failed initial readiness wrote no accepted checkpoint"
+echo "PASS: initial deployment without a rollback checkpoint was refused"
 
 make_case initial-success no
-run_deploy success; expect 0; assert_current "$NEW_BACKEND" null
-echo "PASS: initial success recorded exactly the ready image pair"
+run_deploy success; expect 78
+[[ ! -e "$STATE/releases.json" ]] || { echo "unapproved initial deployment wrote release state" >&2; exit 1; }
+echo "PASS: initial deployment cannot invent a previous release"
 
 make_case activation-failure yes
 MOCK_ACTIVATE_FAIL_NEW=1; export MOCK_ACTIVATE_FAIL_NEW
 run_deploy success; expect 1; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
 unset MOCK_ACTIVATE_FAIL_NEW
 echo "PASS: activation failure invoked verified rollback"
+
+make_case activation-timeout yes
+MOCK_ACTIVATE_TIMEOUT_NEW=1; export MOCK_ACTIVATE_TIMEOUT_NEW
+run_deploy success; expect 70; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+sudo test -f "$STATE/transaction.json"
+[[ -e "$CASE_ROOT/gate-closed" ]]
+grep -q 'Compose activation outcome is uncertain' "$OUTPUT"
+! grep -F "$OLD_BACKEND" "$DOCKER_LOG" | grep -q 'up --detach --no-build' || { echo "unexpected automatic restore after timeout" >&2; exit 1; }
+unset MOCK_ACTIVATE_TIMEOUT_NEW
+echo "PASS: uncertain activation retained the journal and closed admission"
+
+make_case successful-upgrade yes
+run_deploy success; expect 0; assert_current "$NEW_BACKEND" "$OLD_BACKEND"
+sudo test ! -e "$STATE/transaction.json"
+[[ ! -e "$CASE_ROOT/gate-closed" ]]
+echo "PASS: verified upgrade recorded the previous pair and reopened admission"
+
+make_case reopen-failure yes
+MOCK_OPEN_FAIL=1; export MOCK_OPEN_FAIL
+run_deploy success; expect 70; assert_current "$NEW_BACKEND" "$OLD_BACKEND"
+sudo test -f "$STATE/transaction.json"
+[[ -e "$CASE_ROOT/gate-closed" ]]
+unset MOCK_OPEN_FAIL
+echo "PASS: failed admission reopening retains the transaction"
 
 make_case readiness-rollback yes
 run_deploy fail-first; expect 1; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
@@ -218,8 +282,36 @@ echo "PASS: readiness failure rolled back and preserved persistent fixture"
 make_case rollback-failure yes
 MOCK_ACTIVATE_FAIL_OLD=1; export MOCK_ACTIVATE_FAIL_OLD
 run_deploy fail-first; expect 70; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
-grep -q 'Automatic image rollback did not pass' "$OUTPUT"
+grep -q 'Restoration or admission reopening failed' "$OUTPUT"
 unset MOCK_ACTIVATE_FAIL_OLD
 echo "PASS: rollback failure remained visible and nonzero"
 
-echo "All nine isolated release-script scenarios passed."
+make_case incompatible-candidate yes
+MOCK_INCOMPATIBLE=$NEW_BACKEND; export MOCK_INCOMPATIBLE
+run_deploy success; expect 78; assert_no_candidate_activation
+[[ ! -e "$CASE_ROOT/gate-closed" ]]
+unset MOCK_INCOMPATIBLE
+echo "PASS: incompatible candidate refused before admission closure"
+
+make_case incompatible-rollback yes
+MOCK_INCOMPATIBLE=$OLD_BACKEND; export MOCK_INCOMPATIBLE
+run_deploy success; expect 78; assert_no_candidate_activation
+[[ ! -e "$CASE_ROOT/gate-closed" ]]
+unset MOCK_INCOMPATIBLE
+echo "PASS: incompatible rollback refused before admission closure"
+
+make_case same-pair yes
+TARGET_BACKEND=$OLD_BACKEND; TARGET_CADDY=$OLD_CADDY
+run_deploy success; expect 0; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+[[ ! -e "$CASE_ROOT/gate-closed" ]]
+unset TARGET_BACKEND TARGET_CADDY
+echo "PASS: same pair preserves checkpoint and admission"
+
+make_case drain-refused yes
+MOCK_DRAIN_FAIL=1; export MOCK_DRAIN_FAIL
+run_deploy success; expect 75; assert_no_candidate_activation
+sudo test -f "$STATE/transaction.json"
+unset MOCK_DRAIN_FAIL
+echo "PASS: failed drain preserves transaction without activation"
+
+echo "All isolated release-script scenarios passed."

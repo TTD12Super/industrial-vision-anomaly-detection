@@ -1,5 +1,10 @@
 # Inspectra image release, deployment, and rollback operations
 
+For the current guarded production delivery and recovery procedure, follow
+[`production-delivery-operations.md`](production-delivery-operations.md). The
+historical first-install and proposed OIDC sections below describe the earlier
+deployment design. The current release script requires an existing checkpoint.
+
 This is an operator procedure, not a live deployment or production-readiness claim. GitHub image publication and EC2 deployment are separate approvals and workflows.
 
 ## Accepted image pair and source identities

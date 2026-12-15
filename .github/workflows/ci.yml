@@ -153,7 +153,7 @@ jobs:
         id: deployment_tests
         if: ${{ always() && steps.checkout.outcome == 'success' }}
         shell: bash
-        run: python3 -m unittest deployment.tests.test_inspectra_state_backup deployment.tests.test_ci_compose_policy -v
+        run: python3 -m unittest deployment.tests.test_inspectra_state_backup deployment.tests.test_ci_compose_policy deployment.tests.test_production_delivery -v
 
       - name: Remove task-scoped builder and Compose placeholder
         if: ${{ always() }}

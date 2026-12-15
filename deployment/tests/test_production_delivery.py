@@ -68,7 +68,7 @@ class ReleaseTransactionTests(unittest.TestCase):
 
     def test_operating_window_reserves_recovery_time(self):
         zone = timezone(timedelta(hours=7))
-        for hour, minute, allowed in ((7, 59, False), (8, 0, True), (19, 25, True), (19, 26, False), (20, 0, False)):
+        for hour, minute, allowed in ((7, 59, False), (8, 0, True), (19, 15, True), (19, 16, False), (20, 0, False)):
             with self.subTest(hour=hour, minute=minute), patch.object(release_state, "datetime") as clock, \
                     patch.object(release_state, "ZoneInfo", return_value=zone):
                 clock.now.return_value = datetime(2026, 12, 15, hour, minute, tzinfo=zone)
@@ -91,6 +91,26 @@ class ReleaseTransactionTests(unittest.TestCase):
 
 
 class DeploymentInputTests(unittest.TestCase):
+    def test_deployment_timeout_budget_and_oidc_duration(self):
+        import re
+        workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
+        script = (ROOT / "deployment/release.sh").read_text(encoding="utf-8")
+        state = (ROOT / "deployment/release_state.py").read_text(encoding="utf-8")
+        doc = json.loads((ROOT / "deployment/ssm/inspectra-deploy.json").read_text(encoding="utf-8"))
+        duration = int(re.search(r"role-duration-seconds:\s*(\d+)", workflow).group(1))
+        job_seconds = int(re.search(r"deploy:\s.*?timeout-minutes:\s*(\d+)", workflow, re.S).group(1)) * 60
+        poll = int(re.search(r"deadline=\$\(\(SECONDS \+ (\d+)\)\)", workflow).group(1))
+        delivery = int(re.search(r"--timeout-seconds (\d+)", workflow).group(1))
+        execution = int(doc["mainSteps"][0]["inputs"]["timeoutSeconds"])
+        preflight = int(re.search(r"preflight_deadline=(\d+)", script).group(1))
+        window = int(re.search(r"timedelta\(seconds=(\d+)\)", state).group(1))
+        self.assertGreaterEqual(duration, job_seconds)
+        self.assertGreater(poll, delivery + execution)
+        self.assertGreater(job_seconds, poll)
+        self.assertGreater(execution, preflight + window)
+        self.assertIn("Reconcile SSM command", workflow)
+        self.assertIn("activation_uncertain=1", script)
+
     def test_only_approved_pair_and_protected_service_headers_are_accepted(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

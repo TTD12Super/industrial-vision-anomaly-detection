@@ -132,6 +132,7 @@ if [[ $1 == inspect ]]; then
   exit 0
 fi
 if [[ $1 == compose && $* == *" up --detach --no-build"* ]]; then
+  if [[ ${INSPECTRA_BACKEND_IMAGE:-} == "$MOCK_NEW_BACKEND" && ${MOCK_ACTIVATE_TIMEOUT_NEW:-0} == 1 ]]; then exit 124; fi
   if [[ ${INSPECTRA_BACKEND_IMAGE:-} == "$MOCK_NEW_BACKEND" && ${MOCK_ACTIVATE_FAIL_NEW:-0} == 1 ]]; then exit 33; fi
   if [[ ${INSPECTRA_BACKEND_IMAGE:-} == "$MOCK_OLD_BACKEND" && ${MOCK_ACTIVATE_FAIL_OLD:-0} == 1 ]]; then exit 34; fi
   printf '%s\n%s\n' "$INSPECTRA_BACKEND_IMAGE" "$INSPECTRA_CADDY_IMAGE" > "$MOCK_CASE/running"
@@ -178,6 +179,7 @@ run_deploy() {
     "MOCK_OPEN_FAIL=${MOCK_OPEN_FAIL:-0}" \
     "MOCK_INSPECT_FAIL_NEW=${MOCK_INSPECT_FAIL_NEW:-0}" "MOCK_REVISION_MISMATCH=${MOCK_REVISION_MISMATCH:-0}" \
     "MOCK_ACTIVATE_FAIL_NEW=${MOCK_ACTIVATE_FAIL_NEW:-0}" "MOCK_ACTIVATE_FAIL_OLD=${MOCK_ACTIVATE_FAIL_OLD:-0}" \
+    "MOCK_ACTIVATE_TIMEOUT_NEW=${MOCK_ACTIVATE_TIMEOUT_NEW:-0}" \
     "MOCK_MONGO_NETWORK=${MOCK_MONGO_NETWORK:-inspectra-db-net|bridge|true}" \
     /bin/bash "$REPO/deployment/release.sh" deploy "${TARGET_BACKEND:-$NEW_BACKEND}" "${TARGET_CADDY:-$NEW_CADDY}" \
     "$ENV_FILE" "$STORAGE" synthetic-uuid https://inspectra.example.test "$ACCESS_FILE") > "$OUTPUT" 2>&1
@@ -247,6 +249,16 @@ MOCK_ACTIVATE_FAIL_NEW=1; export MOCK_ACTIVATE_FAIL_NEW
 run_deploy success; expect 1; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
 unset MOCK_ACTIVATE_FAIL_NEW
 echo "PASS: activation failure invoked verified rollback"
+
+make_case activation-timeout yes
+MOCK_ACTIVATE_TIMEOUT_NEW=1; export MOCK_ACTIVATE_TIMEOUT_NEW
+run_deploy success; expect 70; assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+sudo test -f "$STATE/transaction.json"
+[[ -e "$CASE_ROOT/gate-closed" ]]
+grep -q 'Compose activation outcome is uncertain' "$OUTPUT"
+! grep -F "$OLD_BACKEND" "$DOCKER_LOG" | grep -q 'up --detach --no-build' || { echo "unexpected automatic restore after timeout" >&2; exit 1; }
+unset MOCK_ACTIVATE_TIMEOUT_NEW
+echo "PASS: uncertain activation retained the journal and closed admission"
 
 make_case successful-upgrade yes
 run_deploy success; expect 0; assert_current "$NEW_BACKEND" "$OLD_BACKEND"

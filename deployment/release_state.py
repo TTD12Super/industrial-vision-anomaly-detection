@@ -54,8 +54,8 @@ def main(args: list[str]) -> None:
     if action == "window":
         now = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh"))
         close = now.replace(hour=20, minute=0, second=0, microsecond=0)
-        if now.hour < 8 or now + timedelta(seconds=2100) > close:
-            raise ValueError("deployment requires 35 minutes remaining in the operating window")
+        if now.hour < 8 or now + timedelta(seconds=2700) > close:
+            raise ValueError("deployment requires 45 minutes remaining in the operating window")
         return
     root = Path(args[1])
     checkpoint, journal = root / "releases.json", root / "transaction.json"

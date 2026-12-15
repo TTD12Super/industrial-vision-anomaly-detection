@@ -113,7 +113,7 @@ class ComposePolicyTests(unittest.TestCase):
         self.assertIsNotNone(match, "release.sh must define the apply_pair function")
         prepare_pair = match.group(1)
         pull = prepare_pair.index("if ! INSPECTRA_RUNTIME_ENV_FILE=")
-        inspect = prepare_pair.index("if ! docker image inspect")
+        inspect = prepare_pair.index("if ! docker_check image inspect")
         revision = prepare_pair.index("if ! verify_pair_revision")
         self.assertIn('verify-image "$backend"', prepare_pair)
         apply_pair = re.search(r"(?ms)^apply_pair\(\) \{\r?\n(.*?)^\}", script).group(1)

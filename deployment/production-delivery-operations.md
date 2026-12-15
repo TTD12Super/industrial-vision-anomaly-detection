@@ -14,12 +14,44 @@ The SSM document uses `ENV_VAR` interpolation and requires SSM Agent 3.3.2746.0 
 
 The existing human Access JWT path remains unchanged. A dedicated Cloudflare Access service token may be authorized by a Service Auth policy for the same application. The Backend validates the signed issuer, audience and expiry, then permits only the configured `common_name` on exact `GET /api/health`. The identity cannot authorize other API routes. Set `INSPECTRA_ACCESS_READINESS_SERVICE_IDS` in the protected Compose environment to a JSON array of the exact client IDs. In `/etc/inspectra/access-readiness.curl`, root-owned mode `0600`, store only the two `CF-Access-Client-Id` and `CF-Access-Client-Secret` curl header lines. Provision, rotate before expiry and revoke through the approved secret process. Never put these values in GitHub, SSM arguments or logs. Verify actual edge JWT claims and readiness before enabling automated deployment. Cloudflare service credentials alone do not authorize the old Backend.
 
+### Release B bootstrap evidence
+
+The owner confirmed Release B at `a416d1d497a1da2137807f784e637eb1324b832d`, published by [run 49484317840](https://github.com/TTD12Super/industrial-vision-anomaly-detection/actions/runs/49484317840). Host preflight, six deployment dependency comparisons, helper installation, bootstrap and checkpoint/container identity checks passed. Persistent storage was retained, admission was OPEN, and no unresolved transaction was observed.
+
+Machine-authenticated health returned status ok, database connected, AI ready, deployment authorized and integrity verified. The service identity received HTTP 401 on `/api/categories`; human access returned 15 categories. These owner-confirmed checks qualify the bootstrap and readiness identity scope. Live GitHub OIDC deployment and rollback remain pending for a distinct qualified Release C.
+
+### Readiness troubleshooting
+
+Check the HTTP status before parsing the response as JSON. Do not follow redirects when testing readiness. A 302 to Access commonly means the human session has expired. Refresh the human Access session through the approved login flow, update only the root-owned 0600 temporary curl configuration, and retry the readiness check. Remove the temporary credential file through the approved procedure when finished.
+
+For a machine HTTP 403, verify that the Service Auth Policy was saved and attached to the Access Application for the production hostname. Check the intended service token, policy inclusion and application audience. Then verify the Backend allowlist and signed claim contract. Do not broaden human or service policies to bypass a denial. A service identity is limited to exact `GET /api/health`; protected non-health routes must reject it.
+
+For example, an authorized host operator can check status and the expected fields using a protected curl configuration. Keep the response in a root-only temporary file and avoid printing headers, tokens or response bodies.
+
+```bash
+sudo bash -c '
+  set -euo pipefail
+  umask 077
+  body=$(mktemp /run/inspectra-readiness.XXXXXX)
+  trap '\''rm -f -- "$body"'\'' EXIT
+  status=$(curl --config /etc/inspectra/access-readiness.curl --max-time 12 \
+    --silent --show-error --output "$body" --write-out "%{http_code}" \
+    https://lamkhang.site/api/health)
+  printf "Readiness HTTP %s\n" "$status"
+  [[ "$status" == 200 ]] || exit 1
+  jq -e '\''.status == "ok" and .database == "connected" and .ai.ready == true
+    and .ai.deployment_authorized == true and .ai.integrity_verified == true'\'' "$body" >/dev/null
+'
+```
+
+If readiness configuration is interrupted during release maintenance, leave admission closed and preserve `transaction.json` if present. Stop retries. Under the release lock, compare the journal, checkpoint, running image identities, durable workload state and gate purpose. Refresh the appropriate authorized readiness configuration without exposing it. Follow the reconciliation procedure below and reopen only the release-maintenance gate after the healthy pair and durable idle state are verified. Never force open a scheduled shutdown gate or discard an uncertain transaction.
+
 ## Staged installation and qualification
 
 1. Merge only after independent review. Qualify and publish the exact protected release SHA through the approved image workflow. Preserve the current checkpoint and pair. Release A is the currently accepted lifecycle-compatible pair. Do not use the pre-lifecycle historical pair for rollback.
 2. Stage the reviewed source in a separate root-owned checkout and verify its revision and hashes. The fixed host entrypoint uses `/opt/inspectra/releases/task4-9-training-safe-shutdown`. During an approved maintenance window, hold `/run/lock/inspectra-release.lock` exclusively, confirm no deployment or shutdown is in progress, and back up installed files. Atomically install the reviewed `deployment/release.sh`, `deployment/release_state.py`, `deployment/inspectra_deploy.py`, and `deployment/systemd/inspectra_app.py` into the active source. Preserve ownership and executable modes. Verify matching `deployment/compose.yaml`, `deployment/compose.production.yaml`, `deployment/storage-preflight.sh`, and `deployment/ci/verify_compose_policy.py` are present. Keep the installed safe-stop helper unchanged and verify SHA-256 `8166650f20ec4c8effd0e7df27e585e5bda10a2328aa85083b2d7edf63db341f`. Check Bash syntax, Python compilation and hashes before releasing the lock. Install the reviewed SSM document and environment only under separate authorization.
-3. Bootstrap release B, the first machine-readiness-capable qualified pair, using the approved short-lived human Access readiness configuration and `release.sh deploy`. The existing Backend cannot authorize the new service identity. If bootstrap fails, restore A using that human configuration and reconcile any retained transaction. Preserve the checkpoint until authenticated readiness succeeds.
-4. Provision the service identity through the approved secret process. Verify actual machine-authenticated `GET /api/health` and confirm the same identity is rejected on a protected non-health endpoint. Keep credentials in the root-owned 0600 curl configuration. Verify actual edge claims and preserve human access. Do not enable automated deployment yet.
+3. The owner has completed the Release B bootstrap using short-lived human Access readiness. For a future bootstrap from an older Backend, use the approved human configuration with `release.sh deploy`. If bootstrap fails, restore the compatible prior pair using that human configuration and reconcile any retained transaction. Preserve the checkpoint until authenticated readiness succeeds.
+4. The owner has verified machine-authenticated `GET /api/health`, rejection on a protected non-health endpoint, and continuing human access for B. Keep credentials in the root-owned 0600 curl configuration and verify their validity before a separately approved deployment.
 5. Qualify a second distinct source revision and publish its matching pair as release C. Under the release lock, add B and C to `/etc/inspectra/approved-release-pairs.json` with the schema `{"<40-hex-source>": {"backend": "<64-hex>", "caddy": "<64-hex>"}}`, root-owned mode 0600. Retain earlier approved entries. Dispatch `deploy-production.yml` on the protected release branch with C's qualified SHA and independently approve the production environment. Verify the checkpoint and open admission. Qualify rollback C to B under separate approval.
 6. Live scheduled shutdown and production recovery acceptance remain separate owner-approved checks.
 

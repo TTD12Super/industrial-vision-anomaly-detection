@@ -23,6 +23,8 @@ The existing human Access JWT path remains unchanged. A dedicated Cloudflare Acc
 5. Qualify a second distinct source revision and publish its matching pair as release C. Under the release lock, add B and C to `/etc/inspectra/approved-release-pairs.json` with the schema `{"<40-hex-source>": {"backend": "<64-hex>", "caddy": "<64-hex>"}}`, root-owned mode 0600. Retain earlier approved entries. Dispatch `deploy-production.yml` on the protected release branch with C's qualified SHA and independently approve the production environment. Verify the checkpoint and open admission. Qualify rollback C to B under separate approval.
 6. Live scheduled shutdown and production recovery acceptance remain separate owner-approved checks.
 
+The staged source must also contain the qualified `backend/services/lifecycle_admission.py` at the active source path. The host safe-stop helper loads it directly. Verify the file against the reviewed source alongside the retained safe-stop helper and the Compose, storage and policy files above. Keep the systemd units and drop-ins pointing at the same active source.
+
 ## Time and credential budget
 
 The deploy job has a 6,000-second limit. Direct OIDC role assumption requests 7,200 seconds, covering the job including the 4,900-second polling deadline and API overhead. Set the IAM role maximum session duration to at least 7,200 seconds before dispatch. The default one-hour session is insufficient. Role chaining is limited to one hour and is unsuitable for this configuration. Check the role and environment settings before approval.

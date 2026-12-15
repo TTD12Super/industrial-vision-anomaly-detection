@@ -3,7 +3,7 @@ name: Inspectra deployment release-script verification
 on:
   push:
     branches:
-      - codex/task3-6-3-7-deployment
+      - codex/task3-6-3-7-production
 
 permissions:
   contents: read

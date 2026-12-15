@@ -408,6 +408,9 @@ def start_stack() -> int:
     try:
         env_file, storage_root, storage_uuid = _env_settings()
         _check_storage(storage_root, storage_uuid)
+        transaction = storage_root / ".inspectra-release-state/transaction.json"
+        if transaction.exists() or transaction.is_symlink():
+            raise StartupError("unresolved release transaction requires operator reconciliation")
         refs = load_checkpoint(storage_root / STATE_RELATIVE)
         _check_images(refs)  # local immutable images only; no pull during boot
         lifecycle_probe = _run([

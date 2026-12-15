@@ -30,7 +30,7 @@ def _jwk_client(issuer: str) -> PyJWKClient:
     )
 
 
-def verify_access_token(token: str, settings: Settings) -> AccessIdentity:
+def verify_access_token(token: str, settings: Settings, *, allow_readiness: bool = False) -> AccessIdentity:
     """Validate signature and mandatory claims; never use request identity headers."""
     if settings.deployment_mode != "protected_cloud" or not settings.access_issuer or not settings.access_audience:
         raise HTTPException(503, "Protected cloud identity is not configured.")
@@ -60,7 +60,7 @@ def verify_access_token(token: str, settings: Settings) -> AccessIdentity:
         claims: dict[str, Any] = jwt.decode(
             token, key, algorithms=["RS256"], issuer=settings.access_issuer,
             audience=settings.access_audience, leeway=30,
-            options={"require": ["exp", "iss", "aud", "sub", "email"],
+            options={"require": ["exp", "iss", "aud"],
                      "verify_exp": True, "verify_iat": True, "verify_nbf": True},
         )
         if claims != untrusted_claims:
@@ -68,6 +68,12 @@ def verify_access_token(token: str, settings: Settings) -> AccessIdentity:
     except Exception as exc:
         # Network/JWKS failures and all JWT errors fail closed with no token detail.
         raise HTTPException(401, "A valid Access identity is required.") from exc
+    # Cloudflare service tokens have an empty sub and a common_name client ID.
+    # Accept them only at the explicitly authorized readiness route.
+    if (allow_readiness and claims.get("type") == "app" and claims.get("sub") == ""
+            and "email" not in claims and isinstance(claims.get("common_name"), str)
+            and claims["common_name"] in settings.access_readiness_service_ids):
+        return AccessIdentity("", claims["common_name"], "readiness")
     email = claims.get("email")
     subject = claims.get("sub")
     if not isinstance(email, str) or not email.strip() or not isinstance(subject, str) or not subject.strip():
@@ -82,11 +88,21 @@ def verify_access_token(token: str, settings: Settings) -> AccessIdentity:
 def require_operator(request: Request, settings: Settings = Depends(get_settings)) -> AccessIdentity:
     existing = getattr(request.state, "access_identity", None)
     if isinstance(existing, AccessIdentity):
+        if existing.role == "readiness":
+            raise HTTPException(403, "This identity is limited to readiness.")
         return existing
     if settings.deployment_mode == "trusted_local":
         return AccessIdentity("trusted-local", "loopback-operator", "administrator")
     token = request.headers.get("cf-access-jwt-assertion", "")
     return verify_access_token(token, settings)
+
+
+def require_health_identity(request: Request, settings: Settings = Depends(get_settings)) -> AccessIdentity:
+    existing = getattr(request.state, "access_identity", None)
+    if (isinstance(existing, AccessIdentity) and existing.role == "readiness"
+            and request.method == "GET" and request.url.path == "/api/health"):
+        return existing
+    return require_operator(request, settings)
 
 
 def require_admin_identity(identity: AccessIdentity = Depends(require_operator)) -> AccessIdentity:

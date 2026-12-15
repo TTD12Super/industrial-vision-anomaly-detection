@@ -8,7 +8,7 @@ import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from backend.config import Settings
@@ -177,3 +177,58 @@ def test_per_process_inference_limit_rejects_overload_without_queueing():
         assert getattr(error.value, "status_code", None) == 503
     finally:
         gate.release()
+
+
+def test_service_identity_is_signed_allowlisted_and_readiness_only(monkeypatch, keypair):
+    private, public = keypair
+    client_id = "synthetic123.access"
+    settings = cloud_settings(access_readiness_service_ids=(client_id,))
+    monkeypatch.setattr(access, "_jwk_client", lambda _issuer: KeySet({"key-1": public}))
+    now = int(datetime.now(timezone.utc).timestamp())
+    claims = {"iss": settings.access_issuer, "aud": settings.access_audience, "exp": now + 300,
+              "iat": now, "sub": "", "type": "app", "common_name": client_id}
+
+    def token(**changes):
+        return jwt.encode({**claims, **changes}, private, algorithm="RS256", headers={"kid": "key-1"})
+
+    assert access.verify_access_token(token(), settings, allow_readiness=True).role == "readiness"
+    with pytest.raises(Exception):
+        access.verify_access_token(token(), settings)
+    for changes in ({"common_name": "other123.access"}, {"iss": "https://other.example"},
+                    {"aud": "other"}, {"exp": now - 120}, {"type": "other"},
+                    {"sub": "other"}, {"email": "outsider@example.test"}):
+        with pytest.raises(Exception):
+            access.verify_access_token(token(**changes), settings, allow_readiness=True)
+
+    app = FastAPI()
+    app.dependency_overrides[access.get_settings] = lambda: settings
+    app.add_middleware(ProtectedApiAuthMiddleware, settings=settings)
+
+    @app.get("/api/health")
+    async def health(identity=Depends(access.require_health_identity)):
+        return {"role": identity.role}
+
+    @app.post("/api/health")
+    @app.get("/api/history")
+    async def protected(identity=Depends(access.require_operator)):
+        return {"role": identity.role}
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test") as client:
+            headers = {"Cf-Access-Jwt-Assertion": token()}
+            assert (await client.get("/api/health", headers=headers)).json() == {"role": "readiness"}
+            assert (await client.post("/api/health", headers=headers)).status_code == 401
+            assert (await client.head("/api/health", headers=headers)).status_code == 401
+            assert (await client.get("/api/history", headers=headers)).status_code == 401
+            assert (await client.get("/api/health", headers={"Cf-Access-Jwt-Assertion": make_token(private)})).json() == {"role": "operator"}
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("value", ['"synthetic123.access"', '["bad"]',
+                                   '["synthetic123.access", "synthetic123.access"]', "not-json"])
+def test_invalid_readiness_service_id_configuration_fails_closed(value):
+    from backend.config import ConfigurationError, build_settings
+
+    with pytest.raises(ConfigurationError, match="INSPECTRA_ACCESS_READINESS_SERVICE_IDS"):
+        build_settings({"INSPECTRA_ACCESS_READINESS_SERVICE_IDS": value})

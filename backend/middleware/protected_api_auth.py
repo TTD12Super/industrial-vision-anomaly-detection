@@ -35,7 +35,10 @@ class ProtectedApiAuthMiddleware:
             })(scope, receive, send)
             return
         try:
-            identity = await asyncio.to_thread(verify_access_token, token, self.settings)
+            if path == "/api/health" and method == "GET":
+                identity = await asyncio.to_thread(verify_access_token, token, self.settings, allow_readiness=True)
+            else:
+                identity = await asyncio.to_thread(verify_access_token, token, self.settings)
         except Exception as exc:
             status = getattr(exc, "status_code", 401)
             detail = getattr(exc, "detail", "A valid Access identity is required.")

@@ -1,0 +1,34 @@
+{
+  "schemaVersion": "2.2",
+  "description": "Deploy an approved immutable Inspectra release pair",
+  "parameters": {
+    "SourceRevision": {
+      "type": "String",
+      "allowedPattern": "^[a-f0-9]{40}$",
+      "interpolationType": "ENV_VAR"
+    },
+    "BackendDigest": {
+      "type": "String",
+      "allowedPattern": "^[a-f0-9]{64}$",
+      "interpolationType": "ENV_VAR"
+    },
+    "CaddyDigest": {
+      "type": "String",
+      "allowedPattern": "^[a-f0-9]{64}$",
+      "interpolationType": "ENV_VAR"
+    }
+  },
+  "mainSteps": [{
+    "action": "aws:runShellScript",
+    "name": "deploy",
+    "precondition": {"StringEquals": ["platformType", "Linux"]},
+    "inputs": {
+      "timeoutSeconds": "4200",
+      "runCommand": [
+        "set -eu",
+        "test -n \"\u0024{SSM_SourceRevision:-}\" && test -n \"\u0024{SSM_BackendDigest:-}\" && test -n \"\u0024{SSM_CaddyDigest:-}\"",
+        "exec /usr/bin/python3 /opt/inspectra/releases/task4-9-training-safe-shutdown/deployment/inspectra_deploy.py \"\u0024SSM_SourceRevision\" \"\u0024SSM_BackendDigest\" \"\u0024SSM_CaddyDigest\""
+      ]
+    }
+  }]
+}

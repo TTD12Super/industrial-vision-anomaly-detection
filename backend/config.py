@@ -38,6 +38,7 @@ ENV_KEYS = frozenset({
     "INSPECTRA_ADMIN_ACCESS_MODE",
     "INSPECTRA_DEPLOYMENT_MODE", "INSPECTRA_ACCESS_ISSUER", "INSPECTRA_ACCESS_AUDIENCE",
     "INSPECTRA_ACCESS_OPERATOR_EMAILS", "INSPECTRA_ACCESS_ADMIN_EMAILS",
+    "INSPECTRA_ACCESS_READINESS_SERVICE_IDS",
     "INSPECTRA_ALLOWED_BROWSER_ORIGINS", "INSPECTRA_MAX_CONCURRENT_INFERENCE",
     "INSPECTRA_MAX_IMAGE_PIXELS",
     "INSPECTRA_TRAINING_MANAGEMENT_ENABLED", "INSPECTRA_TRAINING_MANAGEMENT_ROOT",
@@ -242,6 +243,7 @@ class Settings:
     access_audience: str | None = field(default=None, repr=False)
     access_operator_emails: tuple[str, ...] = ()
     access_admin_emails: tuple[str, ...] = ()
+    access_readiness_service_ids: tuple[str, ...] = ()
     allowed_browser_origins: tuple[str, ...] = ()
     max_concurrent_inference: int = 1
     max_image_pixels: int = 40_000_000
@@ -384,6 +386,16 @@ def build_settings(
         return normalized
     access_operator_emails = identity_list("INSPECTRA_ACCESS_OPERATOR_EMAILS")
     access_admin_emails = identity_list("INSPECTRA_ACCESS_ADMIN_EMAILS")
+    try:
+        service_ids = json.loads(text("INSPECTRA_ACCESS_READINESS_SERVICE_IDS", "[]"))
+    except json.JSONDecodeError as exc:
+        raise ConfigurationError("INSPECTRA_ACCESS_READINESS_SERVICE_IDS must be a JSON array.") from exc
+    if (not isinstance(service_ids, list)
+            or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}\.access", item)
+                   for item in service_ids)
+            or len(set(service_ids)) != len(service_ids)):
+        raise ConfigurationError("INSPECTRA_ACCESS_READINESS_SERVICE_IDS must contain unique Access client IDs.")
+    access_readiness_service_ids = tuple(service_ids)
     if not set(access_admin_emails).issubset(access_operator_emails):
         raise ConfigurationError("Every INSPECTRA_ACCESS_ADMIN_EMAILS identity must also be an operator.")
     if deployment_mode == "protected_cloud":
@@ -465,6 +477,7 @@ def build_settings(
         training_admin_token=admin_token, training_admin_access_mode=admin_access_mode,
         deployment_mode=deployment_mode, access_issuer=access_issuer, access_audience=access_audience,
         access_operator_emails=access_operator_emails, access_admin_emails=access_admin_emails,
+        access_readiness_service_ids=access_readiness_service_ids,
         allowed_browser_origins=browser_origins, max_concurrent_inference=max_concurrent_inference,
         max_image_pixels=max_image_pixels,
         training_management_enabled=management_enabled,

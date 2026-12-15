@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Linux host-side, digest-pinned Compose deploy/rollback. This script is not
-# invoked by GitHub Actions and is not a live deployment automation hook.
+# Linux host-side, digest-pinned Compose deploy/rollback.
 set -Eeuo pipefail
 umask 077
 
@@ -82,31 +81,8 @@ for key, name in (("backend", "backend"), ("caddy", "caddy")):
     print(value)
 PY
 }
-write_state() {
-  python3 - "$release_state" "$1" "$2" "$3" "$4" <<'PY'
-import json, os, sys, tempfile
-root, backend, caddy, previous_backend, previous_caddy = sys.argv[1:]
-if bool(previous_backend) != bool(previous_caddy):
-    raise SystemExit("Previous release checkpoint must contain both images or neither")
-data = {"current": {"backend": backend, "caddy": caddy},
-        "previous": ({"backend": previous_backend, "caddy": previous_caddy}
-                     if previous_backend else None)}
-fd, name = tempfile.mkstemp(prefix=".release-", dir=root)
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(data, stream, sort_keys=True); stream.write("\n")
-        stream.flush(); os.fsync(stream.fileno())
-    os.chmod(name, 0o600)
-    os.replace(name, os.path.join(root, "releases.json"))
-    dirfd = os.open(root, os.O_DIRECTORY)
-    try: os.fsync(dirfd)
-    finally: os.close(dirfd)
-except BaseException:
-    try: os.unlink(name)
-    except FileNotFoundError: pass
-    raise
-PY
-}
+release_control() { python3 deployment/release_state.py "$@"; }
+release_control clear "$release_state" || exit 70
 
 bootstrap=0
 if [[ -e "$state_file" || -L "$state_file" ]]; then
@@ -215,7 +191,7 @@ PY
   echo "Authenticated application readiness did not pass; response body withheld." >&2
   return 1
 }
-apply_pair() {
+prepare_pair() {
   local backend=$1 caddy=$2
   if ! INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
     timeout --signal=TERM --kill-after=20s 600s \
@@ -228,10 +204,39 @@ apply_pair() {
   if ! verify_pair_revision "$backend" "$caddy"; then
     echo "Source-revision validation failed; this pair was not activated." >&2; return 1
   fi
+  if ! python3 "$safe_stop_helper" verify-image "$backend" "$env_file"; then
+    echo "Backend lifecycle compatibility failed; this pair was not activated." >&2; return 1
+  fi
+  if [[ ${INSPECTRA_REQUIRE_MACHINE_READINESS:-0} == 1 ]]; then
+    if ! timeout --signal=TERM --kill-after=5s 45s docker run --rm --pull never --network none \
+      --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges:true \
+      --env-file "$env_file" --entrypoint python "$backend" -c \
+      'from backend.security.access import require_health_identity; from backend.config import get_settings; assert get_settings().access_readiness_service_ids'; then
+      echo "Backend machine-readiness compatibility failed; this pair was not activated." >&2; return 1
+    fi
+  fi
+}
+
+verify_running_pair() {
+  local backend=$1 caddy=$2 service expected id actual
+  for service in backend caddy; do
+    if [[ $service == backend ]]; then expected=$backend; else expected=$caddy; fi
+    id=$(INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" compose ps -q "$service") || return 1
+    [[ -n $id && $id != *$'\n'* ]] || return 1
+    actual=$(docker inspect --format '{{.State.Running}}|{{.Config.Image}}' "$id") || return 1
+    [[ $actual == "true|$expected" ]] || return 1
+  done
+}
+
+apply_pair() {
+  local backend=$1 caddy=$2
   if ! INSPECTRA_RUNTIME_ENV_FILE="$env_file" INSPECTRA_BACKEND_IMAGE="$backend" INSPECTRA_CADDY_IMAGE="$caddy" \
     timeout --signal=TERM --kill-after=20s 120s \
-    docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" up --detach --no-build; then
+    docker compose --env-file "$env_file" -f "$compose_file" -f "$mongo_network_overlay" up --detach --no-build --pull never; then
     echo "Compose activation failed for this image pair." >&2; return 1
+  fi
+  if ! verify_running_pair "$backend" "$caddy"; then
+    echo "Running image identity did not match the requested pair." >&2; return 1
   fi
   if ! wait_health "$backend" "$caddy"; then
     echo "Service liveness verification failed." >&2; return 1
@@ -242,57 +247,47 @@ apply_pair() {
   return 0
 }
 
-# Close application admission only after holding the shared release/start lock.
-# The host helper drains request, training, and evaluation leases and fails
-# closed if persistent workload state cannot be established as idle.
+# A production release requires a compatible rollback pair.
+(( ! bootstrap )) || { echo "Production deployment requires an existing checkpoint." >&2; exit 78; }
+release_control window || { echo "Outside the safe deployment window." >&2; exit 75; }
+prepare_pair "$new_backend" "$new_caddy" || exit 78
+if [[ -n ${INSPECTRA_EXPECTED_IMAGE_REVISION:-} ]]; then
+  revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$new_backend")
+  [[ $revision =~ ^[a-f0-9]{40}$ && $revision == "$INSPECTRA_EXPECTED_IMAGE_REVISION" ]] || {
+    echo "Candidate source revision differs from approved release." >&2; exit 78;
+  }
+fi
+verify_running_pair "$old_backend" "$old_caddy" || { echo "Running pair differs from checkpoint." >&2; exit 70; }
+if [[ $new_backend == "$old_backend" && $new_caddy == "$old_caddy" ]]; then
+  wait_health "$old_backend" "$old_caddy" && wait_authenticated_readiness || exit 1
+  echo "Current pair already accepted. Checkpoint history was preserved."
+  exit 0
+fi
+prepare_pair "$old_backend" "$old_caddy" || { echo "Rollback pair is not lifecycle compatible." >&2; exit 78; }
+release_control window || { echo "Insufficient time remains for deployment and restoration." >&2; exit 75; }
+release_control begin "$release_state" "$old_backend" "$old_caddy" "$new_backend" "$new_caddy" || exit 70
 if ! python3 "$safe_stop_helper" maintenance-begin; then
-  echo "Release refused: Inspectra lifecycle work did not drain safely." >&2
+  echo "Admission drain failed. Transaction retained for operator reconciliation." >&2
   exit 75
 fi
-
 if apply_pair "$new_backend" "$new_caddy"; then
-  if write_state "$new_backend" "$new_caddy" "$old_backend" "$old_caddy"; then
-    if ! python3 "$safe_stop_helper" open-admission; then
-      echo "Release is healthy but lifecycle admission remains closed; operator recovery is required." >&2
-      exit 70
-    fi
-    if (( bootstrap )); then
-      echo "Initial release recorded only after liveness and authenticated readiness passed; persistent storage was retained."
-    else
-      echo "Release accepted by liveness and authenticated readiness; persistent storage was retained."
-    fi
-    exit 0
-  fi
-  echo "Release state could not be recorded after readiness; attempting to restore the previously recorded image pair." >&2
-  if (( bootstrap )); then
-    echo "Initial deployment is healthy but has no release checkpoint; preserve state and initialize it only after operator review." >&2
+  if ! release_control write "$release_state"; then
+    echo "Checkpoint persistence is uncertain. Admission remains closed. Reconcile the transaction." >&2
     exit 70
   fi
-  if apply_pair "$old_backend" "$old_caddy"; then
-    if ! python3 "$safe_stop_helper" open-admission; then
-      echo "Previous release was restored but lifecycle admission remains closed; operator recovery is required." >&2
-      exit 70
-    fi
-    echo "Previous release restored after checkpoint-write failure; persistent storage was retained." >&2
-    exit 1
-  fi
-  echo "Checkpoint write and automatic image rollback both failed. Preserve persistent state and investigate." >&2
-  exit 70
-fi
-
-if (( bootstrap )); then
-  echo "Initial deployment failed readiness; no release checkpoint was recorded and no prior pair exists for automatic rollback. Preserve state and investigate." >&2
-  exit 1
-fi
-
-echo "New image pair failed health/readiness; restoring previous image digests." >&2
-if apply_pair "$old_backend" "$old_caddy"; then
   if ! python3 "$safe_stop_helper" open-admission; then
-    echo "Previous release is healthy but lifecycle admission remains closed; operator recovery is required." >&2
+    echo "Checkpoint matches the healthy pair. Admission remains closed. Reconcile the transaction." >&2
     exit 70
   fi
-  echo "Previous release restored and authenticated readiness passed. Persistent storage was not altered." >&2
+  release_control finish "$release_state" || exit 70
+  echo "Release accepted. Persistent storage was retained."
+  exit 0
+fi
+echo "Candidate failed. Restoring the preverified compatible pair." >&2
+if apply_pair "$old_backend" "$old_caddy" && python3 "$safe_stop_helper" open-admission; then
+  release_control finish "$release_state" || exit 70
+  echo "Previous pair restored and authenticated readiness passed." >&2
   exit 1
 fi
-echo "Automatic image rollback did not pass health/readiness. Preserve state and investigate; no storage restore was attempted." >&2
+echo "Restoration or admission reopening failed. Preserve the transaction and reconcile manually." >&2
 exit 70

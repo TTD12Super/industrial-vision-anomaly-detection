@@ -231,9 +231,8 @@ jobs:
             "$source_root/deployment/systemd/tests/systemd_safestop_sqlite_integration.py"
           sudo chown -R root:root "$source_root"
           sudo chmod -R a-w "$source_root"
-          cd "$source_root"
           set +e
-          output="$(sudo env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest -v \
+          output="$(sudo env PYTHONPATH="$source_root" PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest -v \
             deployment.systemd.tests.systemd_safestop_sqlite_integration.SafeStopSQLiteSystemdIntegration.test_exact_read_only_sandbox_without_management_write_fails_with_sqlite_diagnostic \
             deployment.systemd.tests.systemd_safestop_sqlite_integration.SafeStopSQLiteSystemdIntegration.test_management_mount_and_uid_reader_pass_without_sidecars_and_preserve_ownership \
             deployment.systemd.tests.systemd_safestop_sqlite_integration.SafeStopSQLiteSystemdIntegration.test_systemd_read_only_query_sees_committed_active_state_in_live_wal 2>&1)"

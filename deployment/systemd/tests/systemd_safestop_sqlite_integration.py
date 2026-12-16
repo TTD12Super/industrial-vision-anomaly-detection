@@ -47,6 +47,12 @@ class SafeStopSQLiteSystemdIntegration(unittest.TestCase):
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("CREATE TABLE jobs(state TEXT NOT NULL)")
             connection.execute("INSERT INTO jobs(state) VALUES('SUCCEEDED')")
+        # The connection context manager commits but does not close. Close it
+        # explicitly so setup leaves a stable database with no live WAL files.
+        connection.close()
+        for suffix in ("-wal", "-shm"):
+            if self.database.with_name(self.database.name + suffix).exists():
+                raise RuntimeError(f"SQLite setup left an unexpected {suffix} sidecar")
         os.chown(self.database, 10001, 10001)
         os.chmod(self.database, 0o660)
 

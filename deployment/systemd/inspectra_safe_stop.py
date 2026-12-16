@@ -153,20 +153,81 @@ def _acquire_release(timeout: float = 20.0) -> int:
     raise SafeStopError("release/start operation did not finish before the bounded deadline")
 
 
+_TRAINING_STATE_QUERY = """import json, sqlite3, sys
+try:
+    uri = __import__('pathlib').Path(sys.argv[1]).resolve(strict=True).as_uri() + '?mode=ro'
+    connection = sqlite3.connect(uri, uri=True, timeout=3.0)
+    try:
+        rows = connection.execute('SELECT DISTINCT state FROM jobs').fetchall()
+    finally:
+        connection.close()
+    print(json.dumps({'ok': True, 'states': [row[0] for row in rows]}))
+except (sqlite3.Error, OSError) as exc:
+    code = getattr(exc, 'sqlite_errorcode', None)
+    name = getattr(exc, 'sqlite_errorname', None)
+    if code is None and isinstance(exc, sqlite3.OperationalError) and str(exc) == 'unable to open database file':
+        code, name = 14, 'SQLITE_CANTOPEN'
+    elif code is None and isinstance(exc, sqlite3.DatabaseError) and str(exc) == 'file is not a database':
+        code, name = 26, 'SQLITE_NOTADB'
+    print(json.dumps({'ok': False, 'exception_class': type(exc).__name__,
+                      'sqlite_errorcode': code, 'sqlite_errorname': name,
+                      'operation': 'SELECT_DISTINCT_STATE'}))
+    raise SystemExit(1)
+"""
+
+
 def _training_state() -> tuple[str, ...]:
     if not JOBS_DB.is_file() or JOBS_DB.is_symlink():
+        print("safe-stop diagnostic stage=training_state.validate exception_class=FileNotFoundError operation=verify_database_path",
+              file=sys.stderr)
         raise SafeStopError("durable training state is missing or redirected")
     try:
-        uri = JOBS_DB.resolve(strict=True).as_uri() + "?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=3.0)
-        try:
-            rows = connection.execute("SELECT DISTINCT state FROM jobs").fetchall()
-        finally:
-            connection.close()
-    except (sqlite3.Error, OSError) as exc:
-        raise SafeStopError("durable training state could not be read") from exc
-    states = tuple(sorted(str(row[0]) for row in rows))
+        database = JOBS_DB.resolve(strict=True)
+        if os.name == "nt":
+            command = [sys.executable, "-c", _TRAINING_STATE_QUERY, str(database)]
+        elif os.geteuid() == 0:
+            command = ["/usr/bin/setpriv", "--reuid=10001", "--regid=10001",
+                       "--clear-groups", "--", sys.executable, "-c", _TRAINING_STATE_QUERY, str(database)]
+        elif os.geteuid() == 10001:
+            command = [sys.executable, "-c", _TRAINING_STATE_QUERY, str(database)]
+        else:
+            raise SafeStopError("durable training-state reader requires host root or UID 10001")
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=10, check=False)
+    except subprocess.TimeoutExpired as exc:
+        print("safe-stop diagnostic stage=training_state.query exception_class=TimeoutExpired operation=SELECT_DISTINCT_STATE",
+              file=sys.stderr)
+        raise SafeStopError("durable training state query exceeded its deadline") from exc
+    except (OSError, UnicodeError) as exc:
+        print(f"safe-stop diagnostic stage=training_state.query exception_class={type(exc).__name__} operation=launch_read_only_reader",
+              file=sys.stderr)
+        raise SafeStopError("durable training state reader could not be started") from exc
+    try:
+        payload = json.loads(result.stdout)
+    except (json.JSONDecodeError, UnicodeError):
+        print(f"safe-stop diagnostic stage=training_state.result exception_class=ReaderProcessFailure "
+              f"reader_exit_code={result.returncode} operation=parse_state_summary",
+              file=sys.stderr)
+        raise SafeStopError("durable training state reader returned invalid output")
+    if result.returncode or not isinstance(payload, dict) or payload.get("ok") is not True:
+        exception = str(payload.get("exception_class", "ReaderFailure"))
+        code = payload.get("sqlite_errorcode")
+        name = payload.get("sqlite_errorname")
+        operation = str(payload.get("operation", "SELECT_DISTINCT_STATE"))
+        print(f"safe-stop diagnostic stage=training_state.query exception_class={exception} "
+              f"sqlite_errorcode={code if code is not None else 'none'} "
+              f"sqlite_errorname={name if name is not None else 'none'} operation={operation}",
+              file=sys.stderr)
+        raise SafeStopError("durable training state could not be read")
+    rows = payload.get("states")
+    if not isinstance(rows, list) or any(not isinstance(state, str) for state in rows):
+        print("safe-stop diagnostic stage=training_state.result exception_class=InvalidReaderOutput operation=validate_state_summary",
+              file=sys.stderr)
+        raise SafeStopError("durable training state reader returned invalid state values")
+    states = tuple(sorted(rows))
     if any(state not in KNOWN_STATES for state in states):
+        print("safe-stop diagnostic stage=training_state.validate exception_class=UnknownDurableState operation=validate_state_values",
+              file=sys.stderr)
         raise SafeStopError("durable training state contains an unknown status")
     return states
 

@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main, develop]
   push:
-    branches: [main, develop, codex/task3-1-cicd, codex/task4-9-training-safe-shutdown]
+    branches: [main, develop, codex/task3-1-cicd, codex/task4-9-training-safe-shutdown, codex/task4-9-safe-stop-corrective]
   workflow_dispatch:
 
 permissions:
@@ -153,7 +153,10 @@ jobs:
         id: deployment_tests
         if: ${{ always() && steps.checkout.outcome == 'success' }}
         shell: bash
-        run: python3 -m unittest deployment.tests.test_inspectra_state_backup deployment.tests.test_ci_compose_policy deployment.tests.test_production_delivery -v
+        run: |
+          set -euo pipefail
+          python3 -m unittest deployment.tests.test_inspectra_state_backup deployment.tests.test_ci_compose_policy deployment.tests.test_production_delivery -v
+          bash deployment/tests/test_release_script_mocked.sh
 
       - name: Remove task-scoped builder and Compose placeholder
         if: ${{ always() }}
@@ -163,3 +166,86 @@ jobs:
           if [[ -n "${{ steps.builder.outputs.name }}" ]]; then
             docker buildx rm --force "${{ steps.builder.outputs.name }}" || true
           fi
+
+  task49-systemd-integration:
+    name: Task 4.9 native systemd safe-stop integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify host systemd and record Linux runtime versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v systemd-run
+          command -v setpriv
+          test -x /usr/bin/systemd-run
+          test -x /usr/bin/setpriv
+          test -d /run/systemd/system
+          python3 --version
+          python3 -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version)'
+          systemd --version | sed -n '1p'
+          setpriv --version | head -n 1
+          sudo systemd-run --quiet --wait --collect \
+            --unit="inspectra-ci-systemd-preflight-${GITHUB_RUN_ID}" /usr/bin/true
+          {
+            echo '### Task 4.9 native systemd runner'
+            echo '```text'
+            printf 'Architecture: %s\n' "$(uname -m)"
+            python3 --version
+            python3 -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version)'
+            systemd --version | sed -n '1p'
+            setpriv --version | head -n 1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify safe-stop helper integrity pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(sha256sum deployment/systemd/inspectra_safe_stop.py | awk '{print $1}')"
+          pinned="$(python3 -c 'from deployment.inspectra_deploy import HELPER_SHA256; print(HELPER_SHA256)')"
+          expected=4b2820cbfde36b426c634ee345891b8b89c2df514725d1da33653222ecf83d12
+          test "$actual" = "$expected"
+          test "$pinned" = "$expected"
+          printf 'Safe-stop helper SHA-256 verified: `%s`\n' "$actual" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run required native transient-systemd SQLite tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_root="$(sudo mktemp -d /var/lib/inspectra-ci-source.XXXXXX)"
+          cleanup() { sudo rm -rf -- "$source_root"; }
+          trap cleanup EXIT
+          sudo install -d -m 0755 \
+            "$source_root/deployment/systemd/tests" \
+            "$source_root/deployment/systemd"
+          sudo install -m 0644 deployment/systemd/inspectra_safe_stop.py \
+            "$source_root/deployment/systemd/inspectra_safe_stop.py"
+          sudo install -m 0644 deployment/systemd/tests/systemd_safestop_sqlite_integration.py \
+            "$source_root/deployment/systemd/tests/systemd_safestop_sqlite_integration.py"
+          sudo chown -R root:root "$source_root"
+          sudo chmod -R a-w "$source_root"
+          set +e
+          output="$(sudo /bin/bash -c 'cd "$1"; shift; exec env PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest -v "$@"' \
+            _ "$source_root" \
+            deployment.systemd.tests.systemd_safestop_sqlite_integration.SafeStopSQLiteSystemdIntegration.test_exact_read_only_sandbox_without_management_write_fails_with_sqlite_diagnostic \
+            deployment.systemd.tests.systemd_safestop_sqlite_integration.SafeStopSQLiteSystemdIntegration.test_management_mount_and_uid_reader_pass_without_sidecars_and_preserve_ownership \
+            deployment.systemd.tests.systemd_safestop_sqlite_integration.SafeStopSQLiteSystemdIntegration.test_systemd_read_only_query_sees_committed_active_state_in_live_wal 2>&1)"
+          result=$?
+          set -e
+          printf '%s\n' "$output"
+          {
+            echo '### Task 4.9 transient-systemd SQLite tests'
+            echo '```text'
+            printf '%s\n' "$output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$result" -eq 0
+          grep -Eq '^Ran 3 tests in ' <<< "$output"
+          ! grep -Eq 'skipped=[1-9]| ... skipped ' <<< "$output"

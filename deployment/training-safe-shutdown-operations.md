@@ -30,6 +30,27 @@ admission. Startup opens a stale/expired gate only in the operating window
 after checking durable state. An incomplete or uncertain transition remains
 closed for operator review.
 
+The host reads `jobs.sqlite` through SQLite's read-only URI and drops the
+reader to UID/GID 10001. In WAL mode SQLite may need to create or update
+`jobs.sqlite-shm` when sidecars are absent. The safe-stop unit therefore keeps
+`ProtectSystem=strict` and grants a write exception only for
+`/mnt/inspectra/state/management`. The query still uses `mode=ro`; any WAL
+or SHM files SQLite creates are owned by 10001, matching the Backend. Do not
+remove live sidecars or use `immutable=1`. A failed or unreadable query is
+logged with its stage, exception class, SQLite code/name when available, and
+operation, then fails closed. No job rows or credentials are logged.
+
+The observed failure was reproduced using a synthetic WAL database and a
+transient systemd unit with the production filesystem hardening. With no WAL
+or SHM sidecars and the management directory read-only, the query returned
+`SQLITE_CANTOPEN`. With existing readable sidecars the read-only query could
+proceed. Granting the management mount and running the query as UID/GID 10001
+passed with sidecars absent and created owner-matched sidecars. The same
+transient-unit test observed a committed RUNNING row from a live WAL. These
+tests establish the sandbox/sidecar cause in the local Linux environment.
+Production acceptance must still verify the installed systemd unit and real
+database through the maintenance-window procedure.
+
 `deployment/release.sh` holds `/run/lock/inspectra-release.lock` and invokes
 `inspectra_safe_stop.py maintenance-begin` before pulling or replacing a pair.
 The helper closes admission and waits up to five minutes for active leases and
@@ -46,6 +67,12 @@ forces a stop. During an approved stop, Cloudflared stops first, then the
 application unit (Caddy then Backend), then MongoDB, and finally the host
 requests poweroff. EBS and the release checkpoint are retained. This does not
 add a watchdog or automated restart of an unhealthy Backend.
+
+When a later valid night request arrives while an earlier scheduled request
+is expired but still CLOSING, the admission lock atomically replaces the
+expired scheduled request ID and expiry while keeping admission closed.
+Unexpired requests remain idempotent. Release-maintenance and startup-failure
+gate ownership cannot be replaced by a scheduled request.
 
 This contract requires a new official Backend image containing the admission
 middleware and dispatcher/evaluation leases. The published Task 3.1 images do
@@ -177,7 +204,7 @@ while the old Backend image is active.
    ```sh
    set -eu
    source_root=/opt/inspectra/releases/task4-9-training-safe-shutdown
-   for x in /usr/bin/python3 /usr/bin/systemd-analyze /usr/bin/systemctl /bin/bash /bin/sh; do sudo test -x "$x"; done
+   for x in /usr/bin/python3 /usr/bin/systemd-analyze /usr/bin/systemctl /usr/bin/setpriv /bin/bash /bin/sh; do sudo test -x "$x"; done
    for f in deployment/systemd/inspectra_app.py deployment/systemd/inspectra_safe_stop.py deployment/systemd/storage-guard deployment/storage-preflight.sh; do sudo test -r "$source_root/$f"; done
    stage=$(sudo mktemp -d /run/inspectra-task4-9-verify.XXXXXX)
    trap 'sudo rm -rf -- "$stage"' EXIT

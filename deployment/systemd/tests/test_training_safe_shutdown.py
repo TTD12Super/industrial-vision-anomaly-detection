@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from contextlib import closing
+from contextlib import redirect_stderr
+from io import StringIO
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -36,6 +38,21 @@ def load(name: str, path: Path):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def create_jobs_db(path: Path, states: tuple[str, ...], *, wal: bool = True) -> None:
+    if os.name == "posix" and os.geteuid() == 0:
+        os.chown(path.parent, 10001, 10001)
+        os.chmod(path.parent, 0o770)
+    with closing(sqlite3.connect(path)) as connection:
+        if wal:
+            connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE jobs(state TEXT NOT NULL)")
+        connection.executemany("INSERT INTO jobs(state) VALUES(?)", ((state,) for state in states))
+        connection.commit()
+    if os.name == "posix" and os.geteuid() == 0:
+        os.chown(path, 10001, 10001)
+        os.chmod(path, 0o660)
 
 
 gate_module = load("inspectra_lifecycle_admission_test", ROOT / "backend/services/lifecycle_admission.py")
@@ -83,6 +100,54 @@ class LifecycleGateTests(unittest.TestCase):
         with self.assertRaises(gate_module.LifecycleClosed):
             with self.gate.admit():
                 self.fail("closed gate admitted work")
+
+    def test_expired_scheduled_close_is_atomically_replaced_without_opening_admission(self):
+        self.gate.set_open(allow_missing=True)
+        now = datetime(2026, 12, 16, 13, tzinfo=timezone.utc)
+        old = self.gate.begin_close(
+            "schedule-old", now - timedelta(hours=15), now - timedelta(hours=7),
+            purpose="scheduled_shutdown",
+        )
+        replacement = self.gate.begin_close(
+            "schedule-new", now, now + timedelta(hours=12), purpose="scheduled_shutdown",
+        )
+        self.assertEqual(old["status"], "CLOSING")
+        self.assertEqual(replacement["status"], "CLOSING")
+        self.assertEqual(replacement["request_id"], "schedule-new")
+        self.assertGreater(
+            datetime.fromisoformat(replacement["expires_at_utc"]),
+            now,
+        )
+
+    def test_unexpired_schedule_and_maintenance_ownership_are_not_replaced(self):
+        self.gate.set_open(allow_missing=True)
+        now = datetime(2026, 12, 16, 13, tzinfo=timezone.utc)
+        current = self.gate.begin_close(
+            "schedule-current", now, now + timedelta(hours=12), purpose="scheduled_shutdown",
+        )
+        self.assertEqual(self.gate.begin_close(
+            "schedule-later", now, now + timedelta(hours=12), purpose="scheduled_shutdown",
+        ), current)
+        self.gate.set_open(allow_missing=False)
+        maintenance = self.gate.begin_close(
+            "maintenance", now - timedelta(days=2), now - timedelta(days=1),
+            purpose="release_maintenance",
+        )
+        self.assertEqual(self.gate.begin_close(
+            "schedule-new", now, now + timedelta(hours=12), purpose="scheduled_shutdown",
+        ), maintenance)
+
+    def test_close_rejects_timezone_naive_new_or_persisted_expiry(self):
+        aware = datetime(2026, 12, 16, 13, tzinfo=timezone.utc)
+        self.gate.set_open(allow_missing=True)
+        with self.assertRaises(gate_module.LifecycleGateError):
+            self.gate.begin_close("naive", datetime(2026, 12, 16, 13), aware)
+        current = self.gate.begin_close("schedule-old", aware - timedelta(hours=15), aware - timedelta(hours=7))
+        malformed = dict(current, expires_at_utc="2026-12-16T06:00:00")
+        self.gate._write_state(malformed)
+        with self.assertRaises(gate_module.LifecycleGateError):
+            self.gate.begin_close("schedule-new", aware, aware + timedelta(hours=12))
+        self.assertEqual(self.gate.state(), malformed)
 
     def test_invalid_state_never_defaults_open(self):
         self.gate.state_path.write_text(json.dumps({"status": "OPEN"}), encoding="utf-8")
@@ -177,6 +242,28 @@ class HostShutdownPolicyTests(unittest.TestCase):
             self.assertEqual(first["status"], "CLOSING")
             self.assertEqual(gate.state(), first)
 
+    def test_later_nightly_request_replaces_expired_schedule_without_open_interval(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "lifecycle"
+            root.mkdir()
+            gate = gate_module.LifecycleGate(root)
+            gate.set_open(allow_missing=True)
+            now = datetime.fromisoformat("2026-12-16T20:00:00+07:00")
+            gate.begin_close("schedule-dec15", now - timedelta(days=1), now - timedelta(hours=12))
+            release_lock = Path(folder) / "release.lock"
+            with patch.object(safe, "GATE_ROOT", root), \
+                    patch.object(safe, "SOURCE_ROOT", ROOT), \
+                    patch.object(safe, "RELEASE_LOCK", release_lock), \
+                    patch.object(safe, "datetime", frozen_datetime(now)), \
+                    patch.object(safe, "_check_storage"), \
+                    patch.object(safe, "_verify_running_backend_gate"), \
+                    patch.object(safe, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+                self.assertEqual(safe.request("schedule-dec16"), 0)
+            current = gate.state()
+            self.assertEqual(current["status"], "CLOSING")
+            self.assertEqual(current["purpose"], "scheduled_shutdown")
+            self.assertEqual(current["request_id"], "schedule-dec16")
+
     def test_explicit_request_ids_are_validated_and_preserved(self):
         now = datetime.fromisoformat("2026-12-14T21:00:00+07:00")
         result, state = self._request_in_isolated_gate(now, "operator.request-1:night")
@@ -251,35 +338,70 @@ class HostShutdownPolicyTests(unittest.TestCase):
         for state in ("RUNNING", "STARTING", "CANCEL_REQUESTED", "UNRESOLVED"):
             with self.subTest(state=state), tempfile.TemporaryDirectory() as folder:
                 db = Path(folder) / "jobs.sqlite"
-                with closing(sqlite3.connect(db)) as connection:
-                    connection.execute("CREATE TABLE jobs(state TEXT NOT NULL)")
-                    connection.execute("INSERT INTO jobs(state) VALUES(?)", (state,))
-                    connection.commit()
+                create_jobs_db(db, (state,))
                 with patch.object(safe, "JOBS_DB", db):
                     self.assertIn(state, safe._training_state())
 
     def test_unknown_or_missing_job_state_fails_closed(self):
         with tempfile.TemporaryDirectory() as folder:
             db = Path(folder) / "jobs.sqlite"
-            with closing(sqlite3.connect(db)) as connection:
-                connection.execute("CREATE TABLE jobs(state TEXT NOT NULL)")
-                connection.execute("INSERT INTO jobs(state) VALUES('MYSTERY')")
-                connection.commit()
+            create_jobs_db(db, ("MYSTERY",))
             with patch.object(safe, "JOBS_DB", db), self.assertRaises(safe.SafeStopError):
                 safe._training_state()
         with patch.object(safe, "JOBS_DB", Path("Z:/missing/jobs.sqlite")), self.assertRaises(safe.SafeStopError):
             safe._training_state()
 
+    def test_corrupted_sqlite_database_fails_closed_with_sanitized_error_code(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "jobs.sqlite"
+            db.write_bytes(b"not a sqlite database")
+            if os.name == "posix" and os.geteuid() == 0:
+                os.chown(db.parent, 10001, 10001)
+                os.chmod(db.parent, 0o770)
+                os.chown(db, 10001, 10001)
+                os.chmod(db, 0o660)
+            diagnostic = StringIO()
+            with patch.object(safe, "JOBS_DB", db), redirect_stderr(diagnostic), \
+                    self.assertRaises(safe.SafeStopError):
+                safe._training_state()
+            self.assertIn("sqlite_errorcode=26", diagnostic.getvalue())
+            self.assertIn("sqlite_errorname=SQLITE_NOTADB", diagnostic.getvalue())
+
     def test_queued_jobs_are_preserved_but_not_treated_as_running(self):
         with tempfile.TemporaryDirectory() as folder:
             db = Path(folder) / "jobs.sqlite"
-            with closing(sqlite3.connect(db)) as connection:
-                connection.execute("CREATE TABLE jobs(state TEXT NOT NULL)")
-                connection.execute("INSERT INTO jobs(state) VALUES('QUEUED')")
-                connection.commit()
+            create_jobs_db(db, ("QUEUED",))
             with patch.object(safe, "JOBS_DB", db):
                 self.assertEqual(safe._training_state(), ("QUEUED",))
                 self.assertFalse(safe.ACTIVE_STATES.intersection(safe._training_state()))
+
+    def test_read_only_wal_query_works_when_sidecars_are_absent_and_preserves_owner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "jobs.sqlite"
+            create_jobs_db(db, ("SUCCEEDED",))
+            self.assertFalse(db.with_name(db.name + "-wal").exists())
+            self.assertFalse(db.with_name(db.name + "-shm").exists())
+            with patch.object(safe, "JOBS_DB", db):
+                self.assertEqual(safe._training_state(), ("SUCCEEDED",))
+            if os.name == "posix" and os.geteuid() == 0:
+                self.assertEqual(db.with_name(db.name + "-wal").stat().st_uid, 10001)
+                self.assertEqual(db.with_name(db.name + "-shm").stat().st_uid, 10001)
+
+    def test_read_only_wal_query_observes_committed_active_state_with_sidecars(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "jobs.sqlite"
+            create_jobs_db(db, ("SUCCEEDED",))
+            writer = sqlite3.connect(db)
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("INSERT INTO jobs(state) VALUES('RUNNING')")
+            writer.commit()
+            self.assertTrue(db.with_name(db.name + "-wal").exists())
+            self.assertTrue(db.with_name(db.name + "-shm").exists())
+            try:
+                with patch.object(safe, "JOBS_DB", db):
+                    self.assertEqual(set(safe._training_state()), {"RUNNING", "SUCCEEDED"})
+            finally:
+                writer.close()
 
     def test_active_training_defers_without_stopping_any_service(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -403,6 +525,15 @@ class HostShutdownPolicyTests(unittest.TestCase):
         self.assertIn("TimeoutStartSec=360", service)
         self.assertNotIn("kill --", source)
         self.assertNotIn("docker rm", source)
+
+    def test_safe_stop_systemd_grants_only_management_mount_for_owner_uid_reader(self):
+        service = (ROOT / "deployment/systemd/inspectra-safe-stop.service").read_text(encoding="utf-8")
+        source = (ROOT / "deployment/systemd/inspectra_safe_stop.py").read_text(encoding="utf-8")
+        self.assertIn("ProtectSystem=strict", service)
+        self.assertIn("ReadWritePaths=/mnt/inspectra/state/management /run/lock", service)
+        self.assertIn('"--reuid=10001", "--regid=10001"', source)
+        self.assertIn("?mode=ro", source)
+        self.assertNotIn("immutable=1", source)
 
 
 if __name__ == "__main__":

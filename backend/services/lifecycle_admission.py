@@ -150,22 +150,38 @@ class LifecycleGate:
 
     def begin_close(self, request_id: str, requested_at: datetime, expires_at: datetime,
                     *, purpose: str = "scheduled_shutdown") -> dict[str, object]:
-        """Atomically stop new admission; duplicate requests are idempotent."""
+        """Atomically close admission; replace only an expired scheduled request."""
         if purpose not in {"scheduled_shutdown", "release_maintenance", "startup_failed"}:
             raise LifecycleGateError("lifecycle purpose is invalid")
+        if (requested_at.tzinfo is None or requested_at.utcoffset() is None
+                or expires_at.tzinfo is None or expires_at.utcoffset() is None):
+            raise LifecycleGateError("lifecycle request timestamps must include a timezone")
+        requested_at_utc = requested_at.astimezone(timezone.utc)
+        expires_at_utc = expires_at.astimezone(timezone.utc)
         fd = self._open_lock(self.admission_path)
         try:
             self._flock(fd, fcntl.LOCK_EX if fcntl is not None else 0)
             current = self._read_state()
             if current["status"] == "CLOSING":
-                return current
+                if current.get("purpose") != "scheduled_shutdown" or purpose != "scheduled_shutdown":
+                    return current
+                try:
+                    current_expiry = datetime.fromisoformat(
+                        str(current["expires_at_utc"]))
+                    if current_expiry.tzinfo is None or current_expiry.utcoffset() is None:
+                        raise ValueError("timezone is missing")
+                    current_expiry = current_expiry.astimezone(timezone.utc)
+                except (TypeError, ValueError) as exc:
+                    raise LifecycleGateError("scheduled shutdown expiry is invalid") from exc
+                if current_expiry > requested_at_utc:
+                    return current
             state: dict[str, object] = {
                 "schema": self.SCHEMA,
                 "status": "CLOSING",
                 "request_id": request_id,
                 "purpose": purpose,
-                "requested_at_utc": requested_at.astimezone(timezone.utc).isoformat(),
-                "expires_at_utc": expires_at.astimezone(timezone.utc).isoformat(),
+                "requested_at_utc": requested_at_utc.isoformat(),
+                "expires_at_utc": expires_at_utc.isoformat(),
             }
             self._write_state(state)
             return state

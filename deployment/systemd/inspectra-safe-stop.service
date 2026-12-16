@@ -14,4 +14,4 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/mnt/inspectra/state/management/lifecycle /run/lock
+ReadWritePaths=/mnt/inspectra/state/management /run/lock

@@ -14,7 +14,7 @@ ROOT = Path("/opt/inspectra/releases/task4-9-training-safe-shutdown")
 ENV_FILE = Path("/etc/inspectra/compose.env")
 ACCESS_FILE = Path("/etc/inspectra/access-readiness.curl")
 APPROVED_PAIRS = Path("/etc/inspectra/approved-release-pairs.json")
-HELPER_SHA256 = "8166650f20ec4c8effd0e7df27e585e5bda10a2328aa85083b2d7edf63db341f"
+HELPER_SHA256 = "4b2820cbfde36b426c634ee345891b8b89c2df514725d1da33653222ecf83d12"
 
 
 def protected_file(path: Path) -> None:

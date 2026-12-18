@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main, develop]
   push:
-    branches: [main, develop, codex/task3-1-cicd, codex/task4-9-training-safe-shutdown, codex/task4-9-safe-stop-corrective]
+    branches: [main, develop, codex/task3-1-cicd, codex/task4-9-training-safe-shutdown, codex/task4-9-safe-stop-corrective, codex/task6-1-6-2-acceptance-corrective]
   workflow_dispatch:
 
 permissions:

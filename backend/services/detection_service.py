@@ -147,10 +147,16 @@ class DetectionService:
                 logger.exception("Inference failed for prediction %s.", prediction_id)
                 raise RuntimeError("Inference failed.") from exc
 
+            image_decision = inference.get("decision", inference.get("label"))
+            is_good = isinstance(image_decision, str) and image_decision.upper() == "GOOD"
             localization_public = None
             localization_map = None
             localization = inference.get("localization")
             if isinstance(localization, dict):
+                # The final image-level decision owns visualization policy. A
+                # GOOD result cannot persist even an accidental or stale map.
+                if is_good:
+                    localization = {**localization, "status": "not_run", "anomaly_map": None}
                 localization_public = self._public_localization(localization)
                 if localization_public["status"] == "success":
                     failure_code = "invalid_map"
@@ -192,7 +198,7 @@ class DetectionService:
                             prediction_id,
                             type(exc).__name__,
                         )
-            elif "heatmap" in inference and "overlay" in inference:
+            elif not is_good and "heatmap" in inference and "overlay" in inference:
                 # Legacy-disabled mode retains the existing Exact-kNN map.
                 self.storage.save_rgb_array(prediction_id, "heatmap", inference["heatmap"])
                 self.storage.save_rgb_array(prediction_id, "overlay", inference["overlay"])
@@ -201,12 +207,12 @@ class DetectionService:
                 "input_url": f"/api/detections/{prediction_id}/input",
                 "heatmap_url": (
                     f"/api/detections/{prediction_id}/heatmap"
-                    if localization_public is None or localization_public["status"] == "success"
+                    if not is_good and (localization_public is None or localization_public["status"] == "success")
                     else None
                 ),
                 "overlay_url": (
                     f"/api/detections/{prediction_id}/overlay"
-                    if localization_public is None or localization_public["status"] == "success"
+                    if not is_good and (localization_public is None or localization_public["status"] == "success")
                     else None
                 ),
             }

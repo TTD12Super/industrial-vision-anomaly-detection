@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { File } from "node:buffer";
 
 test("mobile close button is hidden except in the open mobile sidebar", async () => {
   const css = await readFile(new URL("../src/styles.css", import.meta.url), "utf8");
@@ -126,12 +127,25 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   await new Promise(resolve => setTimeout(resolve, 20));
   const inspectMarkup = node("#page-content").innerHTML;
   assert.doesNotMatch(inspectMarkup, /step-count|01\s*<i>\/\s*03/);
-  assert.match(inspectMarkup, /identifies its category automatically/);
+  assert.match(inspectMarkup, /Choose up to 10 product images/);
   assert.doesNotMatch(inspectMarkup, /id="category-select"/);
-  assert.match(inspectMarkup, /id="file-input"[^>]*aria-label="Choose one product image"/);
-  assert.doesNotMatch(inspectMarkup, /Analyze All|maximum 10 images/);
+  assert.match(inspectMarkup, /id="file-input"[^>]*multiple[^>]*aria-label="Choose up to 10 product images"/);
+  assert.match(inspectMarkup, /Drop up to 10 images here/);
+  assert.match(inspectMarkup, /one at a time/);
   assert.match(inspectMarkup, /id="analyze-button"/);
   assert.match(inspectMarkup, /Decision interpretation/);
+
+  const dropped = [
+    new File(["one"], "one.png", { type: "image/png", lastModified: 1 }),
+    new File(["two"], "two.png", { type: "image/png", lastModified: 2 }),
+  ];
+  await listeners.get("drop")[0]({
+    target: { closest(selector) { return selector === "#dropzone" ? node("#dropzone") : null; } },
+    dataTransfer: { files: dropped }, preventDefault() {},
+  });
+  assert.match(node("#preview-dimensions").textContent, /2 images selected/);
+  assert.match(node("#preview-stage").innerHTML, /one\.png[\s\S]*two\.png/);
+  assert.match(node("#file-feedback").innerHTML, /one\.png[\s\S]*two\.png/);
 
   globalThis.location.hash = "#/history";
   windowListeners.get("hashchange")();
@@ -175,7 +189,7 @@ test("dashboard initializes with readable degraded UI when initial API requests 
   globalThis.location.hash = "#/inspect";
   windowListeners.get("hashchange")();
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.match(node("#page-content").innerHTML, /identifies its category automatically/);
+  assert.match(node("#page-content").innerHTML, /Choose up to 10 product images/);
 
   healthResponse = reply({ status: "ok", service: "Inspectra API", database: "connected", ai: { status: "ready", ready: true, message: "pipeline ready", categories: ["wood", "cable"] } });
   globalThis.location.hash = "#/status";

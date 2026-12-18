@@ -17,7 +17,10 @@ export function renderResultArtifacts(result, { fallbackInputUrl = "" } = {}) {
   const links = result?.result || {};
   const localization = result?.localization;
   const images = [figure(links.input_url, "Input image", "Stored input image")];
-  if (localization?.method === "raw_patchcore") {
+  if (result?.decision === "GOOD") {
+    // Historical GOOD rows may predate the no-map contract. Keep their
+    // original image only without deleting or relabeling stored artifacts.
+  } else if (localization?.method === "raw_patchcore") {
     if (localization.status === "success") {
       images.push(figure(links.heatmap_url, "Raw PatchCore heatmap", "Raw PatchCore anomaly heatmap"));
       images.push(figure(links.overlay_url, "Raw PatchCore overlay", "Original image with Raw PatchCore heatmap overlay"));
@@ -33,6 +36,7 @@ export function renderResultArtifacts(result, { fallbackInputUrl = "" } = {}) {
 }
 
 export function renderLocalizationNote(result) {
+  if (result?.decision === "GOOD") return "";
   const localization = result?.localization;
   if (localization?.method !== "raw_patchcore") {
     if (result?.decision_method === "exact_knn" && (result?.result?.heatmap_url || result?.result?.overlay_url)) {

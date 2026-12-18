@@ -64,6 +64,37 @@ class TestRepository(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.repo.list_detections(page=0)
 
+    def test_category_filter_is_case_insensitive_trimmed_and_exact(self):
+        for pid, category in (("a", "Bottle"), ("b", "bottle"), ("c", "BOTTLE"), ("d", "Bottle Brush")):
+            self.repo.create_detection(_doc(pid, category=category))
+        for term in ("Bottle", "bottle", "BOTTLE", " bottle "):
+            with self.subTest(term=term):
+                rows, total = self.repo.list_detections(category=term)
+                self.assertEqual(total, 3)
+                self.assertEqual({row["prediction_id"] for row in rows}, {"a", "b", "c"})
+        self.assertEqual(self.repo.count_detections(category="missing"), 0)
+
+    def test_category_filter_combines_with_score_range_count_and_pagination(self):
+        for pid, category, score in (
+            ("a", "Bottle", 0.1), ("b", "bottle", 0.8),
+            ("c", "BOTTLE", 0.9), ("d", "Cable", 0.95),
+        ):
+            self.repo.create_detection(_doc(pid, category=category, score=score))
+        first, total = self.repo.list_detections(category=" bottle ", min_score=0.8, page=1, page_size=1, sort_order="asc")
+        self.assertEqual(total, 2)
+        self.assertEqual([row["prediction_id"] for row in first], ["b"])
+        second, second_total = self.repo.list_detections(category="Bottle", min_score=0.8, page=2, page_size=1, sort_order="asc")
+        self.assertEqual(second_total, total)
+        self.assertEqual([row["prediction_id"] for row in second], ["c"])
+        self.assertEqual(self.repo.count_detections(category="Bottle", min_score=0.8), 2)
+
+    def test_custom_category_regex_metacharacters_are_literal(self):
+        self.repo.create_detection(_doc("literal", category="widget.v2+"))
+        self.repo.create_detection(_doc("near", category="widgetXv2+++"))
+        rows, total = self.repo.list_detections(category=" WIDGET.V2+ ")
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["prediction_id"], "literal")
+
     def test_delete(self):
         self.repo.create_detection(_doc("a"))
         self.assertTrue(self.repo.delete_detection("a"))

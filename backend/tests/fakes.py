@@ -9,6 +9,7 @@ repository code without any database server.
 from __future__ import annotations
 
 import itertools
+import re
 from types import SimpleNamespace
 
 try:
@@ -33,6 +34,12 @@ def _matches(document: dict, query: dict) -> bool:
                 if operator == "$lt" and not value < expected:
                     return False
                 if operator == "$eq" and not value == expected:
+                    return False
+                if operator == "$regex":
+                    flags = re.IGNORECASE if condition.get("$options") == "i" else 0
+                    if not isinstance(value, str) or re.search(expected, value, flags) is None:
+                        return False
+                if operator == "$options" and expected not in {"i", ""}:
                     return False
         elif value != condition:
             return False

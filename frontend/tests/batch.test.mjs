@@ -12,6 +12,12 @@ test("accepts one image and keeps it available for the existing single-image pat
   assert.deepEqual(rejected, []);
 });
 
+test("accepts two images as a batch and retains each selected item", () => {
+  const { items, rejected } = addBatchFiles([], [image("one.png"), image("two.png", { lastModified: 2 })], urls);
+  assert.deepEqual(items.map(item => item.file.name), ["one.png", "two.png"]);
+  assert.deepEqual(rejected, []);
+});
+
 test("accepts 10 images, rejects excess explicitly, and rejects unsupported files", () => {
   const first = addBatchFiles([], Array.from({ length: 10 }, (_, i) => image(`${i}.png`)), urls);
   assert.equal(first.items.length, 10);
@@ -26,6 +32,12 @@ test("rejects oversized and empty images using current upload limits", () => {
   assert.equal(result.items.length, 0);
   assert.match(result.rejected[0].reason, /10 MB/);
   assert.match(result.rejected[1].reason, /empty/);
+});
+
+test("uses the backend-configured per-image limit when supplied", () => {
+  const result = addBatchFiles([], [image("within.png", { size: 900_000 }), image("over.png", { size: 1_100_000 })], urls, 1_000_000);
+  assert.deepEqual(result.items.map(item => item.file.name), ["within.png"]);
+  assert.match(result.rejected[0].reason, /1 MB/);
 });
 
 test("rejects duplicates and removes one selected item", () => {
@@ -51,6 +63,48 @@ test("continues after one failed request and records independent results", async
   assert.deepEqual(items.map(item => item.status), ["completed", "failed", "completed"]);
   assert.equal(items[1].error, "mock failure");
   assert.equal(items[0].result.prediction_id, "ok.png");
+});
+
+test("batch inference stays sequential with one request in flight", async () => {
+  const { items } = addBatchFiles([], [image("a.png"), image("b.png"), image("c.png")], urls);
+  let active = 0;
+  let peak = 0;
+  await processBatch(items, async file => {
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 2));
+    active--;
+    return { prediction_id: file.name };
+  }, () => {});
+  assert.equal(peak, 1);
+  assert.deepEqual(items.map(item => item.status), ["completed", "completed", "completed"]);
+});
+
+test("mixed GOOD and DEFECT batch results retain independent outcomes and progress", async () => {
+  const { items } = addBatchFiles([], [image("good.png"), image("defect.png", { lastModified: 2 })], urls);
+  const updates = [];
+  await processBatch(items, async file => ({
+    status: "completed", decision: file.name.startsWith("good") ? "GOOD" : "DEFECT",
+    prediction_id: file.name,
+  }), item => updates.push(`${item.file.name}:${item.status}`));
+  assert.deepEqual(items.map(item => item.result.decision), ["GOOD", "DEFECT"]);
+  assert.deepEqual(items.map(item => item.result.prediction_id), ["good.png", "defect.png"]);
+  assert.deepEqual(updates, ["good.png:processing", "good.png:completed", "defect.png:processing", "defect.png:completed"]);
+});
+
+test("lifecycle admission rejection stops later submissions and marks them not submitted", async () => {
+  const { items } = addBatchFiles([], [image("a.png"), image("b.png"), image("c.png")], urls);
+  const calls = [];
+  const error = Object.assign(new Error("closing"), {
+    status: 503,
+    body: { detail: "Inspectra is closing for its approved maintenance window." },
+  });
+  await processBatch(items, async file => {
+    calls.push(file.name);
+    throw error;
+  }, () => {});
+  assert.deepEqual(calls, ["a.png"]);
+  assert.deepEqual(items.map(item => item.status), ["failed", "not_submitted", "not_submitted"]);
 });
 
 test("marks every image failed if every mocked request fails", async () => {

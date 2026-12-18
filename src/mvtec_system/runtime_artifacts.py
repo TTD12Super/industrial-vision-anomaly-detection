@@ -242,8 +242,11 @@ def _load_frozen_runtime_context(exact: Path, patchcore_root: str | Path | None)
     localization_reason = "optional_localization_not_configured"
     if patchcore_root is not None:
         from scripts.build_patchcore_localization_artifacts import verify_bundle
-        patch = Path(patchcore_root).resolve(strict=True)
         try:
+            # Localization is an optional sidecar: missing paths and all
+            # verification errors degrade localization without invalidating
+            # the already verified Exact-kNN runtime.
+            patch = Path(patchcore_root).resolve(strict=True)
             patch_receipt = verify_bundle(patch, require_complete=True)
             patch_manifest = _manifest(patch)
         except Exception:
@@ -251,8 +254,10 @@ def _load_frozen_runtime_context(exact: Path, patchcore_root: str | Path | None)
         else:
             patch_categories = tuple(patch_manifest.get("categories", ()))
             patch_hash = patch_receipt.get("manifest_sha256")
-            if (patch.name == "mvtec_ad_320_candidate_20261130T092812Z"
-                    and patch_hash == FROZEN_PATCHCORE_SHA256
+            # Authorization is bound to the reviewed manifest digest and
+            # verified contents/profile, never to the outer mount directory
+            # name (which differs in production Compose).
+            if (patch_hash == FROZEN_PATCHCORE_SHA256
                     and patch_categories == categories):
                 patch_ok = True
                 localization_reason = None
@@ -558,16 +563,18 @@ class FrozenUpgrade1AIRuntime:
         self.context = _load_frozen_runtime_context(Path(exact_root).resolve(strict=True), patchcore_root)
         if not self.context.integrity_verified or not self.context.deployment_authorized:
             raise RuntimeArtifactError("named frozen Upgrade 1 profile is not authorized")
-        if service_factory is None:
-            from backend.services.mvtec_pipeline_service import MVTECPipelineService
-            service_factory = MVTECPipelineService
         localizer = None
         if self.context.localization_ready and patchcore_root is not None:
             from backend.services.patchcore_localization_service import PatchCoreLocalizationService
             localizer = PatchCoreLocalizationService(
                 patchcore_root, expected_manifest_sha256=FROZEN_PATCHCORE_SHA256
             )
-        self.service = service_factory(exact_root, localization_service=localizer)
+        service_kwargs = {"localization_service": localizer}
+        if service_factory is None:
+            from backend.services.mvtec_pipeline_service import MVTECPipelineService
+            service_factory = MVTECPipelineService
+            service_kwargs["localization_requested"] = patchcore_root is not None
+        self.service = service_factory(exact_root, **service_kwargs)
         if not self.service.initialize():
             self.service.close()
             raise RuntimeArtifactError("named frozen Upgrade 1 runtime failed initialization")

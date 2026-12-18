@@ -52,6 +52,29 @@ class TestHistoryList(BackendTestCase):
         self.assertEqual(body["total"], 1)
         self.assertEqual(body["items"][0]["category"], "cable")
 
+    def test_category_filter_is_normalized_through_history_api(self):
+        from datetime import datetime, timezone
+
+        client, _, _ = self.make_client()
+        categories = (("a", "Bottle"), ("b", "bottle"), ("c", "BOTTLE"),
+                      ("d", "Bottle Brush"), ("e", "widget.v2+"))
+        for prediction_id, category in categories:
+            self.repo.create_detection({
+                "prediction_id": prediction_id, "category": category,
+                "anomaly_score": 0.4, "decision": "DEFECT" if prediction_id == "b" else "GOOD",
+                "processing_time_ms": 1, "created_at": datetime.now(timezone.utc),
+                "result": {"input_url": "/input"},
+            })
+        for term in ("Bottle", "bottle", "BOTTLE", " bottle "):
+            with self.subTest(term=term):
+                response = client.get("/api/detections", params={"category": term, "min_score": 0.3})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["total"], 3)
+                self.assertEqual({row["prediction_id"] for row in response.json()["items"]}, {"a", "b", "c"})
+        special = client.get("/api/detections", params={"category": " WIDGET.V2+ "})
+        self.assertEqual(special.json()["total"], 1)
+        self.assertEqual(special.json()["items"][0]["prediction_id"], "e")
+
     def test_unmatched_historical_category_filter_returns_empty_page(self):
         client, _, _ = self.make_client()
         response = client.get("/api/detections?category=phone")

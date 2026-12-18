@@ -94,9 +94,11 @@ connect to MongoDB.
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated origins; must include the actual browser origin. |
 | `MAX_UPLOAD_SIZE_MB` | `10` | Backend limit is this value × 1,048,576 bytes. |
 | `INSPECTRA_EXACT_KNN_ARTIFACT_DIR` | `<repo>/artifacts/production/mvtec_ad_candidate_20261126T153603Z` | Canonical Exact-kNN bundle directory. Relative paths use the repository root. `MVTEC_PIPELINE_ARTIFACT_DIR` remains a compatible legacy alias; conflicting values at equal precedence fail. |
-| `INSPECTRA_LOCALIZATION_METHOD` | `disabled` | `disabled` preserves the existing Exact-kNN visualization path; `raw_patchcore` enables optional PatchCore maps for DEFECT results. It never affects image decisions. |
+| `INSPECTRA_LOCALIZATION_METHOD` | `disabled` | Production should explicitly set `raw_patchcore` to enable the approved PatchCore maps for DEFECT results. It never affects image decisions. `disabled` retains legacy DEFECT visualization behavior for compatibility. |
 | `PATCHCORE_LOCALIZATION_ARTIFACT_DIR` | `<repo>/artifacts/production/patchcore_localization` | Raw PatchCore bundle directory. Missing/incompatible bundle degrades localization only; Exact-kNN remains available. |
 | `PREDICTIONS_DIR` | `<repo>/artifacts/predictions` | Local per-prediction files; Raw PatchCore successes retain a float32 score map. |
+
+For the production Compose profile, set `INSPECTRA_LOCALIZATION_METHOD=raw_patchcore` in the protected runtime environment and set `INSPECTRA_PATCHCORE_HOST_PATH` to the verified frozen bundle on EBS. Compose mounts that host directory read-only at `/opt/inspectra/artifacts/raw-patchcore` and sets `PATCHCORE_LOCALIZATION_ARTIFACT_DIR` to that container path. Do not treat the sample value or a mounted directory alone as proof of readiness; the health payload must report `method=raw_patchcore`, `configured=true`, `pair_compatible=true`, and localization ready before production acceptance. A missing or incompatible bundle remains a degraded localization state and must never be relabeled as a successful Raw PatchCore map.
 | `MONGODB_URI` | `mongodb://localhost:27017` | Never put shared/production credentials in committed files. |
 | `MONGODB_DATABASE` | `industrial_anomaly_detection` | Direct backend default. `.env.example` uses `industrial_anomaly_detection_dev`. |
 | `MONGODB_COLLECTION` | `detections` | Detection history collection. |

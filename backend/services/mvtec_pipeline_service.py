@@ -41,12 +41,14 @@ class MVTECPipelineService:
         encoder_factory=None,
         inference_fn=None,
         localization_service=None,
+        localization_requested: bool = False,
     ) -> None:
         self.artifact_dir = Path(artifact_dir)
         self.device = device
         self.encoder_factory = encoder_factory or SharedDINOv2
         self.inference_fn = inference_fn or infer_image
         self.localization_service = localization_service
+        self.localization_requested = localization_requested or localization_service is not None
         self._lock = threading.RLock()
         self._initialized = False
         self._ready = False
@@ -122,8 +124,10 @@ class MVTECPipelineService:
     def localization_status(self) -> dict[str, Any]:
         """Internal readiness view reserved for the Task 1.4 API migration."""
 
-        if self.localization_service is None:
+        if self.localization_service is None and not self.localization_requested:
             return {"enabled": False, "status": "disabled", "ready": False}
+        if self.localization_service is None:
+            return {"enabled": True, "status": "not_ready", "ready": False}
         return {"enabled": True, **self.localization_service.status()}
 
     def close(self) -> None:
@@ -306,9 +310,18 @@ class MVTECPipelineService:
                 result["localization"] = self._localization_record(
                     localization, inference, localization_status
                 )
-            else:
-                # Keep the legacy visualization path byte-for-byte equivalent
-                # when the opt-in Raw PatchCore adapter is disabled.
+            elif self.localization_requested:
+                # Raw PatchCore was configured but could not be initialized or
+                # paired with this Exact-kNN profile. Never emit legacy maps as
+                # a substitute; preserve the Exact-kNN decision as degraded.
+                localization_status = "not_run" if inference["label"] == "GOOD" else "unavailable"
+                result["localization"] = self._localization_record(
+                    None, inference, localization_status
+                )
+            elif inference["label"] == "DEFECT":
+                # Legacy maps are retained only for defect results when the
+                # optional Raw PatchCore adapter is disabled. GOOD results
+                # never generate visualization products.
                 with Image.open(image_path) as source_image:
                     source_image.load()
                     original = source_image.convert("RGB").resize((256, 256), Image.Resampling.LANCZOS)

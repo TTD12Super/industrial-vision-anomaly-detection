@@ -160,10 +160,10 @@ class TestLocalizationPublicContract(BackendTestCase):
                 self.assertFalse((folder / "localization_map.npy").exists())
                 self.assertTrue(self.repo.exists(body["prediction_id"]))
 
-    def test_legacy_mode_keeps_required_visualization_links_and_old_history_reads(self):
+    def test_legacy_mode_keeps_defect_visualization_and_old_history_reads(self):
         legacy = {
             "status": "completed", "category": "bottle", "classification_confidence": 0.91,
-            "decision": "GOOD", "decision_method": "exact_knn", "anomaly_score": 0.1,
+            "decision": "DEFECT", "decision_method": "exact_knn", "anomaly_score": 0.8,
             "threshold": 0.5,
             "heatmap": np.zeros((256, 256, 3), dtype=np.uint8),
             "overlay": np.zeros((256, 256, 3), dtype=np.uint8),
@@ -172,6 +172,7 @@ class TestLocalizationPublicContract(BackendTestCase):
         response = client.post("/api/detect", files={"file": ("legacy.png", make_png_bytes(), "image/png")})
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.json()["localization"])
+        self.assertEqual(response.json()["decision"], "DEFECT")
         self.assertTrue(response.json()["result"]["heatmap_url"])
         old = serialize_detection({
             "prediction_id": "old", "category": "bottle", "anomaly_score": 0.2,
@@ -179,6 +180,25 @@ class TestLocalizationPublicContract(BackendTestCase):
         })
         self.assertIsNone(old["localization"])
         self.assertIsNone(old["decision_method"])
+
+    def test_good_decision_suppresses_unexpected_legacy_and_patchcore_visualizations(self):
+        values = np.zeros((320, 320), dtype=np.float32)
+        inference = completed_result(localized_result("success", values), decision="GOOD")
+        inference["heatmap"] = np.zeros((320, 320, 3), dtype=np.uint8)
+        inference["overlay"] = np.zeros((320, 320, 3), dtype=np.uint8)
+        client, storage, _ = self.make_client(pipeline=FixedPipeline(inference))
+        response = client.post("/api/detect", files={"file": ("good.png", make_png_bytes(), "image/png")})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["decision"], "GOOD")
+        self.assertEqual(body["localization"]["status"], "not_run")
+        self.assertIsNone(body["result"]["heatmap_url"])
+        self.assertIsNone(body["result"]["overlay_url"])
+        folder = storage.prediction_dir(body["prediction_id"])
+        self.assertTrue((folder / "input.png").is_file())
+        self.assertFalse((folder / "heatmap.png").exists())
+        self.assertFalse((folder / "overlay.png").exists())
+        self.assertFalse((folder / "localization_map.npy").exists())
 
     def test_unknown_is_not_persisted_and_reports_localization_not_run(self):
         unknown = {
@@ -289,7 +309,7 @@ class TestPatchCoreVisualization(unittest.TestCase):
 
 
 class TestPipelineLocalizationOrchestration(unittest.TestCase):
-    def _pipeline(self, decision, localizer):
+    def _pipeline(self, decision, localizer, anomaly_map=None, localization_requested=False):
         from PIL import Image
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "sample.png"
@@ -297,11 +317,12 @@ class TestPipelineLocalizationOrchestration(unittest.TestCase):
             inference = {
                 "rejected": False, "category": "bottle", "confidence": 0.95,
                 "label": decision, "anomaly_score": 0.73, "threshold": 0.68,
-                "anomaly_decision_source": "exact_knn", "anomaly_map": np.zeros((2, 2), dtype=np.float32),
+                "anomaly_decision_source": "exact_knn",
+                "anomaly_map": anomaly_map if anomaly_map is not None else np.zeros((2, 2), dtype=np.float32),
             }
             service = MVTECPipelineService(
                 artifact_dir=temporary, inference_fn=lambda *_args, **_kwargs: dict(inference),
-                localization_service=localizer,
+                localization_service=localizer, localization_requested=localization_requested,
             )
             service._initialized = True
             service._ready = True
@@ -321,6 +342,56 @@ class TestPipelineLocalizationOrchestration(unittest.TestCase):
         self.assertEqual(result["localization"]["status"], "not_run")
         self.assertNotIn("heatmap", result)
         self.assertNotIn("overlay", result)
+
+    def test_good_does_not_generate_legacy_visualization_when_localization_disabled(self):
+        result = self._pipeline("GOOD", None)
+        self.assertEqual(result["decision"], "GOOD")
+        self.assertNotIn("heatmap", result)
+        self.assertNotIn("overlay", result)
+
+    def test_disabled_localization_keeps_legacy_map_only_for_defect_compatibility(self):
+        result = self._pipeline("DEFECT", None, np.zeros((256, 256), dtype=np.float32))
+        self.assertEqual(result["decision"], "DEFECT")
+        self.assertIn("heatmap", result)
+        self.assertIn("overlay", result)
+
+    def test_requested_but_unavailable_raw_patchcore_never_falls_back_to_legacy_maps(self):
+        result = self._pipeline("DEFECT", None, np.zeros((2, 2), dtype=np.float32), localization_requested=True)
+        self.assertEqual(result["decision"], "DEFECT")
+        self.assertEqual(result["decision_method"], "exact_knn")
+        self.assertEqual(result["localization"]["method"], "raw_patchcore")
+        self.assertEqual(result["localization"]["status"], "unavailable")
+        self.assertNotIn("heatmap", result)
+        self.assertNotIn("overlay", result)
+
+    def test_frozen_runtime_keeps_raw_localization_requested_when_pair_is_incompatible(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from mvtec_system.runtime_artifacts import FrozenUpgrade1AIRuntime
+
+        context = SimpleNamespace(
+            integrity_verified=True, deployment_authorized=True,
+            localization_ready=False, localization_reason="optional_localization_verification_failed",
+        )
+        captured = {}
+
+        class Service:
+            def initialize(self): return True
+            def status(self): return {"ready": True}
+            def localization_status(self): return {"ready": False}
+            def close(self): pass
+
+        def make_service(_root, *, localization_service=None, localization_requested=False):
+            captured["service"] = localization_service
+            captured["requested"] = localization_requested
+            return Service()
+
+        with tempfile.TemporaryDirectory() as exact_root:
+            with patch("mvtec_system.runtime_artifacts._load_frozen_runtime_context", return_value=context), \
+                    patch("backend.services.mvtec_pipeline_service.MVTECPipelineService", side_effect=make_service):
+                FrozenUpgrade1AIRuntime(exact_root, "configured-patchcore-root")
+        self.assertIsNone(captured["service"])
+        self.assertTrue(captured["requested"])
 
     def test_defect_runs_localizer_once_and_keeps_exact_decision_values(self):
         from backend.services.patchcore_localization_service import LocalizationResult

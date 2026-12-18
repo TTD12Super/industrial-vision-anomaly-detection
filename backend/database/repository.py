@@ -7,6 +7,7 @@ Routes and services must use this class; no MongoDB queries elsewhere.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from typing import Any
 
@@ -132,8 +133,11 @@ class DetectionRepository:
         model_id: str | None = None,
     ) -> dict[str, Any]:
         query: dict[str, Any] = {}
-        if category is not None:
-            query["category"] = category
+        if category is not None and category.strip():
+            # Anchor the case-insensitive match so filters retain exact category
+            # semantics. Escape user text to prevent regex metacharacters from
+            # changing the Mongo query.
+            query["category"] = {"$regex": f"^{re.escape(category.strip())}$", "$options": "i"}
         if dataset_id is not None:
             query["dataset_id"] = dataset_id
         if model_id is not None:

@@ -558,16 +558,18 @@ class FrozenUpgrade1AIRuntime:
         self.context = _load_frozen_runtime_context(Path(exact_root).resolve(strict=True), patchcore_root)
         if not self.context.integrity_verified or not self.context.deployment_authorized:
             raise RuntimeArtifactError("named frozen Upgrade 1 profile is not authorized")
-        if service_factory is None:
-            from backend.services.mvtec_pipeline_service import MVTECPipelineService
-            service_factory = MVTECPipelineService
         localizer = None
         if self.context.localization_ready and patchcore_root is not None:
             from backend.services.patchcore_localization_service import PatchCoreLocalizationService
             localizer = PatchCoreLocalizationService(
                 patchcore_root, expected_manifest_sha256=FROZEN_PATCHCORE_SHA256
             )
-        self.service = service_factory(exact_root, localization_service=localizer)
+        service_kwargs = {"localization_service": localizer}
+        if service_factory is None:
+            from backend.services.mvtec_pipeline_service import MVTECPipelineService
+            service_factory = MVTECPipelineService
+            service_kwargs["localization_requested"] = patchcore_root is not None
+        self.service = service_factory(exact_root, **service_kwargs)
         if not self.service.initialize():
             self.service.close()
             raise RuntimeArtifactError("named frozen Upgrade 1 runtime failed initialization")

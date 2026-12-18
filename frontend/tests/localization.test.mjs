@@ -19,7 +19,18 @@ test("GOOD PatchCore result renders the original and no defect images", () => {
   const markup = renderResultArtifacts(result);
   assert.match(markup, new RegExp(absoluteUrl(input)));
   assert.doesNotMatch(markup, /heatmap|overlay/i);
-  assert.match(renderLocalizationNote(result), /not run/);
+  assert.equal(renderLocalizationNote(result), "");
+});
+
+test("historical GOOD records show only the input even when old maps still exist", () => {
+  const result = {
+    decision: "GOOD", decision_method: "exact_knn",
+    result: { input_url: input, heatmap_url: heatmap, overlay_url: overlay },
+  };
+  const markup = renderResultArtifacts(result);
+  assert.match(markup, new RegExp(absoluteUrl(input)));
+  assert.doesNotMatch(markup, /heatmap|overlay/i);
+  assert.equal(renderLocalizationNote(result), "");
 });
 
 test("DEFECT success displays Raw PatchCore images and separate threshold labels", () => {

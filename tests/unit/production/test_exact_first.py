@@ -34,6 +34,10 @@ from mvtec_system.production.pipeline import (
     ProductionConfig,
     run_production,
 )
+from mvtec_system.runtime_artifacts import (
+    FROZEN_PATCHCORE_SHA256,
+    _load_frozen_runtime_context,
+)
 
 
 def _exact(decision: str) -> dict:
@@ -49,6 +53,91 @@ def _exact(decision: str) -> dict:
 
 
 class ExactFirstTests(TestCase):
+    def _frozen_context_fixture(self, root: Path, patch_directory: str,
+                                *, patch_hash: str = FROZEN_PATCHCORE_SHA256,
+                                patch_categories: tuple[str, ...] | None = None,
+                                verifier_error: Exception | None = None):
+        exact = root / "exact"
+        exact.mkdir()
+        categories = ("bottle", "cable", "capsule")
+        (exact / "artifact_manifest.json").write_text(json.dumps({
+            "category_mapping": {name: index for index, name in enumerate(categories)},
+            "encoder": {"image_size": [256, 256], "embedding_dimension": 4},
+            "dataset": {"identity": "approved-fixture"},
+        }), encoding="utf-8")
+        patch = root / patch_directory
+        patch.mkdir()
+        (patch / "manifest.json").write_text(json.dumps({
+            "categories": list(patch_categories or categories),
+            "preprocessing": {"encoder": "approved"},
+            "category_results": {name: {"coreset_path": f"coresets/{name}.pt"}
+                                 for name in (patch_categories or categories)},
+        }), encoding="utf-8")
+
+        def verify_bundle(path: Path, *, require_complete: bool):
+            self.assertTrue(require_complete)
+            self.assertEqual(path.name, patch_directory)
+            if verifier_error is not None:
+                raise verifier_error
+            return {"manifest_sha256": patch_hash, "verified_files": 52}
+
+        return exact, patch, verify_bundle
+
+    def test_frozen_patchcore_accepts_original_and_production_mount_names(self) -> None:
+        for directory in ("mvtec_ad_320_candidate_20261130T092812Z", "raw-patchcore"):
+            with self.subTest(directory=directory), tempfile.TemporaryDirectory() as temporary:
+                exact, patch_root, verifier = self._frozen_context_fixture(Path(temporary), directory)
+                with patch("scripts.verify_production_artifacts.verify_artifact_dir", return_value={
+                    "manifest_sha256": "3ad11213e92beaef35ab7d384dc2edb9cea4eb18732ce9b9a9255bd907f5218d",
+                    "verified_files": 43,
+                }), patch("scripts.build_patchcore_localization_artifacts.verify_bundle", side_effect=verifier):
+                    context = _load_frozen_runtime_context(exact, patch_root)
+                self.assertTrue(context.localization_ready)
+                self.assertTrue(context.pair_compatible)
+                self.assertEqual(context.localization_schema, "inspectra-raw-patchcore-localization-v1")
+                self.assertEqual(
+                    context.verification_receipt["patchcore"]["manifest_sha256"],
+                    FROZEN_PATCHCORE_SHA256,
+                )
+
+    def test_frozen_patchcore_rejects_wrong_manifest_digest_and_category_order(self) -> None:
+        cases = (
+            ("mvtec_ad_320_candidate_20261130T092812Z", {"patch_hash": "0" * 64}, "digest"),
+            ("raw-patchcore", {"patch_categories": ("cable", "bottle", "capsule")}, "ordering"),
+        )
+        for directory, kwargs, label in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                exact, patch_root, verifier = self._frozen_context_fixture(Path(temporary), directory, **kwargs)
+                with patch("scripts.verify_production_artifacts.verify_artifact_dir", return_value={
+                    "manifest_sha256": "3ad11213e92beaef35ab7d384dc2edb9cea4eb18732ce9b9a9255bd907f5218d",
+                    "verified_files": 43,
+                }), patch("scripts.build_patchcore_localization_artifacts.verify_bundle", side_effect=verifier):
+                    context = _load_frozen_runtime_context(exact, patch_root)
+                self.assertTrue(context.integrity_verified)
+                self.assertFalse(context.localization_ready)
+                self.assertFalse(context.pair_compatible)
+
+    def test_missing_or_corrupt_optional_patchcore_preserves_core_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            exact, patch_root, verifier = self._frozen_context_fixture(Path(temporary), "raw-patchcore")
+            missing = patch_root.parent / "missing-patchcore"
+            with patch("scripts.verify_production_artifacts.verify_artifact_dir", return_value={
+                "manifest_sha256": "3ad11213e92beaef35ab7d384dc2edb9cea4eb18732ce9b9a9255bd907f5218d",
+                "verified_files": 43,
+            }), patch("scripts.build_patchcore_localization_artifacts.verify_bundle", side_effect=verifier):
+                missing_context = _load_frozen_runtime_context(exact, missing)
+            self.assertTrue(missing_context.integrity_verified)
+            self.assertTrue(missing_context.deployment_authorized)
+            self.assertFalse(missing_context.localization_ready)
+
+            with patch("scripts.verify_production_artifacts.verify_artifact_dir", return_value={
+                "manifest_sha256": "3ad11213e92beaef35ab7d384dc2edb9cea4eb18732ce9b9a9255bd907f5218d",
+                "verified_files": 43,
+            }), patch("scripts.build_patchcore_localization_artifacts.verify_bundle", side_effect=RuntimeError("corrupt")):
+                corrupt_context = _load_frozen_runtime_context(exact, patch_root)
+            self.assertTrue(corrupt_context.integrity_verified)
+            self.assertFalse(corrupt_context.localization_ready)
+
     def test_threshold_artifacts_are_scoped_by_refiner(self) -> None:
         artifact_dir = Path("artifacts/production/mvtec_ad")
         baseline = artifact_dir / "thresholds" / "patchcore"

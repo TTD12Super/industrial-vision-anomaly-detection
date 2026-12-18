@@ -242,8 +242,11 @@ def _load_frozen_runtime_context(exact: Path, patchcore_root: str | Path | None)
     localization_reason = "optional_localization_not_configured"
     if patchcore_root is not None:
         from scripts.build_patchcore_localization_artifacts import verify_bundle
-        patch = Path(patchcore_root).resolve(strict=True)
         try:
+            # Localization is an optional sidecar: missing paths and all
+            # verification errors degrade localization without invalidating
+            # the already verified Exact-kNN runtime.
+            patch = Path(patchcore_root).resolve(strict=True)
             patch_receipt = verify_bundle(patch, require_complete=True)
             patch_manifest = _manifest(patch)
         except Exception:
@@ -251,8 +254,10 @@ def _load_frozen_runtime_context(exact: Path, patchcore_root: str | Path | None)
         else:
             patch_categories = tuple(patch_manifest.get("categories", ()))
             patch_hash = patch_receipt.get("manifest_sha256")
-            if (patch.name == "mvtec_ad_320_candidate_20261130T092812Z"
-                    and patch_hash == FROZEN_PATCHCORE_SHA256
+            # Authorization is bound to the reviewed manifest digest and
+            # verified contents/profile, never to the outer mount directory
+            # name (which differs in production Compose).
+            if (patch_hash == FROZEN_PATCHCORE_SHA256
                     and patch_categories == categories):
                 patch_ok = True
                 localization_reason = None

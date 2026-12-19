@@ -133,6 +133,42 @@ def test_labeled_profile_decodes_images_masks_and_reports_separate_eligibility(t
     assert "pixel_localization_metrics" in result.receipt.metric_capabilities
 
 
+@pytest.mark.parametrize("profile", ["train_only_anomaly", "labeled_evaluation"])
+def test_zip_import_full_validation_accepts_actual_jpeg_images_and_publishes_receipt(tmp_path, profile):
+    source = tmp_path / "jpeg-source"
+    for index, color in enumerate(((20, 30, 40), (70, 80, 90))):
+        path = source / "widget" / "train" / "good" / f"normal_{index}.jpg"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (19, 15), color).save(path, format="JPEG")
+    if profile == "labeled_evaluation":
+        for relative, color in (("test/good/normal.jpg", (10, 20, 30)),
+                                ("test/scratch/defect.jpg", (120, 30, 40))):
+            path = source / "widget" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (19, 15), color).save(path, format="JPEG")
+        mask = source / "widget" / "ground_truth" / "scratch" / "defect_mask.png"
+        mask.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("L", (19, 15), 255).save(mask, format="PNG")
+
+    archive = tmp_path / f"{profile}.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as zf:
+        for path in sorted(source.rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(source).as_posix())
+    imported = _import(archive, tmp_path / "managed", kind="zip", profile=profile)
+    result = _validate(tmp_path / "managed", imported, profile=profile)
+    assert result.state == "VALIDATED", result.error or (result.receipt.errors if result.receipt else None)
+    assert result.receipt is not None and result.receipt.completed is True
+    assert result.receipt.training_eligible is True
+    assert result.receipt_path is not None and result.receipt_path.is_file()
+    if profile == "labeled_evaluation":
+        assert result.receipt.evaluation_eligible is True
+    else:
+        assert result.receipt.evaluation_eligible is False
+    current = verify_validation_current(tmp_path / "managed", imported.import_id, result.validation_id)
+    assert current.current is True and current.training_eligible is True
+
+
 def test_full_labeled_validation_remains_current_for_evaluation(tmp_path):
     source = _train(tmp_path / "source", ("odd_part",), samples=2)
     _image(source / "odd_part/test/good/good.png", (10, 20, 30))

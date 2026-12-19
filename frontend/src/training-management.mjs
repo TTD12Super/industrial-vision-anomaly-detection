@@ -50,6 +50,15 @@ export class TrainingSubmissionGate {
     finally { this.pending = false; }
   }
 }
+export class ValidationSubmissionGate {
+  constructor() { this.pending = new Set(); }
+  async submit(importId, action) {
+    if (this.pending.has(importId)) return { submitted: false, pending: true };
+    this.pending.add(importId);
+    try { return { submitted: true, result: await action() }; }
+    finally { this.pending.delete(importId); }
+  }
+}
 export function candidateFromJob(job) {
   if (job?.state !== "SUCCEEDED" || !Array.isArray(job.attempts) || !job.attempts.length) return null;
   const attempt = job.attempts.at(-1), receipt = attempt?.result, candidate = receipt?.candidate;
@@ -63,6 +72,48 @@ export function candidateFromJob(job) {
 }
 export function formatMetric(value, digits = 3) { return Number.isFinite(value) ? value.toFixed(digits) : "Not available"; }
 export function statusLabel(value) { return String(value || "UNKNOWN").replaceAll("_", " ").toLowerCase().replace(/\b\w/g, c => c.toUpperCase()); }
+
+export function importCompletionMessage(result) {
+  const count = result?.file_count ?? result?.manifest?.file_count;
+  const countLabel = Number.isSafeInteger(count) && count >= 0 ? String(count) : "file count unavailable";
+  const importId = typeof result?.import_id === "string" && result.import_id.trim()
+    ? result.import_id : "import ID unavailable";
+  return `Import completed · ${countLabel}${countLabel === "1" ? " file" : " files"} · ${importId}`;
+}
+
+export function validationFeedback(result) {
+  const state = String(result?.state || result?.status || "").toUpperCase();
+  const receiptComplete = result?.completed === true
+    && typeof result?.validation_id === "string" && Boolean(result.validation_id);
+  const details = [];
+  const issues = Array.isArray(result?.errors) ? result.errors : [];
+  for (const issue of issues) {
+    const code = typeof issue?.code === "string" ? issue.code : "";
+    const message = typeof issue?.message === "string" ? issue.message : "";
+    const detail = [code, message].filter(Boolean).join(": ");
+    if (detail) details.push(detail);
+  }
+  const error = result?.error;
+  if (error && typeof error === "object") {
+    const code = typeof error.code === "string" ? error.code : "";
+    const message = typeof error.message === "string" ? error.message : "";
+    const detail = [code, message].filter(Boolean).join(": ");
+    if (detail) details.push(detail);
+  }
+  if (state === "VALIDATED" && receiptComplete) {
+    const trainingEligible = result.training_eligible === true;
+    return {
+      state, trainingEligible,
+      message: `Validation VALIDATED · ${trainingEligible ? "training eligible" : "training not eligible"}${details.length ? ` · ${details.join("; ")}` : ""}`,
+    };
+  }
+  if (state === "INVALID" || state === "FAILED" || state === "STALE") {
+    const reason = details.length ? ` · ${details.join("; ")}` : " · no completed validation receipt was published";
+    return { state, trainingEligible: false, message: `Validation ${state}${reason}` };
+  }
+  if (state === "VALIDATING") return { state, trainingEligible: false, message: "Validation is still in progress. Training remains disabled." };
+  return { state: state || "UNKNOWN", trainingEligible: false, message: "Validation status or completed receipt is unavailable. Training remains disabled." };
+}
 
 async function api(path, { method = "GET", body, form, signal } = {}, credential = adminToken) {
   if (!credential) { const error = new Error("Connect with an administrator credential in Settings to use management controls."); error.status = 401; throw error; }
@@ -87,7 +138,7 @@ async function api(path, { method = "GET", body, form, signal } = {}, credential
 }
 const esc = escapeManagementText;
 const option = (value, label, selected = false) => `<option value="${esc(value)}" ${selected ? "selected" : ""}>${esc(label)}</option>`;
-const stateBadge = value => `<span class="badge ${/SUCCEEDED|completed|verified|ready|active/i.test(value || "") ? "badge-success" : /FAILED|error|rejected|unavailable/i.test(value || "") ? "badge-danger" : /RUNNING|STARTING|queued|pending/i.test(value || "") ? "badge-info" : "badge-neutral"}">${esc(statusLabel(value))}</span>`;
+const stateBadge = value => `<span class="badge ${/VALIDATED|SUCCEEDED|completed|verified|ready|active/i.test(value || "") ? "badge-success" : /INVALID|FAILED|STALE|error|rejected|unavailable/i.test(value || "") ? "badge-danger" : /VALIDATING|RUNNING|STARTING|queued|pending/i.test(value || "") ? "badge-info" : "badge-neutral"}">${esc(statusLabel(value))}</span>`;
 const notice = (id, text = "") => `<div class="management-message" id="${id}" role="status" aria-live="polite">${esc(text)}</div>`;
 const header = (title, description, action = "") => `<header class="page-intro management-page-heading"><div><h1>${esc(title)}</h1><p>${esc(description)}</p></div>${action}</header>`;
 export function adminUiMode({ hostname = globalThis.location?.hostname || "", protocol = globalThis.location?.protocol || "", adminAccessMode, managementEnabled } = {}) {
@@ -132,6 +183,7 @@ export function mountTrainingManagement(container, route = "training") {
   let apiController = null, pollTimer = null, authorizationAttempt = 0, selectedDataset = null, selectedValidation = null, selectedJob = null, currentModels = [], jobRecords = [], datasetDetails = new Map(), validationByImport = new Map();
   const submitGate = new TrainingSubmissionGate();
   const rollbackGate = new RollbackSubmissionGate();
+  const validationGate = new ValidationSubmissionGate();
   container.innerHTML = managementMarkup(route);
   const request = (path, options = {}, credential = adminToken) => api(path, { ...options, signal: apiController?.signal }, credential);
   const alive = () => container.isConnected;
@@ -186,13 +238,29 @@ export function mountTrainingManagement(container, route = "training") {
     if (detail) detail.innerHTML = `<div class="management-card-heading"><div><h2>Dataset details</h2><p>${esc(selectedDataset.profile || "Profile not reported")} · ${Number(selectedDataset.file_count || 0)} files</p></div><button class="button button-secondary" data-management="validate-dataset" data-id="${esc(id)}">Validate now</button></div><dl class="management-detail-grid"><div><dt>Import</dt><dd class="mono">${esc(id)}</dd></div><div><dt>Import status</dt><dd>${esc(statusLabel(selectedDataset.status))}</dd></div><div><dt>Content fingerprint</dt><dd class="mono">${esc(selectedDataset.content_fingerprint || "Not available")}</dd></div><div><dt>Validation records</dt><dd>${(selectedDataset.validations || []).length}</dd></div></dl>${categorySummary}<div class="management-list">${(selectedDataset.validations || []).map(v => `<article class="management-row-card"><div class="management-row-main"><b>${esc(v.profile || "Validation")}</b><span>Training ${v.training_eligible ? "eligible" : "not eligible"} · Evaluation ${v.evaluation_eligible ? "eligible" : "not eligible"}</span><small class="mono">${esc(v.validation_id)}</small></div>${stateBadge(v.status)}</article>`).join("") || `<div class="management-empty">No validation receipt recorded. Run validation before training or evaluation.</div>`}</div>${notice("dataset-validation-result")}`;
   }
   async function validate(id, profile) {
+    if (validationGate.pending.has(id)) {
+      return { state: "VALIDATING", training_eligible: false, completed: false };
+    }
+    const trainingSubmit = container.querySelector("#training-submit");
+    if (trainingSubmit) trainingSubmit.disabled = true;
     write(container, "#training-eligibility", `<div class="loading-block">Validating selected dataset…</div>`);
-    const result = await request(`/datasets/${encodeURIComponent(id)}/validate?profile=${encodeURIComponent(profile || "train_only_anomaly")}`, { method: "POST" });
-    selectedValidation = result; validationByImport.set(id, result);
-    const trainingEligible = result.training_eligible === true;
-    write(container, "#training-eligibility", `<div class="eligibility-summary"><div>${stateBadge(result.state || result.status || "validated")}<b>${trainingEligible ? "Training eligible" : "Training not eligible"}</b><span>Evaluation ${result.evaluation_eligible === true ? "eligible" : "not eligible"}</span></div><small>${esc(result.validation_id || "No validation receipt")}${result.errors?.length ? ` · ${esc(result.errors.map(x => x.message || x.code || x).join("; "))}` : ""}</small></div>`);
-    const submit = container.querySelector("#training-submit"); if (submit) submit.disabled = !trainingEligible || !result.validation_id;
-    return result;
+    try {
+      const operation = await validationGate.submit(id, () => request(`/datasets/${encodeURIComponent(id)}/validate?profile=${encodeURIComponent(profile || "train_only_anomaly")}`, { method: "POST" }));
+      if (!operation.submitted) return { state: "VALIDATING", training_eligible: false, completed: false };
+      const result = operation.result;
+      selectedValidation = result; validationByImport.set(id, result);
+      const feedback = validationFeedback(result);
+      const trainingEligible = feedback.trainingEligible;
+      const receiptId = result?.completed === true && result?.validation_id ? result.validation_id : "No completed validation receipt";
+      write(container, "#training-eligibility", `<div class="eligibility-summary"><div>${stateBadge(feedback.state)}<b>${trainingEligible ? "Training eligible" : "Training not eligible"}</b><span>Evaluation ${result.evaluation_eligible === true ? "eligible" : "not eligible"}</span></div><small>${esc(feedback.message)} · ${esc(receiptId)}</small></div>`);
+      const submit = container.querySelector("#training-submit"); if (submit) submit.disabled = !trainingEligible;
+      return result;
+    } catch (error) {
+      selectedValidation = null;
+      const submit = container.querySelector("#training-submit"); if (submit) submit.disabled = true;
+      write(container, "#training-eligibility", `<div class="eligibility-summary">${stateBadge("FAILED")}<b>Validation FAILED</b><small>${esc(error.code || "VALIDATION_REQUEST_FAILED")}: ${esc(error.message || "Validation request failed. Training remains disabled.")}</small></div>`);
+      throw error;
+    }
   }
   function renderJobs(items) {
     const list = container.querySelector("#management-jobs"); if (!list) return;
@@ -279,7 +347,7 @@ export function mountTrainingManagement(container, route = "training") {
       if (action === "refresh-status") await loadSettingsStatus();
       if (action === "datasets-refresh") await loadDatasets();
       if (action === "dataset-select") await selectDataset(button.dataset.id);
-      if (action === "validate-dataset") { const detail = datasetDetails.get(button.dataset.id) || await request(`/datasets/${encodeURIComponent(button.dataset.id)}`); await validate(button.dataset.id, detail.profile); const result = validationByImport.get(button.dataset.id); txt(container.querySelector("#dataset-validation-result"), result?.training_eligible ? "Training eligible." : "Validation completed; review eligibility and any reported issues."); await selectDataset(button.dataset.id); }
+      if (action === "validate-dataset") { const detail = datasetDetails.get(button.dataset.id) || await request(`/datasets/${encodeURIComponent(button.dataset.id)}`); const result = await validate(button.dataset.id, detail.profile); const feedback = validationFeedback(result); txt(container.querySelector("#dataset-validation-result"), feedback.message); await selectDataset(button.dataset.id); }
       if (action === "validate-training") { const id = container.querySelector("#training-dataset")?.value; if (!id) throw new Error("Select a dataset first."); const detail = datasetDetails.get(id) || await request(`/datasets/${encodeURIComponent(id)}`); await validate(id, detail.profile); }
       if (action === "submit-training") {
         if (!selectedDataset || !selectedValidation?.validation_id || selectedValidation.training_eligible !== true) throw new Error("Select and validate a training-eligible dataset first.");
@@ -340,7 +408,7 @@ export function mountTrainingManagement(container, route = "training") {
         const form = event.target, file = form.elements.archive.files?.[0]; if (!file) throw new Error("Choose one ZIP dataset archive.");
         const body = new FormData(); body.append("source_type", "zip"); body.append("profile", form.elements.profile.value); body.append("files", file, file.name); if (form.elements.display_name.value) body.append("display_name", form.elements.display_name.value);
         txt(container.querySelector("#management-import-result"), "Uploading and importing dataset…");
-        const result = await request("/datasets/import", { method: "POST", form: body }); txt(container.querySelector("#management-import-result"), `Import completed · ${result.file_count ?? "file count not reported"} files · ${result.import_id || result.id}`); await loadDatasets();
+        const result = await request("/datasets/import", { method: "POST", form: body }); txt(container.querySelector("#management-import-result"), importCompletionMessage(result)); await loadDatasets();
       }
       if (event.target.id === "candidate-registration") {
         const values = formValues(event.target); const result = await request("/models/versions", { method: "POST", body: values }); txt(container.querySelector("#selected-job-message"), `Registered ${result.model_id}:${result.version_id}. Activation remains a separate authorized action.`); location.hash = "#/models";

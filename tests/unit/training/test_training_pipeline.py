@@ -109,6 +109,26 @@ class TrainingPipelineTests(unittest.TestCase):
                 self.assertIsNotNone(result.routing_calibration)
                 self.assertFalse(result.provenance()["deployment_ready"])
 
+    def test_binary_training_accepts_full_validated_jpeg_image_fixtures(self) -> None:
+        root = self.root / "binary_jpeg"
+        colors = ((20, 30, 40), (50, 60, 70))
+        for category_index, category in enumerate(("part_a", "part_b")):
+            for image_index, color in enumerate(colors):
+                path = root / category / "train" / "good" / f"normal_{image_index}.jpg"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (19, 15), tuple((value + category_index * 20) % 255 for value in color)).save(path, format="JPEG")
+        validation = validate_dataset(root, profile="train_only_anomaly", validation_level="full")
+        self.assertTrue(validation.valid, [issue.to_dict() for issue in validation.errors])
+        self.assertTrue(validation.training_eligible)
+        self.assertEqual(validation.spec.current_production_classifier_eligible, False)
+        config = TrainingConfig(prepare_exact_knn=False)
+        first = prepare_training(validation.spec, config, encoder=FakeFrozenEncoder(config.encoder_config))
+        second = prepare_training(validation.spec, config, encoder=FakeFrozenEncoder(config.encoder_config))
+        self.assertEqual(first.training_spec.classifier_mode, "binary_logistic_regression")
+        self.assertEqual(first.split_records, second.split_records)
+        self.assertEqual(first.classifier["class_count"], 2)
+        self.assertFalse(first.provenance()["deployment_ready"])
+
     def test_training_outputs_are_separate_from_test_and_patchcore_packaging(self) -> None:
         result = prepare_training(self.dataset(2), TrainingConfig(prepare_exact_knn=False), encoder=FakeFrozenEncoder(DINOv2Config()))
         self.assertEqual(result.evaluation_inventory["test_images_used"], False)

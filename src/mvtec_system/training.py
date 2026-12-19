@@ -297,7 +297,7 @@ def _validate_training_image(path: Path, relative_path: str) -> None:
         raise ValueError(f"Unsupported training image extension: {relative_path}.")
     try:
         with Image.open(path) as image:
-            if image.n_frames != 1:
+            if getattr(image, "n_frames", 1) != 1:
                 raise ValueError("Multi-frame training images are not supported.")
             image.load()
             if image.format not in _FORMAT_BY_EXTENSION[path.suffix.lower()]:
@@ -432,7 +432,11 @@ def prepare_training(
                 raise FileNotFoundError("Preprocessing did not produce a training image.")
             if source.stat().st_size != record.size_bytes or _sha256_file(source) != record.sha256:
                 raise ValueError(f"Training input changed during preprocessing: {record.relative_path}.")
-            rows.append({"image_path": record.relative_path, "category": record.category, "split": record.split})
+            rows.append({
+                "image_path": destination.relative_to(processed_root).as_posix(),
+                "category": record.category,
+                "split": record.split,
+            })
         rows.sort(key=lambda row: (spec.category_to_index[row["category"]], row["image_path"]))
         _write_split_manifest(workspace, tuple(split_records))
 

@@ -1,6 +1,54 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activationRequest, adminUiMode, candidateFromJob, escapeManagementText, evaluationReceiptPath, managementMarkup, mountTrainingManagement, registryDetailPaths, rollbackRequest, RollbackSubmissionGate, TrainingSubmissionGate } from "../src/training-management.mjs";
+import { activationRequest, adminUiMode, candidateFromJob, escapeManagementText, evaluationReceiptPath, importCompletionMessage, managementMarkup, mountTrainingManagement, registryDetailPaths, rollbackRequest, RollbackSubmissionGate, TrainingSubmissionGate, ValidationSubmissionGate, validationFeedback } from "../src/training-management.mjs";
+
+test("import completion uses authoritative nested file count and import ID", () => {
+  assert.equal(importCompletionMessage({ import_id: "a".repeat(32), manifest: { file_count: 70 } }),
+    `Import completed · 70 files · ${"a".repeat(32)}`);
+  assert.equal(importCompletionMessage({ import_id: "b".repeat(32), manifest: { file_count: 1 } }),
+    `Import completed · 1 file · ${"b".repeat(32)}`);
+  assert.equal(importCompletionMessage({ manifest: { file_count: "70" } }),
+    "Import completed · file count unavailable files · import ID unavailable");
+});
+
+test("validation feedback separates successful receipts from invalid, failed, stale, and pending states", () => {
+  const validated = validationFeedback({ state: "VALIDATED", status: "VALIDATED", completed: true,
+    validation_id: "v1", training_eligible: true });
+  assert.equal(validated.trainingEligible, true);
+  assert.match(validated.message, /VALIDATED.*training eligible/);
+
+  for (const [state, field] of [
+    ["INVALID", { errors: [{ code: "CORRUPT_IMAGE", message: "Image could not be decoded." }] }],
+    ["FAILED", { error: { code: "VALIDATION_EXECUTION_FAILED", message: "Validation execution failed (AttributeError)." } }],
+    ["STALE", { error: { code: "IMPORT_CONTENT_STALE", message: "Imported content changed." } }],
+  ]) {
+    const feedback = validationFeedback({ state, ...field });
+    assert.equal(feedback.trainingEligible, false);
+    assert.match(feedback.message, new RegExp(`Validation ${state}`));
+    assert.match(feedback.message, /[A-Z_]+:/);
+  }
+
+  const noReceipt = validationFeedback({ state: "VALIDATED", training_eligible: true, validation_id: "v2" });
+  assert.equal(noReceipt.trainingEligible, false);
+  assert.match(noReceipt.message, /completed receipt is unavailable/);
+  assert.equal(validationFeedback({ state: "VALIDATING" }).trainingEligible, false);
+});
+
+test("validation gate allows only one full validation request per import at a time", async () => {
+  const gate = new ValidationSubmissionGate();
+  let release, calls = 0;
+  const first = gate.submit("import-a", async () => {
+    calls++;
+    await new Promise(resolve => { release = resolve; });
+    return { state: "VALIDATED" };
+  });
+  const duplicate = await gate.submit("import-a", async () => { calls++; });
+  assert.deepEqual(duplicate, { submitted: false, pending: true });
+  assert.equal(calls, 1);
+  release();
+  assert.deepEqual(await first, { submitted: true, result: { state: "VALIDATED" } });
+  assert.equal(gate.pending.has("import-a"), false);
+});
 
 test("management routes separate dataset, training, model, and settings workflows", () => {
   assert.match(managementMarkup("datasets"), /management-import/);

@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from fastapi import FastAPI
 
 from backend.api import training_management
@@ -155,3 +156,60 @@ def test_validation_endpoint_returns_structured_failure_without_receipt(monkeypa
     assert response.status_code == 200
     assert response.json() == {"state": "INVALID", "import_id": "a" * 32,
                                "validation_id": None, "error": error}
+
+
+def test_import_endpoint_preserves_authoritative_manifest_count_display_name_and_import_id(monkeypatch, tmp_path):
+    token = "s" * 40
+    monkeypatch.setattr(training_management, "get_settings", lambda: Settings(training_admin_token=token))
+    import mvtec_system.data.dataset_import as import_module
+    from mvtec_system.data.dataset_import import DatasetImportLimits
+
+    seen = {}
+    payload = {
+        "status": "completed", "import_id": "a" * 32,
+        "manifest": {"file_count": 70, "display_name": "VisA two-category subset"},
+    }
+    def perform_import(request):
+        seen["display_name"] = request.display_name
+        return SimpleNamespace(to_dict=lambda: payload)
+    monkeypatch.setattr(import_module, "import_dataset", perform_import)
+    app = _app()
+    app.state.training_management = TrainingManagementServices(
+        managed_root=tmp_path / "managed", upload_staging_root=tmp_path / "staging",
+        import_limits=DatasetImportLimits(), validation_config=SimpleNamespace(limits=object()),
+        training_jobs=SimpleNamespace(namespace="isolated"), progress=None, registry=None,
+    )
+    response = _request(app, "POST", "/api/v3/datasets/import",
+                        headers={"Authorization": f"Bearer {token}"},
+                        data={"source_type": "zip", "profile": "train_only_anomaly",
+                              "display_name": "  VisA two-category subset  "},
+                        files={"files": ("synthetic.zip", b"fixture", "application/zip")})
+    assert response.status_code == 200, response.text
+    assert response.json() == payload
+    assert response.json()["manifest"]["file_count"] == 70
+    assert response.json()["import_id"] == "a" * 32
+    assert seen["display_name"] == "  VisA two-category subset  "
+
+
+@pytest.mark.parametrize("state", ["FAILED", "STALE"])
+def test_validation_endpoint_returns_domain_state_without_receipt_for_failed_attempts(monkeypatch, tmp_path, state):
+    token = "s" * 40
+    monkeypatch.setattr(training_management, "get_settings", lambda: Settings(training_admin_token=token))
+    import mvtec_system.data.managed_validation as validation_module
+    error = {"code": f"{state}_VALIDATION", "message": "Validation could not establish a current receipt."}
+    monkeypatch.setattr(validation_module, "validate_managed_dataset",
+                        lambda request, *, config: SimpleNamespace(
+                            state=state, import_id="a" * 32, validation_id="b" * 32,
+                            receipt=None, error=error))
+    app = _app()
+    app.state.training_management = TrainingManagementServices(
+        tmp_path, tmp_path / "staging", None, SimpleNamespace(limits=object()),
+        SimpleNamespace(namespace="isolated"), None, None,
+    )
+    response = _request(app, "POST", f"/api/v3/datasets/{'a' * 32}/validate",
+                        headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    assert response.json() == {"state": state, "import_id": "a" * 32,
+                               "validation_id": "b" * 32, "error": error}
+    assert "traceback" not in response.text.lower()
+    assert "tmp_path" not in response.text

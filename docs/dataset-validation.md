@@ -20,7 +20,7 @@ Input symlinks, junctions and reparse points are rejected rather than followed. 
 
 ## Eligibility boundaries
 
-Structural validity, normal-sample split eligibility, evaluation eligibility, current classifier capability, artifact readiness and application deployment readiness are separate outcomes. A category with one normal image is structurally valid but cannot produce both sides of Inspectra's existing deterministic train/validation split. One- and two-category mappings remain structurally valid; the current production classifier capability guard continues to reject them pending Task 2.4. Passing this validator does not imply generalized training or deployment support.
+Structural validity, normal-sample split eligibility, evaluation eligibility, current frozen-production classifier policy, artifact readiness and application deployment readiness are separate outcomes. A category with one normal image is structurally valid but cannot produce both sides of Inspectra's existing deterministic train/validation split. One- and two-category mappings remain structurally valid. Training preparation supports binary Logistic Regression for two categories; DatasetSpec still reports the default frozen production policy as classifier-ineligible below three categories. This policy flag does not block training preparation, and passing validation does not authorize deployment. Candidate publication remains deployment-ineligible; later activation requires verified paired artifacts, required evaluation evidence, and exact-version authorization.
 
 The existing frozen MVTec workflow and its split algorithm remain unchanged. Generic validation does not embed the frozen MVTec category count or sample counts.
 

@@ -13,6 +13,7 @@ tests=(
   backend/tests/test_task14_localization_api.py
   backend/tests/test_task27_runtime_api.py
   backend/tests/test_training_management_composition.py
+  backend/tests/test_training_management_api.py
   backend/tests/test_lifecycle_admission_coordination.py
   backend/tests/test_lifecycle_admission_posix.py
   deployment/systemd/tests/test_training_safe_shutdown.py
@@ -20,7 +21,10 @@ tests=(
   tests/unit/test_portable_fs.py
   tests/unit/test_manifest_runtime.py
   tests/unit/data/test_dataset_import.py
+  tests/unit/data/test_dataset_spec.py
   tests/unit/data/test_managed_validation.py
+  tests/unit/training/test_training_pipeline.py
+  tests/unit/training/test_training_orchestrator.py
   tests/unit/training/test_model_registry.py
   tests/unit/training/test_model_activation.py
   tests/unit/training/test_restart_safety.py

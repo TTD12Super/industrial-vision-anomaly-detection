@@ -297,7 +297,7 @@ def _validate_training_image(path: Path, relative_path: str) -> None:
         raise ValueError(f"Unsupported training image extension: {relative_path}.")
     try:
         with Image.open(path) as image:
-            if image.n_frames != 1:
+            if getattr(image, "n_frames", 1) != 1:
                 raise ValueError("Multi-frame training images are not supported.")
             image.load()
             if image.format not in _FORMAT_BY_EXTENSION[path.suffix.lower()]:
@@ -425,14 +425,35 @@ def prepare_training(
         processed_root.mkdir()
         raw_root = dataset.canonical_root.resolve(strict=True)
         rows: list[dict[str, str]] = []
+        processed_paths: set[str] = set()
         for record in split_records:
             source = raw_root.joinpath(*PurePosixPath(record.relative_path).parts)
-            destination = preprocess_image(source, raw_root, processed_root, spec.encoder_config.image_size)
+            processed_relative = PurePosixPath(record.relative_path).with_suffix(".png")
+            collision_key = processed_relative.as_posix().casefold()
+            if collision_key in processed_paths:
+                salt = 0
+                while True:
+                    material = record.relative_path if salt == 0 else f"{record.relative_path}\0{salt}"
+                    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
+                    processed_relative = processed_relative.with_name(f"{processed_relative.stem}.{digest[:8]}.png")
+                    collision_key = processed_relative.as_posix().casefold()
+                    if collision_key not in processed_paths:
+                        break
+                    salt += 1
+            processed_paths.add(collision_key)
+            destination = preprocess_image(
+                source, raw_root, processed_root, spec.encoder_config.image_size,
+                destination_path=processed_root.joinpath(*processed_relative.parts),
+            )
             if not destination.is_file():
                 raise FileNotFoundError("Preprocessing did not produce a training image.")
             if source.stat().st_size != record.size_bytes or _sha256_file(source) != record.sha256:
                 raise ValueError(f"Training input changed during preprocessing: {record.relative_path}.")
-            rows.append({"image_path": record.relative_path, "category": record.category, "split": record.split})
+            rows.append({
+                "image_path": destination.relative_to(processed_root).as_posix(),
+                "category": record.category,
+                "split": record.split,
+            })
         rows.sort(key=lambda row: (spec.category_to_index[row["category"]], row["image_path"]))
         _write_split_manifest(workspace, tuple(split_records))
 

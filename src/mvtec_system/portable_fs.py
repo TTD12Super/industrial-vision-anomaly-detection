@@ -49,7 +49,11 @@ def atomic_write_noreplace(path: str | Path, data: bytes) -> None:
     """Publish bytes using a same-directory durable temporary file."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.parent / f".{target.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
+    # Keep the temporary leaf independent of the destination basename. Managed
+    # receipt paths can already be deep on Windows; copying a long target name
+    # into the sibling temp name can exceed the platform path limit before the
+    # atomic no-replace rename is attempted.
+    temporary = target.parent / f".{os.urandom(12).hex()}.tmp"
     try:
         with temporary.open("xb") as stream:
             stream.write(data)

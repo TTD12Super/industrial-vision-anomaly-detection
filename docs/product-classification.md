@@ -14,13 +14,16 @@ maps to class indices 0–14 in `classifier/class_mapping.json`.
 This describes the published frozen candidate, not a general category-count
 limit in the production runner. The runner validates a non-empty, safe category
 mapping with unique contiguous indexes and derives per-category requirements
-from that mapping. The current Logistic Regression production contract supports
-three or more categories; one-category routing and binary-classifier inference
-remain explicitly unsupported until Task 2.4. Removing the runner's fixed-15
-guards does not by itself make custom datasets or artifacts supported. Dataset
-profile discovery is available through the read-only validator described in
-[`dataset-validation.md`](dataset-validation.md). Generic artifact construction,
-runtime loading, and API/UI category handling remain later Upgrade 2 tasks.
+from that mapping. The frozen default production profile remains the published
+15-category candidate, and its existing classifier policy requires at least
+three categories. The separate managed-training path supports binary Logistic
+Regression for two categories and can build and verify Exact-kNN/Raw PatchCore
+candidate pairs. That path does not make a candidate deployable: registration
+does not authorize activation, and activation still requires verified paired
+artifacts, required evaluation evidence, and an exact model/version/hash
+allowlist. Dataset profile discovery and the distinction between classifier
+capability and deployment eligibility are described in
+[`dataset-validation.md`](dataset-validation.md).
 
 ## Dataset and split
 

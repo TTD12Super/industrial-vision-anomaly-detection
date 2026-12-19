@@ -629,7 +629,10 @@ def _decode_full(
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(path) as image:
-                if image.n_frames != 1:
+                # Pillow's JPEG decoder may not expose n_frames for ordinary
+                # single-frame images. Missing metadata means one frame; when
+                # the decoder reports a count, multi-frame inputs still fail.
+                if getattr(image, "n_frames", 1) != 1:
                     raise ValueError("Multi-frame images are not supported by this dataset profile.")
                 size = image.size
                 if len(size) != 2 or min(size) < 1:
@@ -1062,7 +1065,12 @@ def validate_dataset(
     )
     current_classifier_eligible = len(ordered_categories) >= 3
     if ordered_categories and not current_classifier_eligible:
-        _new_issue(issues, "CLASSIFIER_MODE_NOT_SUPPORTED", "warning", "Dataset discovery is valid, but current production classifier capability for one/two categories is deferred to Task 2.4.")
+        _new_issue(
+            issues,
+            "CLASSIFIER_MODE_NOT_SUPPORTED",
+            "warning",
+            "The default frozen production classifier policy requires at least three categories. Binary candidate training is supported, but candidate deployment requires separate artifact, evaluation, and exact-version authorization checks.",
+        )
 
     valid = not any(issue.severity == "error" for issue in issues)
     spec = None

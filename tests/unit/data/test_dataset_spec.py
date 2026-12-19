@@ -114,6 +114,28 @@ class DatasetSpecTests(unittest.TestCase):
         result = validate_dataset(root, profile="train_only_anomaly", validation_level="full")
         self.assertIn("CORRUPT_IMAGE", {issue.code for issue in result.errors})
 
+    def test_full_validation_accepts_real_single_frame_jpeg_files(self) -> None:
+        root = self.base / "jpeg_full_validation"
+        leaf = root / "widget" / "train" / "good"
+        leaf.mkdir(parents=True)
+        for index, color in enumerate(((20, 30, 40), (80, 90, 100))):
+            Image.new("RGB", (17, 13), color).save(leaf / f"normal_{index}.jpg", format="JPEG")
+        result = validate_dataset(root, profile="train_only_anomaly", validation_level="full")
+        self.assertTrue(result.valid, [issue.to_dict() for issue in result.errors])
+        self.assertTrue(result.training_eligible)
+        self.assertEqual(result.category_counts["widget"]["train_good"], 2)
+
+    def test_full_validation_still_rejects_multiframe_tiff(self) -> None:
+        root = self.base / "multiframe_tiff"
+        leaf = root / "widget" / "train" / "good"
+        leaf.mkdir(parents=True)
+        Image.new("RGB", (8, 6), (1, 2, 3)).save(
+            leaf / "normal.tiff", save_all=True,
+            append_images=[Image.new("RGB", (8, 6), (4, 5, 6))],
+        )
+        result = validate_dataset(root, profile="train_only_anomaly", validation_level="full")
+        self.assertIn("CORRUPT_IMAGE", {issue.code for issue in result.errors})
+
     def test_unsupported_image_extension_is_rejected(self) -> None:
         root = self.base / "unsupported"
         leaf = root / "thing" / "train" / "good"

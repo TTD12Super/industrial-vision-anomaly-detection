@@ -109,6 +109,45 @@ class TrainingPipelineTests(unittest.TestCase):
                 self.assertIsNotNone(result.routing_calibration)
                 self.assertFalse(result.provenance()["deployment_ready"])
 
+    def test_binary_training_accepts_full_validated_jpeg_image_fixtures(self) -> None:
+        root = self.root / "binary_jpeg"
+        colors = ((20, 30, 40), (50, 60, 70))
+        for category_index, category in enumerate(("part_a", "part_b")):
+            for image_index, color in enumerate(colors):
+                path = root / category / "train" / "good" / f"normal_{image_index}.jpg"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (19, 15), tuple((value + category_index * 20) % 255 for value in color)).save(path, format="JPEG")
+        validation = validate_dataset(root, profile="train_only_anomaly", validation_level="full")
+        self.assertTrue(validation.valid, [issue.to_dict() for issue in validation.errors])
+        self.assertTrue(validation.training_eligible)
+        self.assertEqual(validation.spec.current_production_classifier_eligible, False)
+        config = TrainingConfig(prepare_exact_knn=False)
+        first = prepare_training(validation.spec, config, encoder=FakeFrozenEncoder(config.encoder_config))
+        second = prepare_training(validation.spec, config, encoder=FakeFrozenEncoder(config.encoder_config))
+        self.assertEqual(first.training_spec.classifier_mode, "binary_logistic_regression")
+        self.assertEqual(first.split_records, second.split_records)
+        self.assertEqual(first.classifier["class_count"], 2)
+        self.assertFalse(first.provenance()["deployment_ready"])
+
+    def test_processed_training_paths_do_not_collide_for_same_stem_extensions(self) -> None:
+        root = self.root / "same_stem_extensions"
+        for category_index, category in enumerate(("part_a", "part_b")):
+            leaf = root / category / "train" / "good"
+            leaf.mkdir(parents=True)
+            Image.new("RGB", (15, 13), (20 + category_index, 30, 40)).save(leaf / "example.jpg", format="JPEG")
+            Image.new("RGB", (15, 13), (70 + category_index, 80, 90)).save(leaf / "example.png", format="PNG")
+        validation = validate_dataset(root, profile="train_only_anomaly", validation_level="full")
+        self.assertTrue(validation.valid, [issue.to_dict() for issue in validation.errors])
+        output = self.root / "same_stem_output"
+        config = TrainingConfig(prepare_exact_knn=False, output_dir=output)
+        result = prepare_training(validation.spec, config, encoder=FakeFrozenEncoder(config.encoder_config))
+        processed_root = output / "processed_train_validation"
+        processed = sorted(processed_root.rglob("*.png"))
+        relative_paths = [path.relative_to(processed_root).as_posix() for path in processed]
+        self.assertEqual(len(processed), 4)
+        self.assertEqual(len(set(path.casefold() for path in relative_paths)), 4)
+        self.assertEqual(result.training_spec.classifier_mode, "binary_logistic_regression")
+
     def test_training_outputs_are_separate_from_test_and_patchcore_packaging(self) -> None:
         result = prepare_training(self.dataset(2), TrainingConfig(prepare_exact_knn=False), encoder=FakeFrozenEncoder(DINOv2Config()))
         self.assertEqual(result.evaluation_inventory["test_images_used"], False)

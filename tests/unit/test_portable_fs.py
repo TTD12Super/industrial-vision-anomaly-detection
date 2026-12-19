@@ -13,6 +13,7 @@ import time
 import pytest
 
 from mvtec_system.portable_fs import atomic_rename_noreplace
+from mvtec_system.portable_fs import atomic_write_noreplace
 import mvtec_system.portable_fs as portable_fs
 
 
@@ -29,6 +30,25 @@ def test_atomic_rename_noreplace_preserves_existing_target(tmp_path: Path) -> No
 
     assert (target / "payload").read_text(encoding="utf-8") == "owner"
     assert (stage / "payload").read_text(encoding="utf-8") == "new"
+
+
+def test_atomic_write_uses_bounded_sibling_temp_name_for_long_receipt_target(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / ("validation-" + "a" * 48 + ".json")
+    observed = {}
+    original = portable_fs.atomic_rename_noreplace
+
+    def record_source(source, destination):
+        observed["source"] = Path(source)
+        observed["destination"] = Path(destination)
+        return original(source, destination)
+
+    monkeypatch.setattr(portable_fs, "atomic_rename_noreplace", record_source)
+    atomic_write_noreplace(target, b'{"completed":true}\n')
+
+    assert observed["source"].parent == target.parent
+    assert observed["destination"] == target
+    assert len(observed["source"].name) <= 40
+    assert target.read_bytes() == b'{"completed":true}\n'
 
 
 def test_concurrent_atomic_publication_has_one_complete_winner(tmp_path: Path) -> None:

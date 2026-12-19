@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activationRequest, adminUiMode, candidateFromJob, escapeManagementText, evaluationReceiptPath, importCompletionMessage, managementMarkup, mountTrainingManagement, registryDetailPaths, rollbackRequest, RollbackSubmissionGate, TrainingSubmissionGate, ValidationSubmissionGate, validationFeedback } from "../src/training-management.mjs";
+import { activationRequest, adminUiMode, candidateFromJob, clearAdminCredential, escapeManagementText, evaluationReceiptPath, importCompletionMessage, managementMarkup, mountTrainingManagement, registryDetailPaths, rollbackRequest, RollbackSubmissionGate, TrainingSubmissionGate, ValidationSubmissionGate, validationFeedback } from "../src/training-management.mjs";
 
 test("import completion uses authoritative nested file count and import ID", () => {
   assert.equal(importCompletionMessage({ import_id: "a".repeat(32), manifest: { file_count: 70 } }),
@@ -13,7 +13,7 @@ test("import completion uses authoritative nested file count and import ID", () 
 
 test("validation feedback separates successful receipts from invalid, failed, stale, and pending states", () => {
   const validated = validationFeedback({ state: "VALIDATED", status: "VALIDATED", completed: true,
-    validation_id: "v1", training_eligible: true });
+    import_id: "import-a", validation_id: "v1", training_eligible: true }, "import-a");
   assert.equal(validated.trainingEligible, true);
   assert.match(validated.message, /VALIDATED.*training eligible/);
 
@@ -28,9 +28,10 @@ test("validation feedback separates successful receipts from invalid, failed, st
     assert.match(feedback.message, /[A-Z_]+:/);
   }
 
-  const noReceipt = validationFeedback({ state: "VALIDATED", training_eligible: true, validation_id: "v2" });
+  const noReceipt = validationFeedback({ state: "VALIDATED", import_id: "import-a", training_eligible: true, validation_id: "v2" }, "import-a");
   assert.equal(noReceipt.trainingEligible, false);
   assert.match(noReceipt.message, /completed receipt is unavailable/);
+  assert.equal(validationFeedback({ state: "VALIDATED", completed: true, import_id: "import-a", validation_id: "v3", training_eligible: true }, "import-b").trainingEligible, false);
   assert.equal(validationFeedback({ state: "VALIDATING" }).trainingEligible, false);
 });
 
@@ -48,6 +49,131 @@ test("validation gate allows only one full validation request per import at a ti
   release();
   assert.deepEqual(await first, { submitted: true, result: { state: "VALIDATED" } });
   assert.equal(gate.pending.has("import-a"), false);
+});
+
+test("dataset interaction retains all validation outcomes after details refresh and ignores stale selection responses", async () => {
+  const originalGlobals = Object.fromEntries(["location", "document", "localStorage", "fetch", "window", "FormData"].map(key => [key, globalThis[key]]));
+  const ids = { validated: "a".repeat(32), invalid: "b".repeat(32), failed: "c".repeat(32), stale: "d".repeat(32), first: "e".repeat(32), second: "f".repeat(32) };
+  const outcomes = new Map([
+    [ids.validated, { state: "VALIDATED", status: "VALIDATED", import_id: ids.validated, validation_id: "1".repeat(32), completed: true, training_eligible: true, evaluation_eligible: false }],
+    [ids.invalid, { state: "INVALID", import_id: ids.invalid, validation_id: "2".repeat(32), error: { code: "CORRUPT_IMAGE", message: "Image could not be decoded." } }],
+    [ids.failed, { state: "FAILED", import_id: ids.failed, validation_id: "3".repeat(32), error: { code: "VALIDATION_EXECUTION_FAILED", message: "Validation execution failed (AttributeError)." } }],
+    [ids.stale, { state: "STALE", import_id: ids.stale, validation_id: "4".repeat(32), error: { code: "IMPORT_CONTENT_STALE", message: "Imported content changed." } }],
+  ]);
+  const response = body => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  let holdFirstDetail = false, firstDetailStarted, releaseFirstDetail, holdFirstValidation = false, firstValidationStarted, releaseFirstValidation, trainingPosts = 0;
+  globalThis.location = new URL("http://localhost:5173");
+  globalThis.document = { documentElement: { dataset: {} }, querySelector: selector => selector === 'meta[name="inspectra-api-mode"]' ? { content: "same-origin" } : null };
+  globalThis.localStorage = { getItem: () => null, setItem() {} };
+  globalThis.window = { dispatchEvent() {} };
+  globalThis.FormData = class { constructor(form) { this.form = form; } [Symbol.iterator]() { return Object.entries(this.form.values)[Symbol.iterator](); } };
+  globalThis.fetch = async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/health") return response({ status: "ok", admin_access_mode: "protected_https", management_enabled: true, ai: { ready: true, categories: [] } });
+    if (path.endsWith("/api/v3/management/status")) return response({ configured: true, namespace: "synthetic" });
+    if (path.endsWith("/api/v3/datasets")) return response({ items: [ids.validated, ids.invalid, ids.failed, ids.stale, ids.first, ids.second].map(import_id => ({ import_id, profile: "train_only_anomaly", file_count: 2, status: "completed" })) });
+    const detail = path.match(/\/api\/v3\/datasets\/([0-9a-f]{32})$/);
+    if (detail) {
+      const id = detail[1];
+      if (id === ids.first && holdFirstDetail) {
+        holdFirstDetail = false;
+        firstDetailStarted?.();
+        return await new Promise(resolve => { releaseFirstDetail = resolve; });
+      }
+      return response({ import_id: id, profile: "train_only_anomaly", file_count: 2, status: "completed", content_fingerprint: "synthetic", validations: [] });
+    }
+    const validation = path.match(/\/api\/v3\/datasets\/([0-9a-f]{32})\/validate$/);
+    if (validation) {
+      const id = validation[1];
+      if (id === ids.first && holdFirstValidation) {
+        holdFirstValidation = false;
+        firstValidationStarted?.();
+        return await new Promise(resolve => { releaseFirstValidation = resolve; });
+      }
+      return response(outcomes.get(id) || { state: "FAILED", import_id: id, error: { code: "UNEXPECTED", message: "Synthetic failure." } });
+    }
+    if (path.endsWith("/api/v3/training/jobs")) {
+      if ((options.method || "GET").toUpperCase() === "POST") trainingPosts++;
+      return response({ job_id: "unexpected", items: [] });
+    }
+    return response({ items: [] });
+  };
+
+  const makeContainer = () => {
+    const elements = new Map();
+    const get = selector => {
+      if (!elements.has(selector)) elements.set(selector, { value: "", textContent: "", innerHTML: "", hidden: false, disabled: false, isConnected: true, addEventListener() {} });
+      return elements.get(selector);
+    };
+    const container = { isConnected: true, innerHTML: "", listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; }, removeEventListener() {}, querySelector: get, querySelectorAll(selector) { return selector.includes("#training-dataset") ? [get("#training-dataset")] : []; } };
+    const selection = get("#training-dataset"); selection.id = "training-dataset";
+    const form = get("#management-auth"); form.id = "management-auth"; form.values = { api: "http://localhost:5173", token: "synthetic-admin-token-" + "x".repeat(32) }; form.elements = { api: get('#management-auth [name="api"]'), token: get('#management-auth [name="token"]') };
+    form.elements.api.value = form.values.api; form.elements.token.value = form.values.token;
+    return container;
+  };
+  const dispatchClick = async (container, action, data = {}) => {
+    const button = { dataset: { management: action, ...data }, disabled: false, isConnected: true };
+    const promise = container.listeners.click({ target: { closest: () => button } });
+    return { button, promise };
+  };
+  let disposeAuth, disposeDatasets, disposeTraining;
+  try {
+    const auth = makeContainer(); disposeAuth = mountTrainingManagement(auth, "settings");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await auth.listeners.submit({ preventDefault() {}, target: auth.querySelector("#management-auth") });
+    assert.equal(auth.querySelector("#management-status").textContent, "Connected · namespace synthetic");
+    disposeAuth(); auth.isConnected = false;
+
+    const datasets = makeContainer(); disposeDatasets = mountTrainingManagement(datasets, "datasets");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    for (const [label, id, expected] of [
+      ["validated", ids.validated, /Validation VALIDATED.*training eligible/],
+      ["invalid", ids.invalid, /Validation INVALID.*CORRUPT_IMAGE: Image could not be decoded/],
+      ["failed", ids.failed, /Validation FAILED.*VALIDATION_EXECUTION_FAILED/],
+      ["stale", ids.stale, /Validation STALE.*IMPORT_CONTENT_STALE/],
+    ]) {
+      await dispatchClick(datasets, "dataset-select", { id });
+      const result = await dispatchClick(datasets, "validate-dataset", { id });
+      await result.promise;
+      const rendered = datasets.querySelector("#dataset-detail").innerHTML;
+      assert.match(rendered, expected, `${label} feedback remains visible after the details refresh`);
+    }
+    disposeDatasets(); datasets.isConnected = false;
+
+    const training = makeContainer(); disposeTraining = mountTrainingManagement(training, "training");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const select = training.querySelector("#training-dataset");
+    let detailStarted;
+    const detailReady = new Promise(resolve => { detailStarted = resolve; });
+    holdFirstDetail = true; firstDetailStarted = detailStarted; select.value = ids.first;
+    const firstSelection = training.listeners.change({ target: select });
+    await detailReady;
+    select.value = ids.second;
+    await training.listeners.change({ target: select });
+    releaseFirstDetail(response({ import_id: ids.first, profile: "train_only_anomaly", file_count: 2, validations: [] }));
+    await firstSelection;
+    assert.match(training.querySelector("#training-eligibility").innerHTML, /train_only_anomaly/);
+    assert.equal(training.querySelector("#training-submit").disabled, true);
+
+    select.value = ids.first;
+    await training.listeners.change({ target: select });
+    let validationStarted;
+    const validationReady = new Promise(resolve => { validationStarted = resolve; });
+    holdFirstValidation = true; firstValidationStarted = validationStarted;
+    const pendingValidation = await dispatchClick(training, "validate-training");
+    await validationReady;
+    select.value = ids.second;
+    await training.listeners.change({ target: select });
+    releaseFirstValidation(response({ state: "VALIDATED", import_id: ids.first, validation_id: "9".repeat(32), completed: true, training_eligible: true }));
+    await pendingValidation.promise;
+    assert.equal(training.querySelector("#training-submit").disabled, true);
+    assert.doesNotMatch(training.querySelector("#training-eligibility").innerHTML, /Validation VALIDATED.*training eligible/);
+    await (await dispatchClick(training, "submit-training")).promise;
+    assert.equal(trainingPosts, 0, "a late receipt for another import cannot submit a training job");
+  } finally {
+    disposeAuth?.(); disposeDatasets?.(); disposeTraining?.(); clearAdminCredential();
+    for (const [key, value] of Object.entries(originalGlobals)) { if (value === undefined) delete globalThis[key]; else globalThis[key] = value; }
+  }
 });
 
 test("management routes separate dataset, training, model, and settings workflows", () => {

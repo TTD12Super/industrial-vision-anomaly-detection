@@ -338,13 +338,18 @@ def preprocess_image(
     image_size: int | tuple[int, int] = IMAGE_SIZE,
     mask: bool = False,
     overwrite: bool = False,
+    *,
+    destination_path: str | Path | None = None,
 ) -> Path:
     """Convert one image to the fixed processed PNG contract."""
 
     size = (image_size, image_size) if isinstance(image_size, int) else tuple(image_size)
     if len(size) != 2 or min(size) < 1:
         raise ValueError("image_size must contain two positive dimensions")
-    destination = processed_output_path(path, raw_root, processed_root)
+    processed_root = Path(processed_root).resolve()
+    destination = processed_output_path(path, raw_root, processed_root) if destination_path is None else Path(destination_path).resolve()
+    if not destination.is_relative_to(processed_root) or destination.suffix.lower() != ".png":
+        raise ValueError("Processed image destination must be a PNG path contained in processed_root.")
     if destination.is_file() and not overwrite:
         return destination
     destination.parent.mkdir(parents=True, exist_ok=True)

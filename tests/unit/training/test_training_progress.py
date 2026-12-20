@@ -72,11 +72,12 @@ def test_bounded_logs_redact_secrets_and_absolute_paths(tmp_path):
     attempt = running.attempts[0]
     log = supervisor.config.worker_root / "executions" / attempt["worker_execution_id"] / "worker.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    log.write_text("token=secret-value at C:\\Users\\Private\\model.bin\n" + "x" * 200, encoding="utf-8")
+    log.write_text("token=secret-value at C:\\Users\\Private\\model.bin and /srv/private/model.bin\n" + "x" * 200, encoding="utf-8")
     service = TrainingProgressService(manager)
     output = service.get_bounded_log(context, job.job_id, maximum_bytes=96)
     assert len(output.encode("utf-8")) <= 140
     assert "secret-value" not in output
     assert "C:\\Users" not in output
+    assert "/srv/private/model.bin" not in output
     with pytest.raises(JobError):
         service.get_progress(context, job.job_id, after_sequence=-1)

@@ -173,7 +173,7 @@ sys.exit(2)
 '''
 
     launch_modes = []
-    def spawn(_self, argv, *, repo, env):
+    def spawn(_self, argv, *, repo, env, **_diagnostic_options):
         current_mode = "force" if mode == "forced-stop" and not launch_modes else ("cancel" if mode == "cooperative-cancel" else "failure")
         launch_modes.append(current_mode)
         return subprocess.Popen([str(sys.executable), "-c", child_code, argv[4], argv[6], argv[8],
@@ -268,7 +268,7 @@ from mvtec_system.training_jobs import TrainingJobManager, TrainingJobRepository
 from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig
 worker_root, managed, cache, database, imported_id, validation_id, ready, child_code = sys.argv[1:]
 supervisor = WorkerSupervisor(WorkerSupervisorConfig(worker_root=Path(worker_root), managed_root=Path(managed), torch_hub_cache=Path(cache), protected_roots=(), python_executable=Path(sys.executable), startup_timeout_seconds=20, execution_timeout_seconds=30, shutdown_grace_seconds=1, monitor_interval_seconds=.05, minimum_available_memory_bytes=1, minimum_free_disk_bytes=1))
-def spawn(_self, argv, *, repo, env):
+def spawn(_self, argv, *, repo, env, **_diagnostic_options):
     return subprocess.Popen([sys.executable, "-c", child_code, argv[4], argv[6], argv[8]], cwd=str(repo), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
 supervisor._spawn = spawn.__get__(supervisor, WorkerSupervisor)
 manager = TrainingJobManager(TrainingJobRepository(Path(database)), supervisor)
@@ -314,7 +314,7 @@ while True: time.sleep(1)
     assert second.state == JobState.QUEUED
     # Safe namespace reuse after reconciliation; the second child is still a
     # protocol-only failure fixture and performs no model work.
-    def spawn_again(_self, argv, *, repo, env):
+    def spawn_again(_self, argv, *, repo, env, **_diagnostic_options):
         return subprocess.Popen([str(sys.executable), "-c", child_code, argv[4], argv[6], argv[8]],
                                 cwd=str(repo), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, shell=False,

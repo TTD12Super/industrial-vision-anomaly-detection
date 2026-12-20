@@ -12,12 +12,14 @@ from .training_jobs import AuthorizationContext, JobError, TrainingJobManager
 
 
 _SECRET_RE = re.compile(r"(?i)(token|password|secret|api[_-]?key|authorization)(\s*[:=]\s*)([^\s,;]+)")
-_ABSOLUTE_PATH_RE = re.compile(r"(?i)(?:[a-z]:\\[^\s\"']+|\\\\[^\s\"']+)")
+_ABSOLUTE_PATH_RE = re.compile(r"(?i)(?:[a-z]:[\\/][^\s\"']+|\\\\[^\s\"']+|/(?:[^\s\"']*/)*[^\s\"']+)")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 
 
 def _safe_text(value: Any, limit: int = 512) -> str:
     text = str(value or "")[:limit]
     text = _SECRET_RE.sub(r"\1\2[REDACTED]", text)
+    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
     return _ABSOLUTE_PATH_RE.sub("[PATH]", text)
 
 

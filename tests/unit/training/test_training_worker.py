@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import time
@@ -28,6 +29,7 @@ from mvtec_system.training_worker import (
     _PosixProcessGroup,
     inspect_worker,
     _mutex_name,
+    _NamespaceLock,
     _read_json,
     _win_kernel,
 )
@@ -92,6 +94,173 @@ def test_child_environment_is_allowlisted_and_configures_explicit_python_paths(m
     assert child_env["PYTHONIOENCODING"] == "utf-8"
     assert "AWS_SECRET_ACCESS_KEY" not in child_env
     assert "GITHUB_TOKEN" not in child_env
+
+
+def test_supervisor_interpreter_validation_preserves_configured_invocation_path():
+    configured = Path(sys.executable)
+    assert WorkerSupervisor._validated_python_invocation(configured) == configured.absolute()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="A POSIX virtual-environment interpreter symlink is required")
+def test_supervisor_preserves_venv_python_symlink_and_child_imports_venv_dependency(tmp_path):
+    """Exercise the configured executable through the same supervisor validation and spawn path."""
+    repo = Path(__file__).resolve().parents[3]
+    venv = tmp_path / "venv"
+    binary = venv / "bin"
+    binary.mkdir(parents=True)
+    invocation = binary / "python"
+    invocation.symlink_to(Path(sys.executable).resolve())
+    major_minor = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    (venv / "pyvenv.cfg").write_text(
+        f"home = {Path(sys.executable).resolve().parent}\ninclude-system-site-packages = true\n",
+        encoding="utf-8",
+    )
+    runtime_site_packages = Path(sys.prefix) / "lib" / major_minor / "site-packages"
+    venv_site_packages = venv / "lib" / major_minor / "site-packages"
+    venv_site_packages.mkdir(parents=True)
+    (venv_site_packages / "inspectra-runtime-site.pth").write_text(
+        str(runtime_site_packages) + "\n", encoding="utf-8",
+    )
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+        torch_hub_cache=tmp_path / "cache", protected_roots=(), python_executable=invocation,
+        minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    (tmp_path / "managed").mkdir(); (tmp_path / "cache").mkdir()
+    validated = supervisor._validated_python_invocation(invocation)
+    assert validated == invocation.absolute()
+    assert validated.is_symlink()
+
+    output = tmp_path / "venv-child.json"
+    code = "import importlib.util,json,sys; import numpy; open(sys.argv[1],'w').write(json.dumps({'executable':sys.executable,'prefix':sys.prefix,'base_prefix':sys.base_prefix,'numpy':numpy.__version__}))"
+    process = supervisor._spawn([str(validated), "-c", code, str(output)], repo=repo,
+                               env=_controlled_environment(repo))
+    assert process.wait(timeout=15) == 0
+    receipt = json.loads(output.read_text(encoding="utf-8"))
+    assert Path(receipt["executable"]) == validated
+    assert Path(receipt["prefix"]) == venv
+    assert receipt["prefix"] != receipt["base_prefix"]
+    assert receipt["numpy"]
+
+
+def test_early_worker_import_failure_is_bounded_redacted_and_reaped(tmp_path):
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+        torch_hub_cache=tmp_path / "cache", protected_roots=(),
+        maximum_diagnostic_bytes=512, minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    execution = tmp_path / "execution"
+    execution.mkdir()
+    log = execution / "worker.log"
+    secret = "deliberately-secret-worker-token-987654"
+    code = f"raise ImportError('bootstrap import failed token={secret} /private/worker/startup.py')"
+    process = supervisor._spawn([sys.executable, "-c", code], repo=tmp_path, env=_controlled_environment(tmp_path),
+                                diagnostic_path=log, maximum_diagnostic_bytes=512)
+    assert process.wait(timeout=10) != 0
+    supervisor._join_worker_diagnostics(process)
+    text = log.read_text(encoding="utf-8")
+    assert "ImportError" in text and "bootstrap import failed" in text
+    assert secret not in text
+    assert "/private/worker/startup.py" not in text
+    assert "[PATH]" in text
+    assert log.stat().st_size <= 512
+    if os.name != "nt":
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
+
+
+def test_worker_diagnostics_drain_output_after_storage_cap(tmp_path):
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+        torch_hub_cache=tmp_path / "cache", protected_roots=(),
+        maximum_diagnostic_bytes=512, minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    log = tmp_path / "execution" / "worker.log"
+    log.parent.mkdir()
+    code = "import sys; [sys.stderr.write('X' * 4096 + '\\n') for _ in range(128)]; sys.stderr.flush()"
+    process = supervisor._spawn([sys.executable, "-c", code], repo=tmp_path,
+                                env=_controlled_environment(tmp_path), diagnostic_path=log,
+                                maximum_diagnostic_bytes=512)
+    assert process.wait(timeout=10) == 0
+    supervisor._join_worker_diagnostics(process)
+    assert log.stat().st_size <= 512
+    assert "truncated" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX venv symlink layout is Linux-specific")
+def test_failed_worker_startup_records_exit_code_and_releases_namespace_lock(tmp_path):
+    (tmp_path / "managed").mkdir(); (tmp_path / "cache").mkdir()
+    interpreter = tmp_path / "venv" / "bin" / "python"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.symlink_to(Path(sys.executable).resolve())
+    (interpreter.parents[1] / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n", encoding="utf-8")
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+        torch_hub_cache=tmp_path / "cache", protected_roots=(), python_executable=interpreter,
+        startup_timeout_seconds=5, minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+        maximum_diagnostic_bytes=512,
+    ))
+    supervisor._parent_gate = lambda *args: {
+        "import_content_fingerprint": "1" * 64, "import_manifest_sha256": "2" * 64,
+        "dataset_spec_fingerprint": "3" * 64, "policy_identity": "4" * 64,
+    }
+    original_spawn = supervisor._spawn
+    def fail_before_handshake(argv, **kwargs):
+        return original_spawn([argv[0], "-c", "raise ModuleNotFoundError('No module named numpy; token=private-value')"], **kwargs)
+    supervisor._spawn = fail_before_handshake
+
+    with pytest.raises(WorkerError) as raised:
+        supervisor.launch("b" * 32, "c" * 32, worker_execution_id="a" * 32)
+    assert raised.value.code == "STARTUP_HANDSHAKE_FAILED"
+    state_path = tmp_path / "workers" / "executions" / ("a" * 32) / "execution_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["startup_failure_kind"] == "child_exited_before_handshake"
+    assert state["child_exit_code"] == 1
+    log = state_path.parent / "worker.log"
+    text = log.read_text(encoding="utf-8")
+    assert "ModuleNotFoundError" in text and "numpy" in text
+    assert "private-value" not in text
+    assert len(text.encode("utf-8")) <= supervisor.config.maximum_diagnostic_bytes
+    assert not _identity_is_alive(state["process_identity"])
+
+    mutex = _NamespaceLock.create(_mutex_name(tmp_path / "workers"))
+    try:
+        assert mutex.acquire(0), "failed child startup released the namespace lock for safe retry"
+    finally:
+        mutex.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group timeout behavior is Linux-specific")
+def test_worker_startup_timeout_is_distinguished_and_reaped(tmp_path):
+    (tmp_path / "managed").mkdir(); (tmp_path / "cache").mkdir()
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+        torch_hub_cache=tmp_path / "cache", protected_roots=(),
+        python_executable=Path(sys.executable), startup_timeout_seconds=0.25,
+        minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    supervisor._parent_gate = lambda *args: {
+        "import_content_fingerprint": "1" * 64, "import_manifest_sha256": "2" * 64,
+        "dataset_spec_fingerprint": "3" * 64, "policy_identity": "4" * 64,
+    }
+    original_spawn = supervisor._spawn
+
+    def never_handshakes(argv, **kwargs):
+        return original_spawn([argv[0], "-c", "import time; time.sleep(30)"], **kwargs)
+
+    supervisor._spawn = never_handshakes
+    with pytest.raises(WorkerError) as raised:
+        supervisor.launch("b" * 32, "c" * 32, worker_execution_id="a" * 32)
+    assert raised.value.code == "STARTUP_HANDSHAKE_FAILED"
+    state_path = tmp_path / "workers" / "executions" / ("a" * 32) / "execution_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["startup_failure_kind"] == "ownership_handshake_timeout"
+    assert state["child_exit_code"] is not None
+    assert not _identity_is_alive(state["process_identity"])
+    mutex = _NamespaceLock.create(_mutex_name(tmp_path / "workers"))
+    try:
+        assert mutex.acquire(0), "timed-out startup released the namespace lock for safe retry"
+    finally:
+        mutex.close()
 
 
 def test_json_duplicate_fields_are_rejected(tmp_path: Path):

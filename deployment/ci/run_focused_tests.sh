@@ -29,6 +29,13 @@ tests=(
   tests/unit/training/test_model_activation.py
   tests/unit/training/test_restart_safety.py
   tests/unit/training/test_training_jobs.py::test_queue_capacity_is_atomic_across_independent_processes
+  tests/unit/training/test_training_worker.py::test_supervisor_interpreter_validation_preserves_configured_invocation_path
+  tests/unit/training/test_training_worker.py::test_supervisor_preserves_venv_python_symlink_and_child_imports_venv_dependency
+  tests/unit/training/test_training_worker.py::test_early_worker_import_failure_is_bounded_redacted_and_reaped
+  tests/unit/training/test_training_worker.py::test_worker_diagnostics_drain_output_after_storage_cap
+  tests/unit/training/test_training_worker.py::test_failed_worker_startup_records_exit_code_and_releases_namespace_lock
+  tests/unit/training/test_training_worker.py::test_worker_startup_timeout_is_distinguished_and_reaped
+  tests/unit/training/test_training_progress.py::test_bounded_logs_redact_secrets_and_absolute_paths
   tests/unit/production/test_artifacts_only.py
   tests/unit/production/test_exact_first.py
 )

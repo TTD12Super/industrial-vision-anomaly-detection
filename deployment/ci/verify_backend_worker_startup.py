@@ -5,9 +5,13 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import shutil
 import sys
 import tempfile
+import threading
 import time
+import uuid
 
 from PIL import Image
 
@@ -17,6 +21,12 @@ from mvtec_system.data.managed_validation import (
     validate_managed_dataset,
 )
 from mvtec_system.training import TrainingConfig
+from mvtec_system.training_orchestrator import (
+    OrchestrationConfig,
+    TrainingOrchestrator,
+    TrainingRequest,
+    TrainingResourcePolicy,
+)
 from mvtec_system.training_worker import (
     WorkerSupervisor,
     WorkerSupervisorConfig,
@@ -24,6 +34,7 @@ from mvtec_system.training_worker import (
     _NamespaceLock,
     _mutex_name,
     inspect_worker,
+    request_worker_stop,
 )
 
 
@@ -43,12 +54,6 @@ def _public_text(value: object, limit: int = 8192) -> str:
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
     text = _PATH_RE.sub("[PATH]", text)
     return text[:limit] + ("…[truncated]" if len(text) > limit else "")
-
-
-def _stage_started(events: list[dict[str, object]]) -> bool:
-    return any(event.get("event_type") == "stage"
-               and event.get("stage") == "request_validation"
-               and event.get("status") == "started" for event in events)
 
 
 def _failure_diagnostics(handle, receipt, worker_root: Path, *, boundary_reached: bool | None = None,
@@ -72,7 +77,7 @@ def _failure_diagnostics(handle, receipt, worker_root: Path, *, boundary_reached
         "stop_reason": state.get("stop_reason"),
         "latest_stage": getattr(receipt, "latest_stage", None),
         "stage_events": stages,
-        "request_validation_started": boundary_reached,
+        "stop_prearmed_before_child_resume": boundary_reached,
         "request_stop_error": stop_error,
     }
     print("WORKER_SMOKE_FAILURE " + _public_text(json.dumps(details, sort_keys=True)))
@@ -85,20 +90,78 @@ def _failure_diagnostics(handle, receipt, worker_root: Path, *, boundary_reached
             print("WORKER_SMOKE_DIAGNOSTICS unavailable:" + type(exc).__name__)
 
 
-def _wait_for_request_validation_start(handle, worker_root: Path, timeout: float) -> bool:
-    """Synchronize cancellation with the first real orchestration stage."""
+def _wait_until_stopped(process, timeout: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout
+    stat_path = Path(f"/proc/{process.pid}/stat")
     while time.monotonic() < deadline:
+        if process.poll() is not None:
+            return False
         try:
-            snapshot = inspect_worker(worker_root, handle.worker_execution_id)
-        except Exception:
+            stat_line = stat_path.read_text(encoding="ascii")
+            state = stat_line[stat_line.rfind(")") + 2:].split(maxsplit=1)[0]
+            if state in {"T", "t"}:
+                return True
+        except (OSError, IndexError):
             return False
-        if _stage_started(snapshot.get("events", [])):
-            return True
-        if handle.process.poll() is not None:
-            return False
-        time.sleep(0.05)
+        time.sleep(0.01)
     return False
+
+
+def _launch_with_prearmed_stop(supervisor, worker_root: Path, worker_id: str, import_id: str,
+                               validation_id: str, training_config: TrainingConfig):
+    """Pause only the owned child until its cooperative stop token is durable."""
+    real_spawn = supervisor._spawn
+    resumed = threading.Event()
+    prearmed = threading.Event()
+    controller_error: list[str] = []
+    start_path = worker_root / "executions" / worker_id / "start.json"
+
+    def controlled_spawn(argv, *, repo, env, diagnostic_path, maximum_diagnostic_bytes):
+        process = real_spawn(argv, repo=repo, env=env, diagnostic_path=diagnostic_path,
+                             maximum_diagnostic_bytes=maximum_diagnostic_bytes)
+        try:
+            os.kill(process.pid, signal.SIGSTOP)
+            if not _wait_until_stopped(process):
+                raise RuntimeError("owned worker did not enter the bounded startup pause")
+        except Exception:
+            if process.poll() is None:
+                os.kill(process.pid, signal.SIGCONT)
+            raise
+
+        def arm_stop_and_resume():
+            try:
+                deadline = time.monotonic() + supervisor.config.startup_timeout_seconds
+                while not start_path.is_file() and time.monotonic() < deadline:
+                    if process.poll() is not None:
+                        raise RuntimeError("worker exited before the start record was written")
+                    time.sleep(0.01)
+                if not start_path.is_file():
+                    raise TimeoutError("worker start record was not written before the startup deadline")
+                request_worker_stop(worker_root, worker_id)
+                prearmed.set()
+            except Exception as exc:
+                controller_error.append(type(exc).__name__)
+            finally:
+                if process.poll() is None:
+                    try:
+                        os.kill(process.pid, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+                resumed.set()
+
+        threading.Thread(target=arm_stop_and_resume, name="inspectra-smoke-stop-controller",
+                         daemon=True).start()
+        return process
+
+    supervisor._spawn = controlled_spawn
+    try:
+        handle = supervisor.launch(import_id, validation_id, training_config,
+                                   worker_execution_id=worker_id)
+    finally:
+        supervisor._spawn = real_spawn
+    if not resumed.wait(timeout=5.0):
+        raise TimeoutError("smoke stop controller did not resume the owned worker")
+    return handle, prearmed.is_set(), controller_error[0] if controller_error else None
 
 
 require(os.getuid() == 10001 and os.getgid() == 10001, "worker smoke must run as UID/GID 10001")
@@ -139,8 +202,39 @@ with tempfile.TemporaryDirectory(prefix="inspectra-worker-smoke-", dir="/tmp") a
         minimum_free_disk_bytes=32 * 1024**2,
         maximum_diagnostic_bytes=32 * 1024,
     ))
-    handle = supervisor.launch(
-        imported.import_id, validation.validation_id, TrainingConfig(batch_size=2),
+    training_config = TrainingConfig(batch_size=2)
+    worker_id = uuid.uuid4().hex
+    candidate_root = worker_root / "candidates" / worker_id
+    candidate_root.mkdir(parents=True)
+    resource_policy = TrainingResourcePolicy(
+        min_available_memory_bytes=supervisor.config.minimum_available_memory_bytes,
+        min_free_disk_bytes=supervisor.config.minimum_free_disk_bytes,
+        cpu_threads=supervisor.config.cpu_threads,
+    )
+    preflight_probe = TrainingOrchestrator(OrchestrationConfig(
+        managed, candidate_root, cache, (), resource_policy=resource_policy, offline=True,
+    ))
+    spec, _ = preflight_probe._gate(
+        TrainingRequest(imported.import_id, validation.validation_id, training_config), managed,
+    )
+    resource_report = preflight_probe._resource_preflight(
+        spec, (managed, candidate_root, cache), training_config,
+    )
+    candidate_space = shutil.disk_usage(candidate_root)
+    required_free_bytes = resource_report["estimates"]["required_free_disk_bytes"]
+    print("WORKER_SMOKE_RESOURCE_PREFLIGHT " + json.dumps({
+        "candidate_filesystem_total_bytes": candidate_space.total,
+        "candidate_filesystem_free_bytes": candidate_space.free,
+        "required_free_disk_bytes": required_free_bytes,
+        "worker_minimum_free_disk_bytes": supervisor.config.minimum_free_disk_bytes,
+        "orchestrator_minimum_free_disk_bytes": resource_policy.min_free_disk_bytes,
+    }, sort_keys=True))
+    require(candidate_space.free >= required_free_bytes,
+            "candidate filesystem lost required free space after the real orchestrator preflight")
+
+    handle, stop_prearmed, controller_error = _launch_with_prearmed_stop(
+        supervisor, worker_root, worker_id, imported.import_id,
+        validation.validation_id, training_config,
     )
     events = inspect_worker(worker_root, handle.worker_execution_id)["events"]
     started = [event for event in events if event.get("event_type") == "worker_started"]
@@ -149,13 +243,6 @@ with tempfile.TemporaryDirectory(prefix="inspectra-worker-smoke-", dir="/tmp") a
             "handshake PID does not match the supervisor-owned process identity")
     require(_identity_is_alive(handle.identity) is True, "worker was not live after ownership handshake")
 
-    # The ownership handshake precedes child-side currentness checks and
-    # orchestrator initialization. Wait until the real first stage has started,
-    # then request cancellation so the child sees it at a verified stage
-    # boundary instead of spending the grace interval booting.
-    reached_boundary = _wait_for_request_validation_start(
-        handle, worker_root, timeout=supervisor.config.startup_timeout_seconds,
-    )
     stop_error = None
     try:
         stopped = (handle.request_stop(grace_seconds=15) if handle.process.poll() is None
@@ -165,10 +252,18 @@ with tempfile.TemporaryDirectory(prefix="inspectra-worker-smoke-", dir="/tmp") a
         stopped = handle.poll()
     process_exited = handle.process.poll() is not None
     identity_stopped = _identity_is_alive(handle.identity) is False
-    if (not reached_boundary or stopped.state != "INTERRUPTED"
+    child_result = stopped.result if isinstance(stopped.result, dict) else {}
+    orchestrator_result = child_result.get("orchestrator_result", {})
+    stage_events = orchestrator_result.get("stage_events", []) if isinstance(orchestrator_result, dict) else []
+    completed_request_validation = any(
+        event.get("stage") == "request_validation" and event.get("status") == "completed"
+        for event in stage_events if isinstance(event, dict)
+    )
+    if (not stop_prearmed or controller_error or not completed_request_validation
+            or stopped.state != "INTERRUPTED"
             or not process_exited or not identity_stopped):
-        _failure_diagnostics(handle, stopped, worker_root, boundary_reached=reached_boundary,
-                             stop_error=stop_error)
+        _failure_diagnostics(handle, stopped, worker_root, boundary_reached=stop_prearmed,
+                             stop_error=stop_error or controller_error)
         raise SystemExit("worker smoke failed to cooperatively stop at request_validation")
     if not handle.mutex.owned:
         ownership_probe = _NamespaceLock.create(_mutex_name(worker_root))

@@ -49,7 +49,7 @@ _ID_HEX = frozenset("0123456789abcdef")
 _ACTIVE_STATES = {"STARTING", "RUNNING", "STOPPING", "UNRESOLVED"}
 _WORKER_LOG_SECRET_RE = re.compile(r"(?i)(token|password|secret|api[_-]?key|authorization)(\s*[:=]\s*)([^\s,;]+)")
 _WORKER_LOG_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
-_WORKER_LOG_PATH_RE = re.compile(r"(?<![\w])(?:[A-Za-z]:[\\/][^\s\"']+|/(?:[^\s\"']*/)*[^\s\"']+)")
+_WORKER_LOG_PATH_RE = re.compile(r"(?<![\w])(?:[A-Za-z]:[\\/][^\s\"']+|\\\\[^\s\"']+|/(?:[^\s\"']*/)*[^\s\"']+)")
 
 
 class WorkerError(RuntimeError):

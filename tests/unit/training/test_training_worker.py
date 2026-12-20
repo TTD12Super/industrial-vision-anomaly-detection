@@ -153,7 +153,8 @@ def test_early_worker_import_failure_is_bounded_redacted_and_reaped(tmp_path):
     execution.mkdir()
     log = execution / "worker.log"
     secret = "deliberately-secret-worker-token-987654"
-    code = f"raise ImportError('bootstrap import failed token={secret} /private/worker/startup.py')"
+    message = f"bootstrap import failed token={secret} C:\\Private\\worker.py \\\\server\\share\\worker.py /private/worker/startup.py"
+    code = f"raise ImportError({message!r})"
     process = supervisor._spawn([sys.executable, "-c", code], repo=tmp_path, env=_controlled_environment(tmp_path),
                                 diagnostic_path=log, maximum_diagnostic_bytes=512)
     assert process.wait(timeout=10) != 0
@@ -162,6 +163,8 @@ def test_early_worker_import_failure_is_bounded_redacted_and_reaped(tmp_path):
     assert "ImportError" in text and "bootstrap import failed" in text
     assert secret not in text
     assert "/private/worker/startup.py" not in text
+    assert "C:\\Private\\worker.py" not in text
+    assert "\\\\server\\share\\worker.py" not in text
     assert "[PATH]" in text
     assert log.stat().st_size <= 512
     if os.name != "nt":

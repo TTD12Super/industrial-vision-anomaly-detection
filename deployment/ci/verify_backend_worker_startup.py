@@ -1,10 +1,13 @@
 """Exercise a controlled training worker handshake inside the production image."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
+import time
 
 from PIL import Image
 
@@ -27,6 +30,75 @@ from mvtec_system.training_worker import (
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise SystemExit(message)
+
+
+_SECRET_RE = re.compile(r"(?i)(token|password|secret|api[_-]?key|authorization)(\s*[:=]\s*)([^\s,;]+)")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
+_PATH_RE = re.compile(r"(?<![\w])(?:[A-Za-z]:[\\/][^\s\"']+|\\\\[^\s\"']+|/(?:[^\s\"']*/)*[^\s\"']+)")
+
+
+def _public_text(value: object, limit: int = 8192) -> str:
+    text = str(value)
+    text = _SECRET_RE.sub(r"\1\2[REDACTED]", text)
+    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _PATH_RE.sub("[PATH]", text)
+    return text[:limit] + ("…[truncated]" if len(text) > limit else "")
+
+
+def _stage_started(events: list[dict[str, object]]) -> bool:
+    return any(event.get("event_type") == "stage"
+               and event.get("stage") == "request_validation"
+               and event.get("status") == "started" for event in events)
+
+
+def _failure_diagnostics(handle, receipt, worker_root: Path, *, boundary_reached: bool | None = None,
+                         stop_error: str | None = None) -> None:
+    """Print bounded, sanitized lifecycle evidence for hosted smoke failures."""
+    try:
+        snapshot = inspect_worker(worker_root, handle.worker_execution_id)
+        state = snapshot.get("state", {})
+        stages = [
+            {key: event.get(key) for key in ("stage", "status", "failure_code", "elapsed_seconds")
+             if event.get(key) is not None}
+            for event in snapshot.get("events", []) if event.get("event_type") == "stage"
+        ][-24:]
+    except Exception as exc:
+        state = {}
+        stages = [{"inspection_error": type(exc).__name__}]
+    details = {
+        "state": getattr(receipt, "state", None),
+        "child_exit_code": getattr(receipt, "child_exit_code", None),
+        "execution_error": getattr(receipt, "error", None),
+        "stop_reason": state.get("stop_reason"),
+        "latest_stage": getattr(receipt, "latest_stage", None),
+        "stage_events": stages,
+        "request_validation_started": boundary_reached,
+        "request_stop_error": stop_error,
+    }
+    print("WORKER_SMOKE_FAILURE " + _public_text(json.dumps(details, sort_keys=True)))
+    log = handle.execution_dir / "worker.log"
+    if log.is_file():
+        try:
+            raw = log.read_bytes()[:8192].decode("utf-8", errors="replace")
+            print("WORKER_SMOKE_DIAGNOSTICS " + _public_text(raw))
+        except OSError as exc:
+            print("WORKER_SMOKE_DIAGNOSTICS unavailable:" + type(exc).__name__)
+
+
+def _wait_for_request_validation_start(handle, worker_root: Path, timeout: float) -> bool:
+    """Synchronize cancellation with the first real orchestration stage."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            snapshot = inspect_worker(worker_root, handle.worker_execution_id)
+        except Exception:
+            return False
+        if _stage_started(snapshot.get("events", [])):
+            return True
+        if handle.process.poll() is not None:
+            return False
+        time.sleep(0.05)
+    return False
 
 
 require(os.getuid() == 10001 and os.getgid() == 10001, "worker smoke must run as UID/GID 10001")
@@ -77,16 +149,38 @@ with tempfile.TemporaryDirectory(prefix="inspectra-worker-smoke-", dir="/tmp") a
             "handshake PID does not match the supervisor-owned process identity")
     require(_identity_is_alive(handle.identity) is True, "worker was not live after ownership handshake")
 
-    stopped = handle.request_stop(grace_seconds=15)
-    require(handle.process.poll() is not None, "controlled worker did not stop")
-    require(_identity_is_alive(handle.identity) is False, "worker process identity remains live after stop")
-    require(stopped.state == "INTERRUPTED", "worker did not honor the cooperative stop request")
-    require(not handle.mutex.owned, "worker namespace lock remained owned after stop")
-    ownership_probe = _NamespaceLock.create(_mutex_name(worker_root))
+    # The ownership handshake precedes child-side currentness checks and
+    # orchestrator initialization. Wait until the real first stage has started,
+    # then request cancellation so the child sees it at a verified stage
+    # boundary instead of spending the grace interval booting.
+    reached_boundary = _wait_for_request_validation_start(
+        handle, worker_root, timeout=supervisor.config.startup_timeout_seconds,
+    )
+    stop_error = None
     try:
-        require(ownership_probe.acquire(0), "worker retained the namespace lock after stop")
-    finally:
-        ownership_probe.close()
+        stopped = (handle.request_stop(grace_seconds=15) if handle.process.poll() is None
+                   else handle.poll())
+    except Exception as exc:
+        stop_error = type(exc).__name__
+        stopped = handle.poll()
+    process_exited = handle.process.poll() is not None
+    identity_stopped = _identity_is_alive(handle.identity) is False
+    if (not reached_boundary or stopped.state != "INTERRUPTED"
+            or not process_exited or not identity_stopped):
+        _failure_diagnostics(handle, stopped, worker_root, boundary_reached=reached_boundary,
+                             stop_error=stop_error)
+        raise SystemExit("worker smoke failed to cooperatively stop at request_validation")
+    if not handle.mutex.owned:
+        ownership_probe = _NamespaceLock.create(_mutex_name(worker_root))
+        try:
+            if not ownership_probe.acquire(0):
+                _failure_diagnostics(handle, stopped, worker_root)
+                raise SystemExit("worker namespace lock remained owned after cooperative stop")
+        finally:
+            ownership_probe.close()
+    else:
+        _failure_diagnostics(handle, stopped, worker_root)
+        raise SystemExit("worker namespace lock remained owned after cooperative stop")
 
     log = handle.execution_dir / "worker.log"
     require(log.is_file() and log.stat().st_size <= supervisor.config.maximum_diagnostic_bytes,

@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+import mvtec_system.training_worker as training_worker_module
 from mvtec_system.training import TrainingConfig
 from mvtec_system.training_worker import (
     REQUEST_SCHEMA,
@@ -30,6 +31,7 @@ from mvtec_system.training_worker import (
     inspect_worker,
     _mutex_name,
     _NamespaceLock,
+    _worker_log_line,
     _read_json,
     _win_kernel,
 )
@@ -165,7 +167,7 @@ def test_early_worker_import_failure_is_bounded_redacted_and_reaped(tmp_path):
     assert "/private/worker/startup.py" not in text
     assert "C:\\Private\\worker.py" not in text
     assert "\\\\server\\share\\worker.py" not in text
-    assert "[PATH]" in text
+    assert "Private" not in text and "server" not in text and "/private" not in text
     assert log.stat().st_size <= 512
     if os.name != "nt":
         assert stat.S_IMODE(log.stat().st_mode) == 0o600
@@ -187,6 +189,188 @@ def test_worker_diagnostics_drain_output_after_storage_cap(tmp_path):
     supervisor._join_worker_diagnostics(process)
     assert log.stat().st_size <= 512
     assert "truncated" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("record,forbidden", [
+    (b"Authorization: Bearer abc.def.ghi\n", b"abc.def.ghi"),
+    (b"authorization: Basic abc123 opaque-tail\n", b"abc123"),
+    (b"password=\"correct horse battery staple\"\n", b"correct horse"),
+    (b"token='white space secret' trailing-value\n", b"white space secret"),
+    (b"ACCESS_TOKEN=synthetic-access-value\n", b"synthetic-access-value"),
+    (b"AWS_SECRET_ACCESS_KEY=synthetic-aws-value\n", b"synthetic-aws-value"),
+])
+def test_worker_log_redacts_complete_authorization_and_quoted_values(record, forbidden):
+    safe = _worker_log_line(record)
+    assert forbidden not in safe
+    assert b"[REDACTED]" in safe
+
+
+@pytest.mark.parametrize("path", [
+    b"C:\\Users\\Example User\\private model.bin",
+    b"\\\\server\\share name\\private model.bin",
+    b"/mnt/private data/model.bin",
+])
+def test_worker_log_suppresses_paths_with_spaces(path):
+    safe = _worker_log_line(b"failed at " + path + b" after validation\n")
+    assert path not in safe
+    assert b"Example User" not in safe
+    assert b"share name" not in safe
+    assert b"private data" not in safe
+
+
+def test_worker_log_malformed_utf8_is_safely_decoded():
+    safe = _worker_log_line(b"password=before\xffafter\n")
+    assert b"before" not in safe and b"after" not in safe
+    assert safe.decode("utf-8", errors="strict")
+
+
+def test_worker_log_suppresses_ambiguous_carriage_return_record():
+    safe = _worker_log_line(b"password=first\rsecond-half-secret\n")
+    assert b"first" not in safe and b"second-half-secret" not in safe
+    assert b"omitted" in safe
+
+
+def test_worker_log_oversized_unterminated_record_is_suppressed():
+    secret = b"NeverPersistThisTailCredential"
+    safe = _worker_log_line(b"x" * (16 * 1024) + b"password=" + secret)
+    assert secret not in safe
+    assert safe == b"[diagnostic record omitted: unsafe or oversized]\n"
+
+
+def _diagnostic_subprocess(tmp_path, diagnostic_path, *, output_bytes=2 * 1024 * 1024):
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+        torch_hub_cache=tmp_path / "cache", protected_roots=(),
+        maximum_diagnostic_bytes=512, minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    # Emit more than a pipe buffer while keeping the child fixture deterministic.
+    code = "import os\nremaining=" + str(output_bytes) + "\nblock=b'Z'*4096\nwhile remaining:\n n=min(remaining,len(block))\n os.write(1,block[:n])\n remaining-=n\nos.write(1,b'\\n')\n"
+    process = supervisor._spawn([sys.executable, "-c", code], repo=tmp_path,
+                                env=_controlled_environment(tmp_path), diagnostic_path=diagnostic_path,
+                                maximum_diagnostic_bytes=512)
+    assert process.wait(timeout=15) == 0
+    status = supervisor._join_worker_diagnostics(process)
+    return process, status
+
+
+def test_worker_log_redaction_handles_credential_at_read_boundary(tmp_path):
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+        torch_hub_cache=tmp_path / "cache", protected_roots=(),
+        maximum_diagnostic_bytes=8192, minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    secret = b"BoundaryCredentialMustNotPersist"
+    prefix = b"x" * (4096 - len(b"password=") - 1) + b" password="
+    code = "import os\nos.write(1," + repr(prefix + secret + b"\n") + ")\n"
+    log = tmp_path / "execution" / "worker.log"
+    log.parent.mkdir()
+    process = supervisor._spawn([sys.executable, "-c", code], repo=tmp_path,
+                                env=_controlled_environment(tmp_path), diagnostic_path=log,
+                                maximum_diagnostic_bytes=8192)
+    assert process.wait(timeout=10) == 0
+    assert supervisor._join_worker_diagnostics(process) is None
+    assert secret.decode() not in log.read_text(encoding="utf-8")
+
+
+def test_worker_diagnostics_suppress_oversized_unterminated_secret_record(tmp_path):
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+        torch_hub_cache=tmp_path / "cache", protected_roots=(),
+        maximum_diagnostic_bytes=512, minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    secret = b"LongRecordSecretMustNotPersist"
+    payload = b"x" * (20 * 1024) + b"password=" + secret
+    code = "import os\nos.write(1," + repr(payload) + ")\n"
+    log = tmp_path / "execution" / "worker.log"
+    log.parent.mkdir()
+    process = supervisor._spawn([sys.executable, "-c", code], repo=tmp_path,
+                                env=_controlled_environment(tmp_path), diagnostic_path=log,
+                                maximum_diagnostic_bytes=512)
+    assert process.wait(timeout=10) == 0
+    assert supervisor._join_worker_diagnostics(process) is None
+    content = log.read_bytes()
+    assert secret not in content
+    assert b"omitted" in content
+    assert len(content) <= 512
+
+
+def test_diagnostic_creation_failure_keeps_draining_real_subprocess(tmp_path, monkeypatch):
+    def fail_open(_path):
+        raise OSError("synthetic private path and secret=never-report")
+    monkeypatch.setattr(training_worker_module, "_open_worker_diagnostic", fail_open)
+    process, status = _diagnostic_subprocess(tmp_path, tmp_path / "missing" / "worker.log")
+    assert process.returncode == 0
+    assert status == "DIAGNOSTIC_STORAGE_UNAVAILABLE"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX early-child startup and state recording are Linux-specific")
+def test_worker_state_records_sanitized_diagnostic_storage_failure(tmp_path, monkeypatch):
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "cache").mkdir()
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=tmp_path / "workers", managed_root=tmp_path / "managed",
+        torch_hub_cache=tmp_path / "cache", protected_roots=(), python_executable=Path(sys.executable),
+        startup_timeout_seconds=5, minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    supervisor._parent_gate = lambda *_args: {
+        "import_content_fingerprint": "1" * 64, "import_manifest_sha256": "2" * 64,
+        "dataset_spec_fingerprint": "3" * 64, "policy_identity": "4" * 64,
+    }
+    monkeypatch.setattr(
+        training_worker_module, "_open_worker_diagnostic",
+        lambda _path: (_ for _ in ()).throw(OSError("secret=SyntheticPathMustNotPersist")),
+    )
+    original_spawn = supervisor._spawn
+
+    def fail_before_handshake(argv, **kwargs):
+        return original_spawn([argv[0], "-c", "raise RuntimeError('synthetic early exit')"], **kwargs)
+
+    supervisor._spawn = fail_before_handshake
+    with pytest.raises(WorkerError) as raised:
+        supervisor.launch("b" * 32, "c" * 32, worker_execution_id="a" * 32)
+    assert raised.value.code == "STARTUP_HANDSHAKE_FAILED"
+    state_path = tmp_path / "workers" / "executions" / ("a" * 32) / "execution_state.json"
+    state_text = state_path.read_text(encoding="utf-8")
+    state = json.loads(state_text)
+    assert state["diagnostic_status"] == "DIAGNOSTIC_STORAGE_UNAVAILABLE"
+    assert "SyntheticPathMustNotPersist" not in state_text
+    assert "secret=" not in state_text
+
+
+@pytest.mark.parametrize("failure_point", ["write", "flush", "fsync"])
+def test_diagnostic_persistence_failures_keep_draining_subprocess(tmp_path, monkeypatch, failure_point):
+    real_open = training_worker_module._open_worker_diagnostic
+
+    class FailingWriter:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+        def write(self, value):
+            if failure_point == "write":
+                raise OSError("synthetic diagnostic write failure")
+            return self.wrapped.write(value)
+        def flush(self):
+            if failure_point == "flush":
+                raise OSError("synthetic diagnostic flush failure")
+            return self.wrapped.flush()
+        def fileno(self):
+            return self.wrapped.fileno()
+        def seek(self, *args):
+            return self.wrapped.seek(*args)
+        def close(self):
+            return self.wrapped.close()
+
+    def open_wrapped(path):
+        return FailingWriter(real_open(path))
+
+    monkeypatch.setattr(training_worker_module, "_open_worker_diagnostic", open_wrapped)
+    if failure_point == "fsync":
+        monkeypatch.setattr(training_worker_module.os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError("synthetic sync failure")))
+    log = tmp_path / failure_point / "worker.log"
+    log.parent.mkdir()
+    process, status = _diagnostic_subprocess(tmp_path, log)
+    assert process.returncode == 0
+    assert status == "DIAGNOSTIC_STORAGE_UNAVAILABLE"
+    assert not log.exists() or log.stat().st_size <= 512
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX venv symlink layout is Linux-specific")

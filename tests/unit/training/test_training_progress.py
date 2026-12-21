@@ -81,3 +81,41 @@ def test_bounded_logs_redact_secrets_and_absolute_paths(tmp_path):
     assert "/srv/private/model.bin" not in output
     with pytest.raises(JobError):
         service.get_progress(context, job.job_id, after_sequence=-1)
+
+
+def test_bounded_logs_redact_authorization_and_space_containing_paths(tmp_path):
+    manager, _repository, supervisor = _manager(tmp_path)
+    supervisor.config = type("Config", (), {"worker_root": tmp_path / "worker-root"})()
+    context = _context()
+    job = manager.submit(context, _request())
+    running = manager.dispatch_next(context)
+    attempt = running.attempts[0]
+    log = supervisor.config.worker_root / "executions" / attempt["worker_execution_id"] / "worker.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        'Authorization: Bearer synthetic.token.value\n'
+        'password="synthetic phrase with spaces"\n'
+        'at C:\\Users\\Synthetic User\\private model.bin\n'
+        'at \\\\server\\share name\\private model.bin\n'
+        'at /mnt/private data/model.bin\n', encoding="utf-8",
+    )
+    output = TrainingProgressService(manager).get_bounded_log(context, job.job_id, maximum_bytes=1024)
+    for value in (
+        "synthetic.token.value", "synthetic phrase", "Synthetic User", "share name", "private data",
+    ):
+        assert value not in output
+
+
+def test_bounded_log_tail_omits_record_when_starting_inside_legacy_secret(tmp_path):
+    manager, _repository, supervisor = _manager(tmp_path)
+    supervisor.config = type("Config", (), {"worker_root": tmp_path / "worker-root"})()
+    context = _context()
+    job = manager.submit(context, _request())
+    running = manager.dispatch_next(context)
+    attempt = running.attempts[0]
+    log = supervisor.config.worker_root / "executions" / attempt["worker_execution_id"] / "worker.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_bytes(b"password=" + b"x" * 100 + b"LegacyTailCredential" + b"y" * 100)
+    output = TrainingProgressService(manager).get_bounded_log(context, job.job_id, maximum_bytes=24)
+    assert "LegacyTailCredential" not in output
+    assert "partial diagnostic record omitted" in output

@@ -11,14 +11,39 @@ from typing import Any
 from .training_jobs import AuthorizationContext, JobError, TrainingJobManager
 
 
-_SECRET_RE = re.compile(r"(?i)(token|password|secret|api[_-]?key|authorization)(\s*[:=]\s*)([^\s,;]+)")
-_ABSOLUTE_PATH_RE = re.compile(r"(?i)(?:[a-z]:[\\/][^\s\"']+|\\\\[^\s\"']+|/(?:[^\s\"']*/)*[^\s\"']+)")
+_SECRET_LABEL_RE = re.compile(r"(?i)token|password|secret|api[_-]?key|authorization")
+_ABSOLUTE_PATH_RE = re.compile(r"(?i)(?<![\w])(?:[a-z]:[\\/]|\\\\|/(?!/))[^\r\n]*")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 
 
 def _safe_text(value: Any, limit: int = 512) -> str:
     text = str(value or "")[:limit]
-    text = _SECRET_RE.sub(r"\1\2[REDACTED]", text)
+    if "\r" in text and text.replace("\r\n", "").find("\r") >= 0:
+        return "[REDACTED]"
+    output: list[str] = []
+    for line in text.splitlines(keepends=True) or [text]:
+        body = line[:-1] if line.endswith("\n") else line
+        newline = "\n" if line.endswith("\n") else ""
+        redacted = False
+        for match in _SECRET_LABEL_RE.finditer(body):
+            end = match.end()
+            while end < len(body) and (body[end].isalnum() or body[end] in "_-"):
+                end += 1
+            if end < len(body) and body[end] in "\"'":
+                end += 1
+            while end < len(body) and body[end] in " \t":
+                end += 1
+            if end >= len(body) or body[end] not in ":=":
+                continue
+            value = end + 1
+            while value < len(body) and body[value] in " \t":
+                value += 1
+            output.append(body[:value] + "[REDACTED]" + newline)
+            redacted = True
+            break
+        if not redacted:
+            output.append(line)
+    text = "".join(output)
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
     return _ABSOLUTE_PATH_RE.sub("[PATH]", text)
 
@@ -188,8 +213,17 @@ class TrainingProgressService:
             with path.open("rb") as stream:
                 stream.seek(0, 2)
                 size = stream.tell()
-                stream.seek(max(0, size - maximum_bytes))
-                payload = stream.read(maximum_bytes)
+                offset = max(0, size - maximum_bytes)
+                stream.seek(offset)
+                if offset:
+                    # A tail beginning in the middle of a record may omit its
+                    # credential/path label. Drop that partial record whole.
+                    prefix = stream.readline(maximum_bytes + 1)
+                    if not prefix.endswith(b"\n"):
+                        return "[earlier log content omitted]\n[partial diagnostic record omitted]"
+                    payload = stream.read(max(0, maximum_bytes - len(prefix)))
+                else:
+                    payload = stream.read(maximum_bytes)
         except FileNotFoundError:
             return ""
         except OSError as exc:

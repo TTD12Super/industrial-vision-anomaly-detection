@@ -181,7 +181,7 @@ def test_worker_diagnostics_drain_output_after_storage_cap(tmp_path):
     ))
     log = tmp_path / "execution" / "worker.log"
     log.parent.mkdir()
-    code = "import sys; [sys.stderr.write('X' * 4096 + '\\n') for _ in range(128)]; sys.stderr.flush()"
+    code = "import sys; [sys.stderr.write('X' * 4096 + '\n') for _ in range(128)]; sys.stderr.flush()"
     process = supervisor._spawn([sys.executable, "-c", code], repo=tmp_path,
                                 env=_controlled_environment(tmp_path), diagnostic_path=log,
                                 maximum_diagnostic_bytes=512)
@@ -225,13 +225,13 @@ def test_worker_log_malformed_utf8_is_safely_decoded():
 
 
 @pytest.mark.parametrize("raw,forbidden", [
-    (b"pass\\xffword=synthetic-secret-value\\n", b"synthetic-secret-value"),
-    (b"Authoriz\\xffation: Bearer synthetic-secret-value\\n", b"synthetic-secret-value"),
-    (b"pass\\xe2\\x82word=synthetic-secret-value\\n", b"synthetic-secret-value"),
+    (b"pass\xffword=synthetic-secret-value\n", b"synthetic-secret-value"),
+    (b"Authoriz\xffation: Bearer synthetic-secret-value\n", b"synthetic-secret-value"),
+    (b"pass\xe2\x82word=synthetic-secret-value\n", b"synthetic-secret-value"),
 ])
 def test_worker_log_suppresses_invalid_utf8_inside_secret_labels(raw, forbidden):
     safe = _worker_log_line(raw)
-    assert safe == b"[diagnostic record omitted: unsafe or oversized]\\n"
+    assert safe == b"[diagnostic record omitted: unsafe or oversized]\n"
     assert forbidden not in safe
 
 
@@ -255,7 +255,7 @@ def _diagnostic_subprocess(tmp_path, diagnostic_path, *, output_bytes=2 * 1024 *
         maximum_diagnostic_bytes=512, minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
     ))
     # Emit more than a pipe buffer while keeping the child fixture deterministic.
-    code = "import os\nremaining=" + str(output_bytes) + "\nblock=b'Z'*4096\nwhile remaining:\n n=min(remaining,len(block))\n os.write(1,block[:n])\n remaining-=n\nos.write(1,b'\\n')\n"
+    code = "import os\nremaining=" + str(output_bytes) + "\nblock=b'Z'*4096\nwhile remaining:\n n=min(remaining,len(block))\n os.write(1,block[:n])\n remaining-=n\nos.write(1,b'\n')\n"
     process = supervisor._spawn([sys.executable, "-c", code], repo=tmp_path,
                                 env=_controlled_environment(tmp_path), diagnostic_path=diagnostic_path,
                                 maximum_diagnostic_bytes=512)

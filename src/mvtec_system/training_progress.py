@@ -237,7 +237,7 @@ class TrainingProgressService:
                 safe_lines.append(_safe_text(raw_line.decode("utf-8", errors="strict"), 2048))
             except UnicodeDecodeError:
                 safe_lines.append("[diagnostic record omitted: invalid UTF-8]")
-        text = "\\n".join(safe_lines)
+        text = "\n".join(safe_lines)
         if size > maximum_bytes:
             text = "[earlier log content omitted]\n" + text
         return text

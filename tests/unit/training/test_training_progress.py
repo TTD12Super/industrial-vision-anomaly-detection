@@ -122,9 +122,9 @@ def test_bounded_log_tail_omits_record_when_starting_inside_legacy_secret(tmp_pa
 
 
 @pytest.mark.parametrize("invalid_record", [
-    b"pass\\xffword=synthetic-secret-value\\n",
-    b"Authoriz\\xffation: Bearer synthetic-secret-value\\n",
-    b"safe=ok\\npass\\xe2\\x82word=synthetic-secret-value\\n",
+    b"pass\xffword=synthetic-secret-value\n",
+    b"Authoriz\xffation: Bearer synthetic-secret-value\n",
+    b"safe=ok\npass\xe2\x82word=synthetic-secret-value\n",
 ])
 def test_bounded_log_omits_invalid_utf8_secret_labels_at_api_boundary(tmp_path, invalid_record):
     manager, _repository, supervisor = _manager(tmp_path)
@@ -151,7 +151,7 @@ def test_bounded_log_invalid_utf8_does_not_hide_valid_neighboring_records(tmp_pa
     attempt = running.attempts[0]
     log = supervisor.config.worker_root / "executions" / attempt["worker_execution_id"] / "worker.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    log.write_bytes(b"safe diagnostic\\npass\\xffword=synthetic-secret-value\\nsafe follow-up\\n")
+    log.write_bytes(b"safe diagnostic\npass\xffword=synthetic-secret-value\nsafe follow-up\n")
     output = TrainingProgressService(manager).get_bounded_log(context, job.job, maximum_bytes=1024)
     assert "synthetic-secret-value" not in output
     assert "safe diagnostic" in output and "safe follow-up" in output

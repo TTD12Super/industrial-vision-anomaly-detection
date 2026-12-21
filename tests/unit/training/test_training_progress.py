@@ -152,7 +152,7 @@ def test_bounded_log_invalid_utf8_does_not_hide_valid_neighboring_records(tmp_pa
     log = supervisor.config.worker_root / "executions" / attempt["worker_execution_id"] / "worker.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_bytes(b"safe diagnostic\npass\xffword=synthetic-secret-value\nsafe follow-up\n")
-    output = TrainingProgressService(manager).get_bounded_log(context, job.job, maximum_bytes=1024)
+    output = TrainingProgressService(manager).get_bounded_log(context, job.job_id, maximum_bytes=1024)
     assert "synthetic-secret-value" not in output
     assert "safe diagnostic" in output and "safe follow-up" in output
     assert output.count("[diagnostic record omitted: invalid UTF-8]") == 1

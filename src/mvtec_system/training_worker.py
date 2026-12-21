@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
 import subprocess
@@ -46,6 +47,12 @@ STATE_SCHEMA = "inspectra-training-worker-state-v1"
 RESULT_SCHEMA = "inspectra-training-worker-result-v1"
 _ID_HEX = frozenset("0123456789abcdef")
 _ACTIVE_STATES = {"STARTING", "RUNNING", "STOPPING", "UNRESOLVED"}
+_WORKER_LOG_SECRET_LABEL_RE = re.compile(r"(?i)token|password|secret|api[_-]?key|authorization")
+_WORKER_LOG_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
+_WORKER_LOG_PATH_RE = re.compile(r"(?i)(?<![\w])(?:[a-z]:[\\/]|\\\\|/(?!/))[^\r\n]*")
+_MAX_WORKER_DIAGNOSTIC_RECORD_BYTES = 16 * 1024
+_WORKER_DIAGNOSTIC_OMITTED = b"[diagnostic record omitted: unsafe or oversized]\n"
+_WORKER_DIAGNOSTIC_TRUNCATED = b"\n[worker diagnostic output truncated]\n"
 
 
 class WorkerError(RuntimeError):
@@ -65,6 +72,177 @@ def _canonical(payload: Any) -> bytes:
 
 def _fingerprint(payload: Any) -> str:
     return hashlib.sha256(_canonical(payload)).hexdigest()
+
+
+def _redact_worker_log_assignments(text: str) -> str:
+    """Redact labeled assignments in bounded text without regex backtracking.
+
+    This is best-effort protection, not arbitrary-secret detection; the child
+    environment must remain controlled and must not carry production secrets.
+    """
+    output: list[str] = []
+    for line in text.splitlines(keepends=True) or [text]:
+        body = line[:-1] if line.endswith("\n") else line
+        newline = "\n" if line.endswith("\n") else ""
+        redacted = False
+        for match in _WORKER_LOG_SECRET_LABEL_RE.finditer(body):
+            end = match.end()
+            while end < len(body) and (body[end].isalnum() or body[end] in "_-"):
+                end += 1
+            if end < len(body) and body[end] in "\"'":
+                end += 1
+            while end < len(body) and body[end] in " \t":
+                end += 1
+            if end >= len(body) or body[end] not in ":=":
+                continue
+            value = end + 1
+            while value < len(body) and body[value] in " \t":
+                value += 1
+            output.append(body[:value] + "[REDACTED]" + newline)
+            redacted = True
+            break
+        if not redacted:
+            output.append(line)
+    return "".join(output)
+
+
+def _worker_log_line(raw: bytes, *, maximum_bytes: int = _MAX_WORKER_DIAGNOSTIC_RECORD_BYTES) -> bytes:
+    """Sanitize one complete, bounded record; suppress ambiguous records whole."""
+    if len(raw) > _MAX_WORKER_DIAGNOSTIC_RECORD_BYTES:
+        return _WORKER_DIAGNOSTIC_OMITTED
+    if raw.endswith(b"\r\n"):
+        raw = raw[:-2] + b"\n"
+    if b"\r" in raw:
+        return _WORKER_DIAGNOSTIC_OMITTED
+    # Reject the entire record if malformed bytes could split a credential label.
+    # Replacement decoding before redaction could turn pass\\xffword into an
+    # unrecognized key and accidentally persist its unredacted value.
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return _WORKER_DIAGNOSTIC_OMITTED
+    text = _redact_worker_log_assignments(text)
+    text = _WORKER_LOG_BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _WORKER_LOG_PATH_RE.sub("[PATH]", text)
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) > maximum_bytes:
+        return _WORKER_DIAGNOSTIC_OMITTED
+    return encoded
+
+
+def _open_worker_diagnostic(path: Path):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        return os.fdopen(descriptor, "wb", closefd=True)
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def _drain_worker_output(process: subprocess.Popen[Any], path: Path, maximum_bytes: int) -> None:
+    """Drain output independently of storage, bounding records and persisted bytes."""
+    pipe = process.stdout
+    if pipe is None:
+        return
+    written = 0
+    truncated = False
+    pending = bytearray()
+    discarding_record = False
+    stream = None
+    status = {"code": None}
+
+    def mark_unavailable(code: str = "DIAGNOSTIC_STORAGE_UNAVAILABLE") -> None:
+        if status["code"] is None:
+            status["code"] = code
+
+    def close_storage() -> None:
+        nonlocal stream
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                mark_unavailable()
+            stream = None
+
+    def persist_record(raw_record: bytes) -> None:
+        nonlocal written, truncated, stream
+        safe = _worker_log_line(raw_record)
+        remaining = maximum_bytes - written
+        if len(safe) > remaining:
+            truncated = True
+        if stream is None or remaining <= 0:
+            return
+        try:
+            chunk = safe[:remaining]
+            stream.write(chunk)
+            written += len(chunk)
+        except OSError:
+            mark_unavailable()
+            close_storage()
+
+    try:
+        try:
+            stream = _open_worker_diagnostic(path)
+        except OSError:
+            mark_unavailable()
+
+        while True:
+            chunk = pipe.read(4096)
+            if not chunk:
+                break
+            position = 0
+            while position < len(chunk):
+                newline = chunk.find(b"\n", position)
+                end = len(chunk) if newline < 0 else newline + 1
+                part = chunk[position:end]
+                if not discarding_record:
+                    if len(pending) + len(part) > _MAX_WORKER_DIAGNOSTIC_RECORD_BYTES:
+                        pending.clear()
+                        discarding_record = True
+                    else:
+                        pending.extend(part)
+                if newline >= 0:
+                    if discarding_record:
+                        persist_record(_WORKER_DIAGNOSTIC_OMITTED)
+                    else:
+                        persist_record(bytes(pending))
+                    pending.clear()
+                    discarding_record = False
+                position = end
+
+        if discarding_record:
+            persist_record(_WORKER_DIAGNOSTIC_OMITTED)
+        elif pending:
+            persist_record(bytes(pending))
+
+        if stream is not None:
+            if truncated and written:
+                try:
+                    marker = _WORKER_DIAGNOSTIC_TRUNCATED[:maximum_bytes]
+                    stream.seek(max(0, written - len(marker)))
+                    stream.write(marker)
+                except OSError:
+                    mark_unavailable()
+                    close_storage()
+            if stream is not None:
+                try:
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                except OSError:
+                    mark_unavailable()
+                    close_storage()
+    except OSError:
+        # A pipe read error is distinct from storage failure; no raw output is kept.
+        mark_unavailable("DIAGNOSTIC_PIPE_UNAVAILABLE")
+        close_storage()
+    finally:
+        close_storage()
+        process._inspectra_diagnostic_status = status["code"]
+        try:
+            pipe.close()
+        except OSError:
+            pass
 
 
 def _json_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -753,6 +931,19 @@ class WorkerSupervisor:
         if os.name == "nt": namespace = namespace.casefold()
         self._namespace_id = hashlib.sha256(namespace.encode()).hexdigest()[:24]
 
+    @staticmethod
+    def _validated_python_invocation(configured: Path) -> Path:
+        invocation = Path(configured).expanduser().absolute()
+        try:
+            resolved = invocation.resolve(strict=True)
+        except OSError as exc:
+            raise WorkerError("INVALID_PYTHON_EXECUTABLE", "Configured worker interpreter is unavailable.") from exc
+        name = resolved.name.casefold()
+        valid_name = name in {"python.exe", "python"} if os.name == "nt" else (name == "python" or name.startswith("python3"))
+        if not resolved.is_file() or not valid_name:
+            raise WorkerError("INVALID_PYTHON_EXECUTABLE", "Configured worker interpreter is not a Python executable.")
+        return invocation
+
     def _validate_roots(self) -> tuple[Path, Path, Path, Path, tuple[Path, ...]]:
         if os.name != "nt" and self.config.os_process_memory_limit_bytes is not None:
             raise WorkerError(
@@ -763,12 +954,11 @@ class WorkerSupervisor:
         worker = Path(self.config.worker_root).expanduser().absolute()
         managed = Path(self.config.managed_root).expanduser().absolute()
         cache = Path(self.config.torch_hub_cache).expanduser().absolute()
-        python = Path(self.config.python_executable).expanduser().resolve(strict=True)
+        # Validate the real executable target, but preserve the configured path
+        # for invocation. A venv's bin/python is commonly a symlink: resolving it
+        # before exec makes CPython choose base-prefix and lose venv packages.
+        python = self._validated_python_invocation(Path(self.config.python_executable))
         protected = tuple(Path(x).expanduser().resolve(strict=True) for x in self.config.protected_roots)
-        interpreter_name = python.name.casefold()
-        valid_interpreter = interpreter_name in {"python.exe", "python"} if os.name == "nt" else (interpreter_name == "python" or interpreter_name.startswith("python3"))
-        if not python.is_file() or not valid_interpreter:
-            raise WorkerError("INVALID_PYTHON_EXECUTABLE", "Configured worker interpreter is not a Python executable.")
         for root in (worker, managed, cache, *protected):
             current = root
             while not current.exists() and current.parent != current: current = current.parent
@@ -898,7 +1088,12 @@ class WorkerSupervisor:
             if os.name == "nt":
                 job = _WindowsJob(self.config.os_process_memory_limit_bytes)
             argv = [str(python), "-m", "mvtec_system.training_worker", "--request", str(request_path), "--bootstrap", str(bootstrap_path), "--start", str(start_path)]
-            process = self._spawn(argv, repo=Path(__file__).resolve().parents[2], env=_controlled_environment(Path(__file__).resolve().parents[2]))
+            process = self._spawn(
+                argv, repo=Path(__file__).resolve().parents[2],
+                env=_controlled_environment(Path(__file__).resolve().parents[2]),
+                diagnostic_path=execution_dir / "worker.log",
+                maximum_diagnostic_bytes=self.config.maximum_diagnostic_bytes,
+            )
             identity = _process_identity(process) | {"worker_execution_id": worker_id}
             if os.name == "nt":
                 assert isinstance(job, _WindowsJob)
@@ -922,9 +1117,20 @@ class WorkerSupervisor:
                 if process.poll() is not None: break
                 time.sleep(min(0.05, self.config.monitor_interval_seconds))
             assert job is not None
+            exited_before_handshake = process.poll() is not None
             self._terminate_owned(handle=None, process=process, job=job)
-            state["state"] = "FAILED"; state["child_exit_code"] = process.poll(); state["error"] = {"code": "STARTUP_HANDSHAKE_FAILED", "message": "Worker did not complete its ownership handshake before the startup deadline."}; state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
-            raise WorkerError("STARTUP_HANDSHAKE_FAILED", "Worker failed its bounded startup handshake.")
+            diagnostic_status = self._join_worker_diagnostics(process)
+            failure_kind = "child_exited_before_handshake" if exited_before_handshake else "ownership_handshake_timeout"
+            failure_message = (
+                f"Worker exited before its ownership handshake (exit code {process.returncode})."
+                if exited_before_handshake else
+                "Worker did not complete its ownership handshake before the startup deadline."
+            )
+            state["startup_failure_kind"] = failure_kind
+            if diagnostic_status is not None:
+                state["diagnostic_status"] = diagnostic_status
+            state["state"] = "FAILED"; state["child_exit_code"] = process.returncode; state["error"] = {"code": "STARTUP_HANDSHAKE_FAILED", "message": failure_message}; state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
+            raise WorkerError("STARTUP_HANDSHAKE_FAILED", failure_message)
         except Exception as exc:
             if process is not None and process.poll() is None:
                 try:
@@ -933,12 +1139,18 @@ class WorkerSupervisor:
                     process.terminate()
                     process.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
-                    try: process.kill()
-                    except OSError: pass
+                    try:
+                        process.kill()
+                        process.wait(timeout=10)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            diagnostic_status = None if process is None else self._join_worker_diagnostics(process)
             if state is not None and state_path.exists():
                 try:
                     state["state"] = "FAILED"
                     state["child_exit_code"] = None if process is None else process.poll()
+                    if diagnostic_status is not None:
+                        state["diagnostic_status"] = diagnostic_status
                     state["error"] = {"code": getattr(exc, "code", "WORKER_LAUNCH_FAILED"), "message": getattr(exc, "message", "Worker process could not be safely launched.")[:512]}
                     state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
                 except OSError: pass
@@ -946,18 +1158,43 @@ class WorkerSupervisor:
             if job is not None: job.close()
             raise
 
-    def _spawn(self, argv: list[str], *, repo: Path, env: dict[str, str]) -> subprocess.Popen[Any]:
-        kwargs: dict[str, Any] = {"cwd": str(repo), "env": env, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "shell": False, "close_fds": True}
+    @staticmethod
+    def _join_worker_diagnostics(process: subprocess.Popen[Any]) -> str | None:
+        thread = getattr(process, "_inspectra_diagnostic_thread", None)
+        if thread is not None:
+            thread.join(timeout=5)
+            if thread.is_alive():
+                return "DIAGNOSTIC_DRAIN_INCOMPLETE"
+        return getattr(process, "_inspectra_diagnostic_status", None)
+
+    def _spawn(self, argv: list[str], *, repo: Path, env: dict[str, str],
+               diagnostic_path: Path | None = None, maximum_diagnostic_bytes: int | None = None) -> subprocess.Popen[Any]:
+        kwargs: dict[str, Any] = {"cwd": str(repo), "env": env, "stdin": subprocess.DEVNULL,
+                                  "stdout": subprocess.PIPE if diagnostic_path is not None else subprocess.DEVNULL,
+                                  "stderr": subprocess.STDOUT if diagnostic_path is not None else subprocess.DEVNULL,
+                                  "shell": False, "close_fds": True, "bufsize": 0}
         if os.name == "nt": kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else: kwargs["start_new_session"] = True
-        return subprocess.Popen(argv, **kwargs)
+        process = subprocess.Popen(argv, **kwargs)
+        if diagnostic_path is not None:
+            maximum = 64 * 1024 if maximum_diagnostic_bytes is None else maximum_diagnostic_bytes
+            if type(maximum) is not int or maximum <= 0:
+                process.kill(); process.wait(timeout=5)
+                raise WorkerError("INVALID_DIAGNOSTIC_BOUND", "Worker diagnostic byte bound is invalid.")
+            thread = threading.Thread(target=_drain_worker_output, args=(process, diagnostic_path, maximum),
+                                      name="inspectra-worker-diagnostics", daemon=True)
+            process._inspectra_diagnostic_thread = thread
+            thread.start()
+        return process
 
     @staticmethod
     def _terminate_owned(handle: "TrainingWorkerHandle | None", process: subprocess.Popen[Any], job: _WindowsJob | _PosixProcessGroup) -> None:
         if process.poll() is None:
             job.terminate(137)
             try: process.wait(timeout=10)
-            except subprocess.TimeoutExpired: process.kill()
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
 
     def inspect(self, worker_execution_id: str) -> WorkerExecutionReceipt:
         _safe_id(worker_execution_id, "worker execution ID")
@@ -1385,7 +1622,10 @@ class TrainingWorkerHandle:
 
     def _finalize(self, exit_code: int | None, *, forced: bool=False) -> WorkerExecutionReceipt:
         if self._finished: return self._finished
+        diagnostic_status = self.supervisor._join_worker_diagnostics(self.process)
         self.read_events(); state=self._state(); state["child_exit_code"]=exit_code; state["updated_at_utc"]=_utc()
+        if diagnostic_status is not None:
+            state["diagnostic_status"] = diagnostic_status
         result_path=self.execution_dir/"result.json"; result=None; candidate=None; error=state.get("error")
         if result_path.is_file():
             try: result=_read_json(result_path,maximum=self.supervisor.config.maximum_diagnostic_bytes*16)

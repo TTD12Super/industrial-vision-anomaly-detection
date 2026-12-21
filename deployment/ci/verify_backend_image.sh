@@ -15,7 +15,7 @@ case "$mode" in
   smoke)
     docker run --rm --network none --read-only --user 10001:10001 \
       --cap-drop ALL --security-opt no-new-privileges:true \
-      --tmpfs /tmp:rw,size=256m,mode=1777,uid=10001,gid=10001 \
+      --tmpfs /tmp:rw,size=2g,mode=1777,uid=10001,gid=10001 \
       --tmpfs /var/lib/inspectra/predictions:rw,size=32m,mode=0700,uid=10001,gid=10001 \
       --tmpfs /var/lib/inspectra/management:rw,size=32m,mode=0700,uid=10001,gid=10001 \
       --tmpfs /var/cache/inspectra/dinov2:rw,size=32m,mode=0700,uid=10001,gid=10001 \

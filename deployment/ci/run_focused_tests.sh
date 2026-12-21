@@ -36,6 +36,7 @@ tests=(
   tests/unit/training/test_training_worker.py::test_worker_log_redacts_complete_authorization_and_quoted_values
   tests/unit/training/test_training_worker.py::test_worker_log_suppresses_paths_with_spaces
   tests/unit/training/test_training_worker.py::test_worker_log_malformed_utf8_is_safely_decoded
+  tests/unit/training/test_training_worker.py::test_worker_log_suppresses_invalid_utf8_inside_secret_labels
   tests/unit/training/test_training_worker.py::test_worker_log_suppresses_ambiguous_carriage_return_record
   tests/unit/training/test_training_worker.py::test_worker_log_oversized_unterminated_record_is_suppressed
   tests/unit/training/test_training_worker.py::test_worker_log_redaction_handles_credential_at_read_boundary
@@ -46,6 +47,8 @@ tests=(
   tests/unit/training/test_training_worker.py::test_failed_worker_startup_records_exit_code_and_releases_namespace_lock
   tests/unit/training/test_training_worker.py::test_worker_startup_timeout_is_distinguished_and_reaped
   tests/unit/training/test_training_progress.py::test_bounded_logs_redact_secrets_and_absolute_paths
+  tests/unit/training/test_training_progress.py::test_bounded_log_omits_invalid_utf8_secret_labels_at_api_boundary
+  tests/unit/training/test_training_progress.py::test_bounded_log_invalid_utf8_does_not_hide_valid_neighboring_records
   tests/unit/training/test_training_progress.py::test_bounded_logs_redact_authorization_and_space_containing_paths
   tests/unit/training/test_training_progress.py::test_bounded_log_tail_omits_record_when_starting_inside_legacy_secret
   tests/unit/production/test_artifacts_only.py

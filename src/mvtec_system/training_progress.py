@@ -228,10 +228,19 @@ class TrainingProgressService:
             return ""
         except OSError as exc:
             raise JobError("LOG_UNAVAILABLE", "Worker log could not be read safely.") from exc
-        text = payload.decode("utf-8", errors="replace")
+        # Legacy or tampered log bytes are untrusted. In particular, malformed
+        # UTF-8 may split a credential label and defeat the second-layer redactor.
+        # Never expose an ambiguous record or a partial multi-byte sequence.
+        safe_lines = []
+        for raw_line in payload.splitlines():
+            try:
+                safe_lines.append(_safe_text(raw_line.decode("utf-8", errors="strict"), 2048))
+            except UnicodeDecodeError:
+                safe_lines.append("[diagnostic record omitted: invalid UTF-8]")
+        text = "\\n".join(safe_lines)
         if size > maximum_bytes:
             text = "[earlier log content omitted]\n" + text
-        return "\n".join(_safe_text(line, 2048) for line in text.splitlines())
+        return text
 
     def _read_events(self, path: Path, worker_id: str, execution_dir: Path) -> tuple[tuple[ProgressEvent, ...], bool]:
         if not _safe_regular_file(path, execution_dir):

@@ -114,7 +114,13 @@ def _worker_log_line(raw: bytes, *, maximum_bytes: int = _MAX_WORKER_DIAGNOSTIC_
         raw = raw[:-2] + b"\n"
     if b"\r" in raw:
         return _WORKER_DIAGNOSTIC_OMITTED
-    text = raw.decode("utf-8", errors="replace")
+    # Reject the entire record if malformed bytes could split a credential label.
+    # Replacement decoding before redaction could turn pass\\xffword into an
+    # unrecognized key and accidentally persist its unredacted value.
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return _WORKER_DIAGNOSTIC_OMITTED
     text = _redact_worker_log_assignments(text)
     text = _WORKER_LOG_BEARER_RE.sub("Bearer [REDACTED]", text)
     text = _WORKER_LOG_PATH_RE.sub("[PATH]", text)

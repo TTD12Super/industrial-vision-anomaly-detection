@@ -224,6 +224,17 @@ def test_worker_log_malformed_utf8_is_safely_decoded():
     assert safe.decode("utf-8", errors="strict")
 
 
+@pytest.mark.parametrize("raw,forbidden", [
+    (b"pass\\xffword=synthetic-secret-value\\n", b"synthetic-secret-value"),
+    (b"Authoriz\\xffation: Bearer synthetic-secret-value\\n", b"synthetic-secret-value"),
+    (b"pass\\xe2\\x82word=synthetic-secret-value\\n", b"synthetic-secret-value"),
+])
+def test_worker_log_suppresses_invalid_utf8_inside_secret_labels(raw, forbidden):
+    safe = _worker_log_line(raw)
+    assert safe == b"[diagnostic record omitted: unsafe or oversized]\\n"
+    assert forbidden not in safe
+
+
 def test_worker_log_suppresses_ambiguous_carriage_return_record():
     safe = _worker_log_line(b"password=first\rsecond-half-secret\n")
     assert b"first" not in safe and b"second-half-secret" not in safe

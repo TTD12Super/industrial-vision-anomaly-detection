@@ -32,6 +32,12 @@ from .training_worker import (
     _training_config_dict,
     request_worker_stop,
 )
+from .maintenance_quiescence import (
+    QuiescenceCertificate,
+    QuiescenceEvidenceError,
+    state_fingerprint,
+    verify_certificate,
+)
 
 
 JOB_SCHEMA_VERSION = 1
@@ -227,6 +233,14 @@ class TrainingJobRepository:
                 );"""
             )
             connection.execute("INSERT OR IGNORE INTO job_meta(key,value) VALUES('schema',?)", (JOB_DB_SCHEMA,))
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS maintenance_quiescence ("
+                "attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE RESTRICT,"
+                "job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE RESTRICT,"
+                "worker_execution_id TEXT NOT NULL, request_fingerprint TEXT NOT NULL,"
+                "certificate_json TEXT NOT NULL, certificate_sha256 TEXT NOT NULL,"
+                "created_at_utc TEXT NOT NULL)"
+            )
             connection.commit()
         except Exception:
             connection.rollback()
@@ -245,6 +259,84 @@ class TrainingJobRepository:
         with self.transaction_scope() as db:
             rows = db.execute("SELECT * FROM attempts WHERE job_id=? ORDER BY ordinal", (job_id,)).fetchall()
         return tuple(_attempt_dict(row) for row in rows)
+
+    def store_quiescence_certificate(self, certificate: QuiescenceCertificate) -> None:
+        """Persist separate evidence without changing job, attempt or artifacts.
+
+        This table is intentionally not consulted by dispatch, startup recovery,
+        lifecycle admission or safe-stop until a later reviewed integration.
+        """
+        if not isinstance(certificate, QuiescenceCertificate):
+            raise QuiescenceEvidenceError("typed quiescence evidence is required")
+        observation = certificate.process_observation
+        if not verify_certificate(
+            certificate, job_id=certificate.job_id, attempt_id=certificate.attempt_id,
+            worker_execution_id=certificate.worker_execution_id, namespace=certificate.namespace,
+            request_fingerprint=certificate.request_fingerprint,
+            storage_identity=certificate.storage_identity, state_fingerprint=certificate.state_fingerprint,
+            current_boot_id=observation.boot_id,
+            current_process_snapshot_sha256=observation.snapshot_sha256,
+        ):
+            raise QuiescenceEvidenceError("certificate is malformed or internally inconsistent")
+        payload = _canonical(certificate.payload() | {"certificate_sha256": certificate.certificate_sha256})
+        now = _utc()
+        with self.transaction_scope() as db:
+            row = db.execute(
+                "SELECT a.attempt_id,a.job_id,a.ordinal,a.state AS attempt_state,a.worker_execution_id,"
+                "a.request_fingerprint,a.created_at_utc AS attempt_created_at_utc,"
+                "a.updated_at_utc AS attempt_updated_at_utc,a.completed_at_utc,a.result_json,a.error_json AS attempt_error_json,"
+                "a.candidate_integrity,a.event_sequence,j.state AS job_state,j.namespace,j.updated_at_utc AS job_updated_at_utc,"
+                "j.error_json AS job_error_json "
+                "FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+                "WHERE a.attempt_id=? AND a.job_id=?", (certificate.attempt_id, certificate.job_id)).fetchone()
+            if (row is None or row["job_state"] != JobState.UNRESOLVED.value
+                    or row["attempt_state"] != AttemptState.UNRESOLVED.value
+                    or row["worker_execution_id"] != certificate.worker_execution_id
+                    or row["request_fingerprint"] != certificate.request_fingerprint
+                    or row["namespace"] != certificate.namespace):
+                raise QuiescenceEvidenceError("certificate identity or unresolved state does not match the database")
+            persisted_state = {
+                key: row[key] for key in (
+                    "attempt_id", "job_id", "ordinal", "attempt_state", "worker_execution_id",
+                    "request_fingerprint", "attempt_created_at_utc", "attempt_updated_at_utc",
+                    "completed_at_utc", "result_json", "attempt_error_json", "candidate_integrity",
+                    "event_sequence", "job_state", "namespace", "job_updated_at_utc", "job_error_json",
+                )
+            }
+            if state_fingerprint(persisted_state) != certificate.state_fingerprint:
+                raise QuiescenceEvidenceError("certificate state fingerprint does not match persisted records")
+            prior = db.execute("SELECT certificate_json,certificate_sha256 FROM maintenance_quiescence WHERE attempt_id=?",
+                               (certificate.attempt_id,)).fetchone()
+            if prior is not None:
+                if prior["certificate_json"] != payload or prior["certificate_sha256"] != certificate.certificate_sha256:
+                    raise QuiescenceEvidenceError("conflicting certificate already exists")
+                return
+            db.execute(
+                "INSERT INTO maintenance_quiescence(attempt_id,job_id,worker_execution_id,request_fingerprint,"
+                "certificate_json,certificate_sha256,created_at_utc) VALUES(?,?,?,?,?,?,?)",
+                (certificate.attempt_id, certificate.job_id, certificate.worker_execution_id,
+                 certificate.request_fingerprint, payload, certificate.certificate_sha256, now))
+
+    def quiescence_certificate(self, attempt_id: str) -> str | None:
+        """Return the immutable serialized evidence; callers must revalidate freshness."""
+        with self.transaction_scope() as db:
+            row = db.execute("SELECT certificate_json FROM maintenance_quiescence WHERE attempt_id=?",
+                             (attempt_id,)).fetchone()
+        return None if row is None else str(row["certificate_json"])
+
+    def quiescence_state_fingerprint(self, attempt_id: str) -> str:
+        """Return the current state identity so stale certificates can be rejected."""
+        with self.transaction_scope() as db:
+            row = db.execute(
+                "SELECT a.attempt_id,a.job_id,a.ordinal,a.state AS attempt_state,a.worker_execution_id,"
+                "a.request_fingerprint,a.created_at_utc AS attempt_created_at_utc,"
+                "a.updated_at_utc AS attempt_updated_at_utc,a.completed_at_utc,a.result_json,a.error_json AS attempt_error_json,"
+                "a.candidate_integrity,a.event_sequence,j.state AS job_state,j.namespace,j.updated_at_utc AS job_updated_at_utc,"
+                "j.error_json AS job_error_json FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+                "WHERE a.attempt_id=?", (attempt_id,)).fetchone()
+        if row is None:
+            raise JobError("TRAINING_ATTEMPT_NOT_FOUND", "The training attempt does not exist.")
+        return state_fingerprint(dict(row))
 
     def snapshot(self) -> dict[str, Any]:
         with self.transaction_scope() as db:

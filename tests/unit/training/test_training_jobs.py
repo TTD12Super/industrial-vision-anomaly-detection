@@ -499,6 +499,40 @@ def test_recover_keeps_inaccessible_execution_storage_unresolved(tmp_path, monke
     assert record.state == repo.snapshot()["attempts"][0]["state"] == JobState.UNRESOLVED
     assert record.error["code"] == "ORIGINAL_LAUNCH_FAILURE"
     assert repo.snapshot()["attempts"][0]["worker_execution_id"] == attempt["worker_execution_id"]
+
+
+def test_quiescence_certificate_persists_separately_without_unblocking_unresolved_job(tmp_path):
+    from mvtec_system.maintenance_quiescence import (
+        ProcessObservation, capture_storage_identity, create_certificate,
+    )
+
+    manager, repo, _supervisor = _manager(tmp_path)
+    job = manager.submit(_context(), _request())
+    started = manager.dispatch_next(_context())
+    attempt = started.attempts[0]
+    manager._mark_unresolved(job.job_id, attempt["attempt_id"], "HISTORICAL_UNKNOWN", "preserved")
+    root = tmp_path / "workers"
+    (root / "executions").mkdir(parents=True)
+    (root / "candidates").mkdir()
+    storage = capture_storage_identity(root, attempt["worker_execution_id"], attempt["request_fingerprint"],
+                                       "test-ebs-uuid")
+    cert = create_certificate(
+        job_id=job.job_id, attempt_id=attempt["attempt_id"],
+        worker_execution_id=attempt["worker_execution_id"], namespace="test-ns",
+        request_fingerprint=attempt["request_fingerprint"], storage_identity=storage,
+        state_fingerprint=repo.quiescence_state_fingerprint(attempt["attempt_id"]),
+        observation=ProcessObservation("boot-test", "2026-12-22T00:00:00Z", "c" * 64, True, ()),
+    )
+
+    repo.store_quiescence_certificate(cert)
+
+    record = manager.get(_context(), job.job_id)
+    saved = repo.quiescence_certificate(attempt["attempt_id"])
+    assert saved is not None and cert.certificate_sha256 in saved
+    assert record.state == record.attempts[0]["state"] == JobState.UNRESOLVED
+    assert record.error["code"] == "HISTORICAL_UNKNOWN"
+    with pytest.raises(JobError):
+        manager.retry(_context(), job.job_id)
     with pytest.raises(JobError):
         manager.dispatch_next(_context())
     assert len(repo.snapshot()["attempts"]) == 1

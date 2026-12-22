@@ -1,0 +1,15 @@
+name: Inspectra CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  registration-guard:
+    if: ${{ false }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Registration-only workflow
+        run: echo "Select the corrective branch to run its full Inspectra CI workflow."

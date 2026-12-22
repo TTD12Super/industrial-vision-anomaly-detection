@@ -6,7 +6,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from backend.services.lifecycle_admission import LifecycleClosed
+from backend.services.lifecycle_admission import LifecycleClosed, LifecycleGateError
 from backend.services.training_management_composition import LocalTrainingDispatcher
 from mvtec_system.training_evaluation import BoundedEvaluationExecutor
 
@@ -18,6 +18,11 @@ class _LeaseGate:
         self.active = 0
         self.close_on_call: int | None = None
         self.on_close = None
+
+    def state(self):
+        if self.open:
+            return {"status": "OPEN"}
+        return {"status": "CLOSING", "purpose": "scheduled_shutdown"}
 
     @contextmanager
     def admit(self):
@@ -61,8 +66,40 @@ def test_training_dispatcher_rechecks_gate_before_dispatching_next_queued_job():
                                          lifecycle_gate=gate)
     gate.close_on_call = 3
     gate.on_close = dispatcher._stop.set
-    dispatcher._run()
-    assert manager.dispatches == 1
+    thread = threading.Thread(target=dispatcher._run, daemon=True)
+    dispatcher._thread = thread
+    thread.start()
+    try:
+        thread.join(timeout=2)
+        assert not thread.is_alive(), f"dispatcher did not reach admission denial: {gate.calls} admission attempts"
+        assert gate.calls == 3
+        assert manager.dispatches == 1
+        assert gate.active == 0
+    finally:
+        dispatcher.close(timeout_seconds=1)
+
+
+def test_training_dispatcher_retains_active_lease_when_gate_state_is_unreadable(caplog):
+    class UnreadableGate(_LeaseGate):
+        def state(self):
+            raise LifecycleGateError("lifecycle state is missing or invalid")
+
+    gate = UnreadableGate()
+    manager = SimpleNamespace(list=lambda *args, **kwargs: [])
+    dispatcher = LocalTrainingDispatcher(manager, namespace="test", poll_seconds=0,
+                                         lifecycle_gate=gate)
+    lease = gate.admit()
+    lease.__enter__()
+    dispatcher._lease = lease
+    dispatcher._stop.wait = lambda _seconds: dispatcher._stop.set()
+    try:
+        dispatcher._run()
+        assert dispatcher._lease is lease
+        assert gate.active == 1
+        assert gate.calls == 1
+        assert "Training dispatcher iteration failed (LifecycleGateError)" in caplog.text
+    finally:
+        dispatcher.close(timeout_seconds=1)
     assert gate.active == 0
 
 

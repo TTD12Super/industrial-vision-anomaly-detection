@@ -15,7 +15,7 @@ from typing import Any
 
 from backend.api.training_management import TrainingManagementServices
 from backend.services.active_runtime_service import ActiveRuntimeService
-from backend.services.lifecycle_admission import LifecycleGate, LifecycleGateError
+from backend.services.lifecycle_admission import LifecycleClosed, LifecycleGate
 
 logger = logging.getLogger(__name__)
 
@@ -101,8 +101,9 @@ class LocalTrainingDispatcher:
                         self._stop.wait(self.poll_seconds)
                         continue
                 if self._lease is None and self.lifecycle_gate is not None:
-                    self._lease = self.lifecycle_gate.admit()
-                    self._lease.__enter__()
+                    lease = self.lifecycle_gate.admit()
+                    lease.__enter__()
+                    self._lease = lease
                 records = self.manager.list(self.context, limit=100, offset=0)
                 active = [item for item in records if item.state in {
                     "STARTING", "RUNNING", "CANCEL_REQUESTED", "UNRESOLVED",
@@ -118,8 +119,9 @@ class LocalTrainingDispatcher:
                         self._lease.__exit__(None, None, None)
                         self._lease = None
                     if self.lifecycle_gate is not None:
-                        self._lease = self.lifecycle_gate.admit()
-                        self._lease.__enter__()
+                        lease = self.lifecycle_gate.admit()
+                        lease.__enter__()
+                        self._lease = lease
                     self.manager.dispatch_next(self.context)
                     records = self.manager.list(self.context, limit=100, offset=0)
                     active = [item for item in records if item.state in {
@@ -128,13 +130,12 @@ class LocalTrainingDispatcher:
                 if self._lease is not None and not active:
                     self._lease.__exit__(None, None, None)
                     self._lease = None
-            except LifecycleGateError:
-                if self._lease is not None:
-                    self._lease.__exit__(None, None, None)
-                    self._lease = None
+            except LifecycleClosed:
+                # Admission was denied. No lease was acquired by that attempt.
+                pass
             except Exception as exc:
                 # Keep an acquired lease when status is unknown. A host stop
-                # must not infer idle from an unreadable job registry.
+                # must not infer idle from an unreadable gate or job registry.
                 logger.warning("Training dispatcher iteration failed (%s).", type(exc).__name__)
             self._stop.wait(self.poll_seconds)
 

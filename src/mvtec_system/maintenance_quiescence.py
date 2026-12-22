@@ -60,7 +60,8 @@ class MaintenanceWriterLock:
         self._local = threading.local()
 
     @contextmanager
-    def hold(self, *, exclusive: bool = False, timeout_seconds: float = 30.0):
+    def hold(self, *, exclusive: bool = False, timeout_seconds: float = 30.0,
+             retain_inherited: bool = False):
         if timeout_seconds <= 0:
             raise ValueError("maintenance lock timeout must be positive")
         with self._thread_lock:
@@ -104,7 +105,7 @@ class MaintenanceWriterLock:
                 self._local.depth = 1
                 self._local.exclusive = exclusive
                 try:
-                    yield
+                    yield fd
                 finally:
                     self._local.depth = 0
                     self._local.exclusive = False
@@ -112,7 +113,7 @@ class MaintenanceWriterLock:
                         import msvcrt
                         os.lseek(fd, 0, os.SEEK_SET)
                         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
+                    elif not retain_inherited:
                         import fcntl
                         fcntl.flock(fd, fcntl.LOCK_UN)
             finally:

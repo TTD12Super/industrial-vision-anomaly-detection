@@ -118,6 +118,8 @@ class ModelRegistry:
         if (not isinstance(receipt, dict) or receipt.get("schema_version") != _CANDIDATE_SCHEMA
                 or receipt.get("status") != "complete" or receipt.get("deployment_authorized") is not False):
             raise ModelRegistryError("candidate receipt does not meet the verified non-deployment contract")
+        if "isolated_authority" in receipt:
+            raise ModelRegistryError("isolated qualification candidates cannot enter the model registry")
         exact_rel = receipt.get("exact_knn", {}).get("relative_path") if isinstance(receipt.get("exact_knn"), dict) else None
         patch_rel = receipt.get("raw_patchcore", {}).get("relative_path") if isinstance(receipt.get("raw_patchcore"), dict) else None
         if exact_rel != "exact_knn" or patch_rel != "raw_patchcore":

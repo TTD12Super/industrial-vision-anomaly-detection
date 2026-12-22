@@ -45,7 +45,9 @@ from .maintenance_quiescence import (
     state_fingerprint,
     verify_certificate,
 )
-from .namespace_handoff import HANDOFF_SCHEMA, ISOLATED_SCHEMA, application_writer_lock
+from .namespace_handoff import (
+    HANDOFF_SCHEMA, ISOLATED_SCHEMA, application_writer_lock, qualification_grant, qualification_matches,
+)
 
 
 JOB_SCHEMA_VERSION = 1
@@ -185,6 +187,10 @@ def _writer_coordinated(method):
         with self.repository.maintenance_lock.hold(
                 exclusive=False, timeout_seconds=self.policy.busy_timeout_seconds):
             if method.__name__ not in {"get", "list"}:
+                grant = qualification_grant()
+                if grant is not None and not qualification_matches(
+                        self.repository.database, self.namespace, Path(self.supervisor.config.worker_root)):
+                    raise JobError("EXECUTION_AUTHORITY_REQUIRED", "Training namespace does not own execution authority.")
                 with self.repository.transaction_scope():
                     pass
             return method(self, *args, **kwargs)
@@ -200,7 +206,7 @@ class TrainingJobRepository:
         self.busy_timeout_seconds = busy_timeout_seconds
         self.historical_only = historical_only
         self.maintenance_lock = application_writer_lock(self.database)
-        if historical_only:
+        if historical_only or qualification_matches(self.database):
             with self.transaction_scope(historical_read=True):
                 pass
         else:
@@ -220,12 +226,15 @@ class TrainingJobRepository:
         connection.execute("PRAGMA synchronous=FULL")
         return connection
 
-    @staticmethod
-    def _check_schema(db: sqlite3.Connection, *, historical_read: bool = False) -> None:
+    def _check_schema(self, db: sqlite3.Connection, *, historical_read: bool = False) -> None:
         row = db.execute("SELECT value FROM job_meta WHERE key='schema'").fetchone()
         if row is not None and (row[0] == JOB_DB_SCHEMA
                                 or historical_read and row[0] in {HANDOFF_SCHEMA, ISOLATED_SCHEMA}):
             return
+        if row is not None and row[0] == HANDOFF_SCHEMA and qualification_matches(self.database):
+            saved = db.execute("SELECT value FROM job_meta WHERE key='execution_authority'").fetchone()
+            if saved is not None and saved[0] == qualification_grant()["payload"]:
+                return
         raise JobError("UNSUPPORTED_DATABASE_SCHEMA", "Training job database schema is unsupported for this operation.")
 
     def _initialize(self) -> None:
@@ -654,6 +663,8 @@ class TrainingJobManager:
             raise JobError("UNTRUSTED_AUTHORIZATION_CONTEXT", "A trusted service authorization context is required.")
         if context.namespace != self.namespace or operation not in context.operations:
             raise JobError("FORBIDDEN", "Authorization context does not permit this operation in the job namespace.")
+        if row is not None and row["namespace"] != self.namespace:
+            raise JobError("FORBIDDEN", "Job belongs to a different training namespace.")
         if row is not None and row["principal_id"] != context.principal_id and "admin" not in context.operations:
             raise JobError("FORBIDDEN", "Job is not accessible to this principal.")
 

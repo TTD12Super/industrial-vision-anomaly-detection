@@ -1,6 +1,10 @@
 from contextlib import contextmanager
 from dataclasses import replace
+import os
+from pathlib import Path
 import sqlite3
+import sys
+import time
 
 import pytest
 
@@ -31,7 +35,7 @@ def recovery(tmp_path):
     workers = tmp_path / "workers"
     (workers / "legacy").mkdir(parents=True)
     (workers / "fresh").mkdir()
-    evidence = RecoveryEvidence("isolated-volume", "legacy", "fresh", "a" * 64, "fence-1")
+    evidence = RecoveryEvidence("test-only:isolated-volume", "legacy", "fresh", "a" * 64, "fence-1")
 
     @contextmanager
     def verifier():
@@ -173,3 +177,122 @@ def test_direct_worker_child_refuses_migrated_ledger_before_writing(recovery):
         "--start", str(execution / "start.json"),
     ]) == 79
     assert list(execution.iterdir()) == [request]
+
+
+def _install_child_test_encoder():
+    """Substitute the encoder in the test process only; keep normal builders."""
+    import torch
+    from mvtec_system.core.dinov2 import SharedDINOv2
+    from mvtec_system.training_orchestrator import TrainingOrchestrator
+
+    class Backbone(torch.nn.Module):
+        patch_size = 14
+
+        def forward_features(self, images):
+            count = (images.shape[-2] // 14) * (images.shape[-1] // 14)
+            base = torch.arange(768, device=images.device).float() / 768
+            spatial = torch.arange(count, device=images.device).float() / count
+            means = images.mean(dim=(1, 2, 3))
+            patches = torch.sin(base[None, None, :] + spatial[None, :, None] + means[:, None, None])
+            return {"x_norm_patchtokens": patches, "x_norm_clstoken": patches.mean(dim=1)}
+
+        def get_intermediate_layers(self, images, n, **kwargs):
+            result = self.forward_features(images)
+            return [(result["x_norm_patchtokens"] * (layer / 12),
+                     result["x_norm_clstoken"]) for layer in n]
+
+    TrainingOrchestrator._get_encoder = lambda self, config, cache: SharedDINOv2(
+        config=config, backbone=Backbone(), device="cpu")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux inherited flock and procfs")
+def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp_path):
+    from PIL import Image
+    from mvtec_system.data.dataset_import import DatasetImportLimits, DatasetImportRequest, import_dataset
+    from mvtec_system.data.managed_validation import ManagedDatasetValidationRequest, validate_managed_dataset
+    from mvtec_system.training_jobs import TrainingJobManager, TrainingJobRequest, local_operator_context
+    from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig
+
+    database, workers, evidence, verifier = recovery
+    handoff = IsolatedNamespaceHandoff(database, workers, verifier)
+    handoff.handoff()
+    source = tmp_path / "source" / "fixture-category" / "train" / "good"
+    source.mkdir(parents=True)
+    for index in range(8):
+        Image.new("RGB", (24, 24), (30 + 12 * index, 70, 110)).save(source / f"{index}.png")
+    managed, cache = tmp_path / "managed", tmp_path / "cache"
+    managed.mkdir()
+    cache.mkdir()
+    profile = "train_only_anomaly"
+    imported = import_dataset(DatasetImportRequest(
+        source=tmp_path / "source", source_type="folder", managed_root=managed,
+        profile=profile, limits=DatasetImportLimits(min_free_bytes=0),
+    ))
+    validated = validate_managed_dataset(ManagedDatasetValidationRequest(managed, imported.import_id, profile))
+    assert validated.state == "VALIDATED" and validated.validation_id
+    destination = workers / "fresh"
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        destination, managed, cache, (), python_executable=Path(sys.executable),
+        startup_timeout_seconds=45, execution_timeout_seconds=180, shutdown_grace_seconds=5,
+        minimum_available_memory_bytes=64 * 1024**2, minimum_free_disk_bytes=32 * 1024**2,
+    ))
+    spawn = supervisor._spawn
+    children = []
+
+    def fixture_spawn(argv, **kwargs):
+        # Use the real worker entrypoint in a separate interpreter. Only its
+        # encoder is substituted, and this fixture is absent from runtime images.
+        code = (
+            "import runpy; "
+            f"runpy.run_path({str(Path(__file__).resolve())!r})['_install_child_test_encoder'](); "
+            "from mvtec_system.training_worker import run_worker_entry; "
+            "raise SystemExit(run_worker_entry())"
+        )
+        child = spawn([argv[0], "-c", code, *argv[3:]], **kwargs)
+        children.append(child)
+        return child
+
+    supervisor._spawn = fixture_spawn
+    with handoff.qualify_destination_for_test():
+        manager = TrainingJobManager(TrainingJobRepository(database), supervisor, namespace="fresh")
+        context = local_operator_context("owner", "fresh")
+        with pytest.raises(JobError, match="different training namespace"):
+            manager.reconcile_job(context, "job")
+        job = manager.submit(context, TrainingJobRequest(imported.import_id, validated.validation_id, "qualification"))
+        active = manager.dispatch_next(context)
+        assert active.job_id == job.job_id and len(children) == 1
+        with pytest.raises(JobError, match="active or unresolved"):
+            manager.dispatch_next(context)
+        deadline = time.monotonic() + 180
+        try:
+            while time.monotonic() < deadline:
+                record = manager.refresh(context, job.job_id)
+                if record.state not in {"STARTING", "RUNNING", "CANCEL_REQUESTED"}:
+                    break
+                time.sleep(0.1)
+            assert record.state == "SUCCEEDED", (record.error, record.attempts)
+            assert children[0].returncode == 0
+            assert record.attempts[0]["candidate_integrity"] == "verified"
+            verified = manager.refresh(context, job.job_id)
+            assert verified.attempts[0]["candidate_integrity"] == "verified"
+            execution = verified.attempts[0]["worker_execution_id"]
+            receipts = list((destination / "candidates" / execution / "candidates").glob("*/candidate_receipt.json"))
+            assert len(receipts) == 1
+            import json
+            receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
+            assert receipt["isolated_authority"]["namespace"] == "fresh"
+            assert receipt["isolated_authority"]["epoch"] == evidence.fence_epoch
+            assert receipt["deployment_authorized"] is False
+            from mvtec_system.model_registry import ModelRegistry, ModelRegistryError
+            with pytest.raises(ModelRegistryError, match="qualification candidates"):
+                ModelRegistry._load_candidate(receipts[0].parent)
+            provenance = receipts[0].parent / "provenance" / "training_execution.json"
+            changed = json.loads(provenance.read_text(encoding="utf-8"))
+            changed["isolated_authority"]["epoch"] = "different-epoch"
+            provenance.write_text(json.dumps(changed), encoding="utf-8")
+            assert manager.refresh(context, job.job_id).attempts[0]["candidate_integrity"] == "invalid_or_unavailable"
+        finally:
+            if children[0].poll() is None:
+                manager.cancel(context, job.job_id)
+                children[0].wait(timeout=10)
+    assert TrainingJobRepository(database, historical_only=True).get_job_row("job")["state"] == "UNRESOLVED"

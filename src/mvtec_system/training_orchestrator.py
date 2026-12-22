@@ -563,6 +563,7 @@ class TrainingOrchestrator:
         *,
         event_callback: Callable[[TrainingStageEvent], None] | None = None,
         stop_requested: Callable[[], bool] | None = None,
+        isolated_authority: dict[str, str] | None = None,
     ) -> TrainingExecutionResult:
         execution_id = uuid.uuid4().hex
         events: list[dict[str, Any]] = []
@@ -768,6 +769,8 @@ class TrainingOrchestrator:
                 "stage_events": events,
                 "deployment_authorized": False,
             }
+            if isolated_authority is not None:
+                provenance["isolated_authority"] = isolated_authority
             (stage_root / "provenance").mkdir()
             _write_json_exclusive(stage_root / "provenance" / "training_execution.json", provenance)
             candidate_receipt = {
@@ -789,6 +792,8 @@ class TrainingOrchestrator:
                 "training_result_schema": "inspectra-training-execution-result-v1",
             }
             current_stage = TrainingStage.CANDIDATE_PUBLICATION
+            if isolated_authority is not None:
+                candidate_receipt["isolated_authority"] = isolated_authority
             _write_json_exclusive(stage_root / "candidate_receipt.json", candidate_receipt)
             state.update({"status": "complete", "completed_at_utc": _utc(), "stage": "candidate_receipt_written"})
             state_path = stage_root / "execution_state.json"

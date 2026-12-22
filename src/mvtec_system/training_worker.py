@@ -30,7 +30,10 @@ from .classification.classifier import LinearClassifierConfig
 from .core.dinov2 import DINOv2Config
 from .data.managed_validation import DatasetValidationConfig
 from .training import TrainingConfig
-from .namespace_handoff import legacy_mutation, managed_worker_ledger, require_legacy_ledger
+from .namespace_handoff import (
+    child_qualification, legacy_mutation, managed_worker_ledger, qualification_grant,
+    require_legacy_ledger, worker_mutation,
+)
 from .training_orchestrator import (
     OrchestrationConfig,
     TrainingOrchestrationError,
@@ -859,12 +862,19 @@ def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) ->
     """Child-only entry; waits for parent ownership assignment before work."""
     execution_parent = request_path.absolute().resolve(strict=False).parent.parent
     ledger = managed_worker_ledger(execution_parent.parent) if execution_parent.name == "executions" else None
+    authority = None
     if ledger is not None:
         try:
-            require_legacy_ledger(ledger)
-        except (OSError, ValueError, sqlite3.Error):
+            bootstrap_authority = _read_json(bootstrap_path).get("isolated_authority")
+            if bootstrap_authority is None:
+                require_legacy_ledger(ledger)
+            else:
+                authority = child_qualification(ledger, execution_parent.parent, bootstrap_authority)
+        except (OSError, ValueError, KeyError, AttributeError, sqlite3.Error, WorkerError):
             return 79
     bootstrap = _read_json(bootstrap_path)
+    if authority is None and bootstrap.get("isolated_authority") is not None:
+        return 79
     request_raw = _read_json(request_path)
     request = TrainingWorkerRequest.from_dict(request_raw)
     worker_id = request.worker_execution_id
@@ -900,8 +910,11 @@ def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) ->
             return 78
         if ledger is not None:
             try:
-                require_legacy_ledger(ledger)
-            except (OSError, ValueError, sqlite3.Error):
+                if authority is None:
+                    require_legacy_ledger(ledger)
+                elif authority != child_qualification(ledger, execution_parent.parent, bootstrap_authority):
+                    return 79
+            except (OSError, ValueError, KeyError, sqlite3.Error):
                 return 79
         emit("mutex_acquired")
         supervisor_identity = _read_json(execution_dir / "execution_state.json").get("supervisor_identity")
@@ -933,7 +946,11 @@ def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) ->
             emit("stage", orchestrator_execution_id=evt.execution_id, stage=evt.stage.value, status=evt.status, timestamp_utc=evt.timestamp_utc, elapsed_seconds=evt.elapsed_seconds, processed_items=evt.processed_items, total_items=evt.total_items, message=(evt.message or "")[:512], failure_code=evt.failure_code)
         def stop_requested() -> bool:
             return stop_path.exists() or _identity_is_alive(supervisor_identity) is not True
-        result = orchestrator.execute(TrainingRequest(request.import_id, request.validation_id, request.training_config), event_callback=stage_callback, stop_requested=stop_requested)
+        authority_options = {} if authority is None else {"isolated_authority": authority}
+        result = orchestrator.execute(
+            TrainingRequest(request.import_id, request.validation_id, request.training_config),
+            event_callback=stage_callback, stop_requested=stop_requested, **authority_options,
+        )
         candidate = None
         if result.status == "passed" and result.candidate_relative_path:
             candidate = result.candidate_relative_path
@@ -1044,7 +1061,7 @@ class WorkerSupervisor:
         if unresolved:
             raise WorkerError("UNRESOLVED_PREVIOUS_EXECUTION", "An earlier worker execution is unresolved; no new worker was launched.")
 
-    @legacy_mutation(lambda self, *args, **kwargs: managed_worker_ledger(self.config.worker_root))
+    @worker_mutation
     def launch(self, import_id: str, validation_id: str, training_config: TrainingConfig | None = None, *, worker_execution_id: str | None = None, job_request_fingerprint: str | None = None) -> "TrainingWorkerHandle":
         training = training_config or TrainingConfig(batch_size=2)
         worker_root, managed, cache, python, protected = self._validate_roots()
@@ -1124,6 +1141,9 @@ class WorkerSupervisor:
                 "minimum_free_disk_bytes": self.config.minimum_free_disk_bytes, "maximum_event_bytes": self.config.maximum_event_bytes,
                 "cpu_threads": self.config.cpu_threads,
             }
+            grant = qualification_grant()
+            if grant is not None:
+                bootstrap["isolated_authority"] = grant["child"]
             _write_json_exclusive(bootstrap_path, bootstrap)
             state = {"schema_version": STATE_SCHEMA, "worker_execution_id": worker_id, "request_fingerprint": fingerprint, "namespace_id": self._namespace_id, "state": "STARTING", "launch_phase": "PREPARED", "started_at_utc": _utc(), "updated_at_utc": _utc(), "supervisor_identity": _current_process_identity(), "process_identity": None, "latest_stage": None, "child_exit_code": None, "candidate": None, "error": None, "resource_summary": {"samples": 0, "max_working_set_bytes_observed": None, "monitoring_enforced_memory_ceiling": self.config.maximum_observed_working_set_bytes is not None, "os_memory_limit_enforced": self.config.os_process_memory_limit_bytes is not None}}
             _atomic_json(state_path, state)
@@ -1224,6 +1244,8 @@ class WorkerSupervisor:
                                   "shell": False, "close_fds": True, "bufsize": 0}
         if os.name == "nt": kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else: kwargs["start_new_session"] = True
+        if (grant := qualification_grant()) is not None:
+            kwargs["pass_fds"] = (grant["child"]["fd"],)
         process = subprocess.Popen(argv, **kwargs)
         if diagnostic_path is not None:
             maximum = 64 * 1024 if maximum_diagnostic_bytes is None else maximum_diagnostic_bytes
@@ -1316,7 +1338,7 @@ class WorkerSupervisor:
         finally:
             mutex.close()
 
-    @legacy_mutation(lambda self, *args, **kwargs: managed_worker_ledger(self.config.worker_root))
+    @worker_mutation
     def reconcile(self, worker_execution_id: str) -> WorkerExecutionReceipt:
         """Safely reconcile one stopped execution while holding its namespace lock.
 
@@ -1609,6 +1631,13 @@ def _verify_candidate_for_request(
         raise WorkerError("UNSAFE_CANDIDATE_REFERENCE", "Candidate evidence or bundle directory is redirected.")
     receipt = _read_json(receipt_path)
     provenance = _read_json(provenance_path, maximum=16 * 1024 * 1024)
+    if (grant := qualification_grant()) is not None:
+        expected_authority = {key: value for key, value in grant["child"].items() if key != "fd"}
+        if (provenance.get("isolated_authority") != expected_authority
+                or receipt.get("isolated_authority") != expected_authority):
+            raise WorkerError("CANDIDATE_AUTHORITY_MISMATCH", "Candidate provenance differs from the active isolated handoff.")
+    elif "isolated_authority" in provenance or "isolated_authority" in receipt:
+        raise WorkerError("CANDIDATE_AUTHORITY_MISMATCH", "Isolated candidate requires its original qualification scope.")
     expected_receipt = {
         "schema_version": "inspectra-training-candidate-v1",
         "execution_id": candidate.name,
@@ -1696,7 +1725,7 @@ class TrainingWorkerHandle:
         state=self._state(); state.update(updates); state["updated_at_utc"]=_utc(); _atomic_json(self._state_path,state)
     def _set_error(self, code: str, message: str) -> None: self._update_state(error={"code":code,"message":message})
 
-    @legacy_mutation(lambda self, *args, **kwargs: managed_worker_ledger(self.supervisor.config.worker_root))
+    @worker_mutation
     def poll(self) -> WorkerExecutionReceipt:
         with self._lock:
             if self._finished: return self._finished
@@ -1740,7 +1769,7 @@ class TrainingWorkerHandle:
             if deadline is not None and time.monotonic()>=deadline: return result
             time.sleep(self.supervisor.config.monitor_interval_seconds)
 
-    @legacy_mutation(lambda self, *args, **kwargs: managed_worker_ledger(self.supervisor.config.worker_root))
+    @worker_mutation
     def request_stop(self, grace_seconds: float | None = None) -> WorkerExecutionReceipt:
         grace=self.supervisor.config.shutdown_grace_seconds if grace_seconds is None else grace_seconds
         if type(grace) not in (int,float) or grace<0: raise ValueError("grace_seconds must be nonnegative")

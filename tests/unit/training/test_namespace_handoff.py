@@ -157,3 +157,19 @@ def test_open_application_clients_lose_mutation_access_but_history_remains_reada
         "--torch-hub-cache", str(workers), "--protected-root", str(workers),
         "--import-id", "a" * 32, "--validation-id", "b" * 32,
     ]) == 2
+
+
+def test_direct_worker_child_refuses_migrated_ledger_before_writing(recovery):
+    from mvtec_system.training_worker import run_worker_entry
+
+    database, workers, _, verifier = recovery
+    execution = workers / "legacy" / "executions" / ("a" * 32)
+    execution.mkdir(parents=True)
+    request = execution / "request.json"
+    request.write_text('{"worker_execution_id":"' + "a" * 32 + '"}', encoding="utf-8")
+    IsolatedNamespaceHandoff(database, workers, verifier).handoff()
+    assert run_worker_entry([
+        "--request", str(request), "--bootstrap", str(execution / "bootstrap.json"),
+        "--start", str(execution / "start.json"),
+    ]) == 79
+    assert list(execution.iterdir()) == [request]

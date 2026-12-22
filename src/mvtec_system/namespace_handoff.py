@@ -39,19 +39,26 @@ def application_writer_lock(database: Path) -> MaintenanceWriterLock:
 def legacy_mutation_guard(database: Path):
     """Fence existing application clients on the standard management ledger."""
     with application_writer_lock(database).hold(timeout_seconds=1):
-        try:
-            IsolatedNamespaceHandoff._node(database, directory=False)
-        except FileNotFoundError:
-            yield
-            return
-        db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)
-        try:
-            schema = db.execute("SELECT value FROM job_meta WHERE key='schema'").fetchone()
-        finally:
-            db.close()
-        if schema != (_LEGACY_SCHEMA,):
-            raise QuiescenceEvidenceError("execution authority is unavailable to this application entrypoint")
+        require_legacy_ledger(database)
         yield
+
+
+def require_legacy_ledger(database: Path) -> None:
+    """Read the current ledger marker without taking the parent's writer lock."""
+    try:
+        IsolatedNamespaceHandoff._node(database, directory=False)
+    except FileNotFoundError:
+        # An absent leaf is allowed for standalone installations. An absent
+        # or redirected parent is not evidence of a standalone installation.
+        IsolatedNamespaceHandoff._node(database.parent, directory=True)
+        return
+    db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        schema = db.execute("SELECT value FROM job_meta WHERE key='schema'").fetchone()
+    finally:
+        db.close()
+    if schema != (_LEGACY_SCHEMA,):
+        raise QuiescenceEvidenceError("execution authority is unavailable to this application entrypoint")
 
 
 def legacy_mutation(database_for):

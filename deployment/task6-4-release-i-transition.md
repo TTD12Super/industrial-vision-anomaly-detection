@@ -121,3 +121,28 @@ Standalone tools pointed outside the managed ledger layout and older binaries
 also require infrastructure writer exclusion. Keep production activation
 disabled until these paths are covered by the source fence and verified
 restoration strategy.
+
+The direct managed worker child entry also refuses the migrated ledger before
+writing diagnostics or reading its bootstrap command. It checks the ledger
+again after acquiring the worker namespace lock. These checks do not provide
+a fence against existing workers or external writers.
+
+### Isolated qualification order
+
+1. Obtain separate approval for an isolated Ubuntu recovery host, an EBS
+   snapshot copy, its encryption access, and the test budget. Keep the recovery
+   host outside production routing and schedules, without production write
+   credentials. Verify volume ID, filesystem UUID, attachment exclusivity, and
+   process and service isolation before any write.
+2. Verify the SQLite backup including committed WAL data, worker artifacts,
+   release checkpoints and helper hash. Exercise failure and restart recovery
+   on the clone with admission closed. Keep the original copy available for
+   restoration. Require a compatible, independently approved restoration pair
+   and helper before rehearsing activation.
+3. Run the focused Linux inventory and reject missing or changing fence
+   evidence. An authorized destination job and verified candidate through the
+   application remain required before acceptance. The qualification API alone
+   does not supply a worker or candidate execution grant.
+4. Stop before production planning if the Release G drain, exclusive writer
+   fence, or restoration cannot be demonstrated. A recovered clone does not
+   establish that live Release G can stop safely.

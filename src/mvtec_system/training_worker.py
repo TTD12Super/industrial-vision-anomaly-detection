@@ -16,6 +16,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from .classification.classifier import LinearClassifierConfig
 from .core.dinov2 import DINOv2Config
 from .data.managed_validation import DatasetValidationConfig
 from .training import TrainingConfig
-from .namespace_handoff import legacy_mutation, managed_worker_ledger
+from .namespace_handoff import legacy_mutation, managed_worker_ledger, require_legacy_ledger
 from .training_orchestrator import (
     OrchestrationConfig,
     TrainingOrchestrationError,
@@ -856,6 +857,13 @@ def _write_event(path: Path, payload: dict[str, Any], max_bytes: int) -> bool:
 
 def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) -> int:
     """Child-only entry; waits for parent ownership assignment before work."""
+    execution_parent = request_path.absolute().resolve(strict=False).parent.parent
+    ledger = managed_worker_ledger(execution_parent.parent) if execution_parent.name == "executions" else None
+    if ledger is not None:
+        try:
+            require_legacy_ledger(ledger)
+        except (OSError, ValueError, sqlite3.Error):
+            return 79
     bootstrap = _read_json(bootstrap_path)
     request_raw = _read_json(request_path)
     request = TrainingWorkerRequest.from_dict(request_raw)
@@ -890,6 +898,11 @@ def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) ->
         if not lock.acquire(float(bootstrap["startup_timeout_seconds"])):
             emit("lock_acquisition_failed")
             return 78
+        if ledger is not None:
+            try:
+                require_legacy_ledger(ledger)
+            except (OSError, ValueError, sqlite3.Error):
+                return 79
         emit("mutex_acquired")
         supervisor_identity = _read_json(execution_dir / "execution_state.json").get("supervisor_identity")
         if _identity_is_alive(supervisor_identity) is not True:

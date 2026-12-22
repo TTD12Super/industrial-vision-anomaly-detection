@@ -16,7 +16,7 @@ ACCESS_FILE = Path("/etc/inspectra/access-readiness.curl")
 APPROVED_PAIRS = Path("/etc/inspectra/approved-release-pairs.json")
 HELPER_SHA256 = "4b2820cbfde36b426c634ee345891b8b89c2df514725d1da33653222ecf83d12"
 # Qualification only. The installed host still requires HELPER_SHA256.
-QUALIFICATION_HELPER_SHA256 = "7925546493e2bcf4131b1718a7767b5d29cedfe71f3b97c65811d98922a7391e"
+QUALIFICATION_HELPER_SHA256 = "4021b053a84dada029807724f3bd07adfb13e58e0c62a3e00267aa6604665c95"
 
 
 def protected_file(path: Path) -> None:

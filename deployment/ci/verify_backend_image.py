@@ -58,8 +58,10 @@ import mvtec_system.runtime_artifacts  # noqa: E402,F401
 import scripts.run_training_worker  # noqa: E402,F401
 import scripts.verify_production_artifacts  # noqa: E402,F401
 import scripts.verify_maintenance_quiescence  # noqa: E402,F401
+import scripts.prepare_production_recovery  # noqa: E402,F401
 require(Path("/app/scripts/verify_production_artifacts.py").is_file(), "artifact verifier missing")
 require(Path("/app/scripts/verify_maintenance_quiescence.py").is_file(), "maintenance verifier missing")
+require(Path("/app/scripts/prepare_production_recovery.py").is_file(), "forward recovery preparer missing")
 for path in (Path("/var/lib/inspectra/predictions"), Path("/var/lib/inspectra/management"),
              Path("/var/cache/inspectra/dinov2"), Path("/var/tmp/inspectra")):
     require(path.is_dir() and os.access(path, os.W_OK), f"runtime path not writable: {path}")

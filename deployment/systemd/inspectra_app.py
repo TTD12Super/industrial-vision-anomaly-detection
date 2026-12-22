@@ -156,11 +156,14 @@ def _env_settings() -> tuple[Path, Path, str]:
 
 
 def _compose_args(env_file: Path) -> list[str]:
-    return [
+    args = [
         "docker", "compose", "--project-directory", str(SOURCE_ROOT / "deployment"),
         "--env-file", str(env_file), "-f", str(SOURCE_ROOT / "deployment/compose.yaml"),
         "-f", str(SOURCE_ROOT / "deployment/compose.production.yaml"),
     ]
+    if os.path.lexists("/etc/inspectra/recovery-authority"):
+        args.extend(["-f", str(SOURCE_ROOT / "deployment/compose.recovery.yaml")])
+    return args
 
 
 def _lock_release() -> object:
@@ -293,8 +296,11 @@ def _check_compose(env_file: Path, env: dict[str, str], refs: dict[str, str]) ->
     rendered = _run(base + ["config", "--format", "json"], timeout=30, env=env)
     if rendered.returncode != 0:
         raise StartupError("production Compose configuration validation failed")
+    policy_args = ["python3", str(SOURCE_ROOT / "deployment/ci/verify_compose_policy.py"), "--require-private-mongodb"]
+    if os.path.lexists("/etc/inspectra/recovery-authority"):
+        policy_args.append("--require-recovery-authority")
     policy = _run(
-        ["python3", str(SOURCE_ROOT / "deployment/ci/verify_compose_policy.py"), "--require-private-mongodb"],
+        policy_args,
         timeout=20,
         input_text=rendered.stdout,
     )
@@ -429,7 +435,7 @@ def start_stack() -> int:
             raise StartupError("systemd-managed MongoDB container is not running")
         _wait_for_database(env_file, refs["backend"])
         lifecycle = _run(["/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
-                          "recover-start"], timeout=10)
+                          "recover-start"], timeout=35)
         if lifecycle.returncode != 0:
             raise StartupError("lifecycle admission could not be safely recovered for startup")
         command = _compose_up_command(env_file)

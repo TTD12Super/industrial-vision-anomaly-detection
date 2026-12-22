@@ -770,7 +770,9 @@ class TrainingOrchestrator:
                 "deployment_authorized": False,
             }
             if isolated_authority is not None:
-                provenance["isolated_authority"] = isolated_authority
+                authority_field = ("production_authority" if isolated_authority.get("purpose") == "production"
+                                   else "isolated_authority")
+                provenance[authority_field] = isolated_authority
             (stage_root / "provenance").mkdir()
             _write_json_exclusive(stage_root / "provenance" / "training_execution.json", provenance)
             candidate_receipt = {
@@ -793,7 +795,7 @@ class TrainingOrchestrator:
             }
             current_stage = TrainingStage.CANDIDATE_PUBLICATION
             if isolated_authority is not None:
-                candidate_receipt["isolated_authority"] = isolated_authority
+                candidate_receipt[authority_field] = isolated_authority
             _write_json_exclusive(stage_root / "candidate_receipt.json", candidate_receipt)
             state.update({"status": "complete", "completed_at_utc": _utc(), "stage": "candidate_receipt_written"})
             state_path = stage_root / "execution_state.json"

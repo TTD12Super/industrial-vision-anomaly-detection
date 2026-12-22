@@ -143,7 +143,13 @@ jobs:
         id: deployment_tests
         if: ${{ always() && steps.checkout.outcome == 'success' }}
         shell: bash
-        run: python3 -m unittest deployment.tests.test_inspectra_state_backup deployment.tests.test_ci_compose_policy deployment.tests.test_production_delivery -v
+        run: |
+          set -euo pipefail
+          python3 -m unittest deployment.tests.test_inspectra_state_backup deployment.tests.test_ci_compose_policy deployment.tests.test_production_delivery -v
+          sudo systemd-run --quiet --wait --pipe --collect --service-type=exec \
+            --property=RuntimeMaxSec=45s --property=TimeoutStopSec=5s --property=KillMode=control-group \
+            --working-directory="$GITHUB_WORKSPACE" \
+            /usr/bin/python3 -B -m unittest -v deployment.tests.test_recovery_readiness
 
       - name: Validate Caddy configuration
         id: caddy_validation

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time as monotonic_time
@@ -34,6 +35,7 @@ TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 ACTIVE_STATES = {"STARTING", "RUNNING", "CANCEL_REQUESTED", "UNRESOLVED"}
 KNOWN_STATES = ACTIVE_STATES | {"QUEUED", "SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "INTERRUPTED"}
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$")
+ORDINARY_MAINTENANCE_ID = "release-maintenance"
 LIFECYCLE_PROBE = (
     "import os\n"
     "from backend.middleware.lifecycle_admission import LifecycleAdmissionMiddleware\n"
@@ -244,28 +246,47 @@ def _training_state() -> tuple[str, ...]:
     return states
 
 
-def _assert_training_maintenance_safe(states: tuple[str, ...]) -> None:
+def _assert_training_maintenance_safe(states: tuple[str, ...], *, offline: bool = False) -> None:
     if {"STARTING", "RUNNING", "CANCEL_REQUESTED"}.intersection(states):
         raise SafeStopError("active training work prevents maintenance")
-    if "UNRESOLVED" not in states:
+    if "UNRESOLVED" not in states and not offline:
         return
-    result = _run([
-        "docker", "exec", "--user", "10001:10001", BACKEND_CONTAINER,
-        "python", "/app/scripts/verify_maintenance_quiescence.py",
-        "--storage-uuid", STORAGE_UUID, "--host-gate-fenced",
-    ], timeout=20, check=False)
+    if offline:
+        ref = _checkpoint_backend_ref()
+        prefix = [
+            "docker", "run", "--rm", "--pull", "never", "--network", "none",
+            "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true",
+            "--mount", f"type=bind,source={STORAGE_ROOT / 'state'},target=/var/lib/inspectra",
+            "--mount", "type=bind,source=/etc/inspectra/recovery-authority,target=/run/inspectra-recovery-authority,readonly",
+            "--env-file", "/etc/inspectra/compose.env", "--env", "INSPECTRA_DEPLOYMENT_MODE=protected_cloud",
+            "--env", "INSPECTRA_TRAINING_MANAGEMENT_ROOT=/var/lib/inspectra/management",
+            "--env", "INSPECTRA_TRAINING_DINO_CACHE_DIR=/var/cache/inspectra/torch/hub",
+            "--entrypoint", "python", ref,
+        ]
+    else:
+        prefix = ["docker", "exec", "--user", "10001:10001", BACKEND_CONTAINER, "python"]
+    result = _run([*prefix, "/app/scripts/verify_maintenance_quiescence.py",
+                   "--storage-uuid", STORAGE_UUID, "--host-gate-fenced"], timeout=20, check=False)
     try:
         payload = json.loads(result.stdout)
     except (json.JSONDecodeError, UnicodeError) as exc:
         raise SafeStopError("unresolved training state has no verifiable maintenance disposition") from exc
     if (result.returncode or not isinstance(payload, dict) or payload.get("ok") is not True
             or type(payload.get("verified_unresolved")) is not int
-            or payload["verified_unresolved"] < 1):
+            or payload["verified_unresolved"] < int("UNRESOLVED" in states)):
         raise SafeStopError("unresolved training state failed maintenance certificate revalidation")
 
 
 def _require_durable_idle() -> None:
     _assert_training_maintenance_safe(_training_state())
+
+
+def _require_start_idle() -> None:
+    if os.path.lexists("/etc/inspectra/recovery-authority"):
+        _assert_training_maintenance_safe(_training_state(), offline=True)
+    else:
+        _require_durable_idle()
 
 
 def _wait_active_idle(gate, timeout: float = 300.0) -> bool:
@@ -349,7 +370,7 @@ def recover_start() -> int:
         expiry = datetime.fromisoformat(str(state["expires_at_utc"])).astimezone(TZ)
         if not (_window(now) or now >= expiry):
             raise SafeStopError("an unexpired night shutdown request prevents application startup")
-        gate.set_open_when_idle(expected_purpose=purpose, check_idle=_require_durable_idle, timeout=2)
+        gate.set_open_when_idle(expected_purpose=purpose, check_idle=_require_start_idle, timeout=2)
     elif state["status"] != "OPEN":
         raise SafeStopError("lifecycle gate state is invalid")
     return 0
@@ -366,14 +387,37 @@ def fail_start() -> int:
     return 0
 
 
+def _require_ordinary_gate(state: dict[str, object], *, allow_open: bool = False) -> None:
+    if state["status"] == "OPEN":
+        fields = ("purpose", "request_id", "requested_at_utc", "expires_at_utc")
+        if allow_open and all(key in state and state[key] is None for key in fields):
+            return
+        raise SafeStopError("ordinary release requires a valid open gate or its own maintenance gate")
+    if state.get("purpose") != "release_maintenance" or state.get("request_id") != ORDINARY_MAINTENANCE_ID:
+        raise SafeStopError("another lifecycle request owns admission; ordinary release refused")
+    try:
+        requested_at = datetime.fromisoformat(str(state["requested_at_utc"]))
+        expires_at = datetime.fromisoformat(str(state["expires_at_utc"]))
+        if requested_at.utcoffset() is None or expires_at.utcoffset() is None or expires_at <= requested_at:
+            raise ValueError("invalid maintenance times")
+    except (KeyError, ValueError) as exc:
+        raise SafeStopError("ordinary release maintenance timestamps are invalid") from exc
+
+
+def require_ordinary_admission() -> int:
+    """Check admission ownership while the deployment caller holds the release lock."""
+    _require_ordinary_gate(_gate_class()(GATE_ROOT).state(), allow_open=True)
+    return 0
+
+
 def maintenance_begin() -> int:
     """Close admission and drain work before release.sh replaces containers."""
     _verify_running_backend_gate()
     gate = _gate_class()(GATE_ROOT)
+    _require_ordinary_gate(gate.state(), allow_open=True)
     now = datetime.now(TZ)
-    state = gate.begin_close("release-maintenance", now, now + timedelta(hours=2), purpose="release_maintenance")
-    if state.get("purpose") != "release_maintenance":
-        raise SafeStopError("a scheduled stop request already owns the lifecycle gate")
+    state = gate.begin_close(ORDINARY_MAINTENANCE_ID, now, now + timedelta(hours=2), purpose="release_maintenance")
+    _require_ordinary_gate(state)
     if not _wait_active_idle(gate, timeout=300):
         raise SafeStopError("active work or unresolved training state prevents release maintenance")
     _assert_training_maintenance_safe(_training_state())
@@ -383,10 +427,62 @@ def maintenance_begin() -> int:
 def open_admission() -> int:
     _verify_checkpoint_lifecycle_image()
     gate = _gate_class()(GATE_ROOT)
-    if gate.state().get("purpose") != "release_maintenance":
-        raise SafeStopError("release admission can only reopen a release-maintenance gate")
+    _require_ordinary_gate(gate.state())
     gate.set_open_when_idle(expected_purpose="release_maintenance", check_idle=_require_durable_idle,
-                            timeout=2)
+                            timeout=2, expected_request_id=ORDINARY_MAINTENANCE_ID)
+    return 0
+
+
+def open_forward_admission(epoch: str) -> int:
+    if not re.fullmatch(r"[a-f0-9]{64}", epoch):
+        raise SafeStopError("forward admission requires the exact epoch")
+    state_root = STORAGE_ROOT / ".inspectra-release-state"
+    if os.path.lexists(state_root / "transaction.json"):
+        raise SafeStopError("the forward recovery transaction is pending")
+    receipt = state_root / "forward-commit.json"
+    checkpoint = state_root / "releases.json"
+    for path in (receipt, checkpoint):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+            raise SafeStopError("forward commit evidence is not protected")
+    commit = json.loads(receipt.read_text(encoding="utf-8"))
+    if (commit["forward_epoch"] != epoch
+            or json.loads(checkpoint.read_text(encoding="utf-8")) != {"current": commit["candidate"], "previous": None}):
+        raise SafeStopError("the forward commit differs from the checkpoint")
+    _verify_running_backend_gate()
+    gate = _gate_class()(GATE_ROOT)
+
+    def verify(*, authority_only: bool = False) -> None:
+        argv = ["docker", "exec", "--user", "10001:10001", BACKEND_CONTAINER,
+                "python", "/app/scripts/verify_maintenance_quiescence.py", "--storage-uuid", STORAGE_UUID,
+                "--recovery-epoch", epoch, "--host-gate-fenced"]
+        if authority_only:
+            argv.append("--authority-only")
+        result = _run(argv, timeout=25, check=False)
+        if result.returncode or json.loads(result.stdout).get("ok") is not True:
+            raise SafeStopError("forward authority or durable idle state could not be revalidated")
+
+    state = gate.state()
+    if state.get("status") == "OPEN":
+        verify(authority_only=True)
+        fd = os.open(GATE_ROOT, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return 0
+    if state.get("purpose") != "release_maintenance" or state.get("request_id") != "release-j-" + epoch:
+        raise SafeStopError("the closed gate belongs to a different operation")
+    gate.set_open_when_idle(expected_purpose="release_maintenance", check_idle=verify, timeout=2,
+                            expected_request_id="release-j-" + epoch)
+    return 0
+
+
+def require_forward_closed(epoch: str) -> int:
+    state = _gate_class()(GATE_ROOT).state()
+    if (not re.fullmatch(r"[a-f0-9]{64}", epoch) or state.get("status") != "CLOSING"
+            or state.get("purpose") != "release_maintenance" or state.get("request_id") != "release-j-" + epoch):
+        raise SafeStopError("cold replay requires the exact closed forward gate")
     return 0
 
 
@@ -412,7 +508,7 @@ def _cancel_expired(gate) -> int:
             return 0
         else:
             fcntl.flock(fd, fcntl.LOCK_UN)
-            gate.set_open_when_idle(expected_purpose="scheduled_shutdown", check_idle=_require_durable_idle,
+            gate.set_open_when_idle(expected_purpose="scheduled_shutdown", check_idle=_require_start_idle,
                                     timeout=2)
             should_start_app = True
         finally:
@@ -486,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     commands = {"initialize-open": initialize, "recover-start": recover_start, "fail-start": fail_start,
                 "maintenance-begin": maintenance_begin, "open-admission": open_admission,
+                "require-ordinary-admission": require_ordinary_admission,
                 "attempt": attempt, "verify-stop-safe": verify_stop_safe}
     try:
         if args and args[0] == "request" and len(args) <= 2:
@@ -496,6 +593,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 _verify_lifecycle_image(args[1], Path(args[2]))
             return 0
+        if len(args) == 2 and args[0] == "open-forward-admission":
+            return open_forward_admission(args[1])
+        if len(args) == 2 and args[0] == "require-forward-closed":
+            return require_forward_closed(args[1])
         if len(args) == 1 and args[0] in commands:
             return commands[args[0]]()
     except SafeStopError as exc:
@@ -504,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"Inspectra safe-stop failed closed ({type(exc).__name__}).", file=sys.stderr)
         return 1
-    print("Usage: inspectra_safe_stop.py initialize-open|request [REQUEST_ID]|attempt|recover-start|fail-start|maintenance-begin|open-admission|verify-stop-safe|verify-image IMAGE ENV_FILE|verify-maintenance-image IMAGE ENV_FILE", file=sys.stderr)
+    print("Usage: inspectra_safe_stop.py initialize-open|request [REQUEST_ID]|attempt|recover-start|fail-start|require-ordinary-admission|maintenance-begin|open-admission|verify-stop-safe|verify-image IMAGE ENV_FILE|verify-maintenance-image IMAGE ENV_FILE", file=sys.stderr)
     return 64
 
 

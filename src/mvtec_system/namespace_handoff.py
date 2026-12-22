@@ -1,12 +1,9 @@
-"""Offline execution authority for isolated recovery qualification.
+"""Namespace handoff and execution leases for protected and isolated recovery."""
 
-Only the isolated Linux test adapter can execute against this schema. A
-production adapter must establish and maintain an independent source fence.
-"""
-
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from functools import wraps
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +14,7 @@ import threading
 import weakref
 
 from .maintenance_quiescence import MaintenanceWriterLock, QuiescenceEvidenceError
+from .production_recovery import production_fence, read_production_ticket
 
 
 ISOLATED_SCHEMA = "inspectra-training-jobs-isolated-recovery-v1"
@@ -40,14 +38,17 @@ def qualification_matches(database: Path, namespace: str | None = None, worker_r
 
 def child_qualification(ledger: Path, worker_root: Path, requested: dict) -> dict:
     """Validate the inherited Linux writer lease and its durable identity."""
-    if (os.name != "posix" or os.environ.get("INSPECTRA_DEPLOYMENT_MODE") == "protected_cloud"
-            or requested.get("purpose") != "isolated-test" or type(requested.get("fd")) is not int):
-        raise QuiescenceEvidenceError("isolated child authority is unavailable")
+    production = requested.get("purpose") == "production"
+    protected = os.environ.get("INSPECTRA_DEPLOYMENT_MODE") == "protected_cloud"
+    if (os.name != "posix" or production != protected
+            or requested.get("purpose") not in {"isolated-test", "production"}
+            or type(requested.get("fd")) is not int):
+        raise QuiescenceEvidenceError("child execution authority is unavailable")
     fd = requested["fd"]
     lock = ledger.parent / ".inspectra-maintenance-writers.lock"
     info = os.fstat(fd)
     if (IsolatedNamespaceHandoff._node(lock, directory=False) != (info.st_dev, info.st_ino)
-            or not any("FLOCK" in line and "WRITE" in line
+            or not any("FLOCK" in line and ("READ" if production else "WRITE") in line
                        for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines())):
         raise QuiescenceEvidenceError("isolated child does not own the inherited lease")
     db = sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)
@@ -56,16 +57,25 @@ def child_qualification(ledger: Path, worker_root: Path, requested: dict) -> dic
     finally:
         db.close()
     evidence = json.loads(rows["execution_authority"])
+    if production:
+        _check_production_payload(ledger, worker_root, evidence)
+    elif not evidence["storage_id"].startswith("test-only:") or not ledger.is_relative_to(Path("/tmp")):
+        raise QuiescenceEvidenceError("isolated child authority is unavailable")
     expected = {
-        "purpose": "isolated-test", "namespace": evidence["destination"],
+        "purpose": "production" if production else "isolated-test", "namespace": evidence["destination"],
         "epoch": evidence["fence_epoch"], "checkpoint_sha256": evidence["checkpoint_sha256"], "fd": fd,
     }
+    def same_node(path: Path, key: str, *, directory: bool) -> bool:
+        current = IsolatedNamespaceHandoff._node(path, directory=directory)
+        recorded = tuple(evidence[key])
+        # Nitro device numbers may change across a reboot. The production
+        # ticket independently matches the current device to the EBS ID.
+        return current[1:] == recorded[1:] if production else current == recorded
+
     if (rows["schema"] != HANDOFF_SCHEMA or requested != expected
-            or not evidence["storage_id"].startswith("test-only:")
-            or not ledger.is_relative_to(Path("/tmp"))
             or worker_root.name != expected["namespace"]
-            or tuple(evidence["destination_root"]) != IsolatedNamespaceHandoff._node(worker_root, directory=True)
-            or tuple(evidence["database"]) != IsolatedNamespaceHandoff._node(ledger, directory=False)):
+            or not same_node(worker_root, "destination_root", directory=True)
+            or not same_node(ledger, "database", directory=False)):
         raise QuiescenceEvidenceError("isolated child authority differs from the committed handoff")
     return {key: value for key, value in expected.items() if key != "fd"}
 
@@ -128,7 +138,11 @@ def worker_mutation(method):
         if qualification_grant() is not None:
             if ledger is None or not qualification_matches(ledger, worker_root=root):
                 raise QuiescenceEvidenceError("worker root is outside the isolated execution authority")
-            for path in (supervisor.config.managed_root, supervisor.config.torch_hub_cache):
+            grant = qualification_grant()
+            paths = (supervisor.config.managed_root,)
+            if grant["child"]["purpose"] != "production":
+                paths += (supervisor.config.torch_hub_cache,)
+            for path in paths:
                 if not Path(path).resolve(strict=True).is_relative_to(ledger.parent):
                     raise QuiescenceEvidenceError("isolated worker inputs must stay inside qualification storage")
             return method(self, *args, **kwargs)
@@ -159,6 +173,66 @@ class RecoveryEvidence:
     fence_epoch: str
 
 
+def _archived_history(db, destination: str) -> str:
+    jobs = db.execute("SELECT * FROM jobs WHERE namespace<>? ORDER BY job_id", (destination,)).fetchall()
+    attempts = db.execute(
+        "SELECT a.* FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+        "WHERE j.namespace<>? ORDER BY a.attempt_id", (destination,),
+    ).fetchall()
+    return hashlib.sha256(json.dumps([list(map(tuple, jobs)), list(map(tuple, attempts))],
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def _check_production_payload(database: Path, root: Path, payload: dict) -> dict:
+    ticket = read_production_ticket(database, root)
+    if (payload.get("purpose") != "production"
+            or payload.get("custody") != _durable_custody(ticket)
+            or (payload["storage_id"], payload["source"], payload["destination"],
+                payload["checkpoint_sha256"], payload["fence_epoch"])
+            != (ticket["destination_volume"], ticket["source"], ticket["destination"],
+                ticket["checkpoint_sha256"], ticket["epoch"])):
+        raise QuiescenceEvidenceError("production authority conflicts with the committed recovery epoch")
+    return ticket
+
+
+def _durable_custody(ticket: dict) -> dict:
+    facts = {key: ticket[key] for key in (
+        "source_instance", "destination_instance", "source_volume", "destination_volume",
+    )}
+    return facts | {"database_inode": ticket["database_identity"][1], "worker_inode": ticket["worker_identity"][1]}
+
+
+def check_production_ledger(db, database: Path, root: Path, payload: dict) -> None:
+    _check_production_payload(database, root, payload)
+    if payload["archived_history"] != _archived_history(db, payload["destination"]):
+        raise QuiescenceEvidenceError("archived training history changed after handoff")
+
+
+@contextmanager
+def production_execution(database: Path, root: Path):
+    """Hold a shared lease that the worker can inherit across parent exit."""
+    if os.environ.get("INSPECTRA_DEPLOYMENT_MODE") != "protected_cloud" or qualification_grant() is not None:
+        raise QuiescenceEvidenceError("production authority requires protected-cloud execution")
+    with application_writer_lock(database).hold(retain_inherited=True, timeout_seconds=1) as fd:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("BEGIN")
+            rows = dict(db.execute("SELECT key,value FROM job_meta WHERE key IN ('schema','execution_authority')"))
+            if rows.get("schema") != HANDOFF_SCHEMA or fd is None:
+                raise QuiescenceEvidenceError("production handoff is not committed")
+            payload = json.loads(rows["execution_authority"])
+            check_production_ledger(db, database, root, payload)
+        _QUALIFICATION.grant = {
+            "database": database, "worker_root": root, "namespace": payload["destination"],
+            "payload": rows["execution_authority"],
+            "child": {"purpose": "production", "namespace": payload["destination"],
+                      "epoch": payload["fence_epoch"], "checkpoint_sha256": payload["checkpoint_sha256"], "fd": fd},
+        }
+        try:
+            yield
+        finally:
+            _QUALIFICATION.grant = None
+
+
 class IsolatedNamespaceHandoff:
     """Qualification interface. The verifier must hold its fence until exit.
 
@@ -182,7 +256,7 @@ class IsolatedNamespaceHandoff:
         return info.st_dev, info.st_ino
 
     @contextmanager
-    def _transaction(self, *, exclusive: bool, qualification: bool = False):
+    def _transaction(self, *, exclusive: bool, qualification: bool = False, production_handoff: bool = False):
         if self.verified_fence is None:
             raise QuiescenceEvidenceError("an independent source fence is required")
         lock = application_writer_lock(self.database) if qualification else self.lock
@@ -200,7 +274,9 @@ class IsolatedNamespaceHandoff:
 
             database_id = self._node(self.database, directory=False)
             parent_id = self._node(self.worker_parent, directory=True)
-            source_root = self.worker_parent / evidence.source
+            # Release G wrote directly under workers/. Preserve those files
+            # in place and allocate only the destination a nested root.
+            source_root = self.worker_parent if production_handoff else self.worker_parent / evidence.source
             destination_root = self.worker_parent / evidence.destination
             source_id = self._node(source_root, directory=True)
             destination_id = self._node(destination_root, directory=True)
@@ -224,10 +300,23 @@ class IsolatedNamespaceHandoff:
                 db.close()
 
     def handoff(self) -> None:
-        with self._transaction(exclusive=True) as (db, evidence, payload, destination_root, _fd):
+        self._handoff(production=False)
+
+    @classmethod
+    def handoff_production(cls, database: Path, root: Path) -> None:
+        def provider():
+            return production_fence(database, root)
+        cls(database, root.parent, provider)._handoff(production=True)
+
+    def _handoff(self, *, production: bool) -> None:
+        with self._transaction(exclusive=True, production_handoff=production) as (db, evidence, payload, destination_root, _fd):
             schema = db.execute("SELECT value FROM job_meta WHERE key='schema'").fetchone()
-            if schema != (ISOLATED_SCHEMA,):
-                raise QuiescenceEvidenceError("handoff requires a prepared isolated recovery database")
+            if production and schema == (HANDOFF_SCHEMA,):
+                saved = json.loads(db.execute("SELECT value FROM job_meta WHERE key='execution_authority'").fetchone()[0])
+                check_production_ledger(db, self.database, destination_root, saved)
+                return
+            if schema != (_LEGACY_SCHEMA if production else ISOLATED_SCHEMA,):
+                raise QuiescenceEvidenceError("handoff requires the correct source ledger schema")
             if next(destination_root.iterdir(), None) is not None:
                 raise QuiescenceEvidenceError("destination worker root is not empty")
             if db.execute(
@@ -237,6 +326,14 @@ class IsolatedNamespaceHandoff:
                 "SELECT 1 FROM attempts WHERE state IN ('LAUNCHING','RUNNING','CANCEL_REQUESTED')"
             ).fetchone():
                 raise QuiescenceEvidenceError("active or conflicting training state prevents handoff")
+            if production:
+                ticket = read_production_ticket(self.database, destination_root)
+                record = json.loads(payload) | {
+                    "purpose": "production", "archived_history": _archived_history(db, evidence.destination),
+                    "custody": _durable_custody(ticket),
+                }
+                _check_production_payload(self.database, destination_root, record)
+                payload = json.dumps(record, sort_keys=True)
             db.execute("INSERT INTO job_meta(key,value) VALUES('execution_authority',?)", (payload,))
             db.execute("UPDATE job_meta SET value=? WHERE key='schema'", (HANDOFF_SCHEMA,))
 

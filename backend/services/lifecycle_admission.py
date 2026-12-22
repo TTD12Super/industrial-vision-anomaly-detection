@@ -204,7 +204,7 @@ class LifecycleGate:
             os.close(fd)
 
     def set_open_when_idle(self, *, expected_purpose: str, check_idle: Callable[[], None],
-                           timeout: float = 5.0) -> None:
+                           timeout: float = 5.0, expected_request_id: str | None = None) -> None:
         """Atomically validate idleness and reopen in the normal lock order.
 
         Holding admission before active matches ``admit``. Once the active
@@ -219,7 +219,8 @@ class LifecycleGate:
         try:
             self._flock(admission_fd, fcntl.LOCK_EX if fcntl is not None else 0)
             state = self._read_state()
-            if state.get("status") != "CLOSING" or state.get("purpose") != expected_purpose:
+            if (state.get("status") != "CLOSING" or state.get("purpose") != expected_purpose
+                    or (expected_request_id is not None and state.get("request_id") != expected_request_id)):
                 raise LifecycleGateError("lifecycle close request changed before safe reopening")
             active_fd = self._open_lock(self.active_path)
             deadline = time.monotonic() + timeout

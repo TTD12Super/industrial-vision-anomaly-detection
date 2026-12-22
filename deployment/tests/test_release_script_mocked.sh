@@ -38,14 +38,25 @@ text = script.read_text(encoding="utf-8")
 assert "/run/lock/inspectra-release.lock" in text and "/run/inspectra-health.XXXXXX" in text
 text = text.replace("/run/lock/inspectra-release.lock", root + "/release.lock")
 text = text.replace("/run/inspectra-health.XXXXXX", root + "/health.XXXXXX")
+text = text.replace("/etc/inspectra/compose.env", root + "/compose.env")
+text = text.replace("/etc/inspectra/access-readiness.curl", root + "/access.curl")
+text = text.replace("/etc/inspectra/recovery-authority", root + "/recovery-authority")
 script.write_text(text, encoding="utf-8")
 PY
   cp "$repo_root/deployment/release_state.py" "$REPO/deployment/release_state.py"
-  mkdir -p "$REPO/deployment/systemd"
-  : > "$REPO/deployment/systemd/inspectra_safe_stop.py"
+  mkdir -p "$REPO/deployment/systemd" "$REPO/backend/services" "$STORAGE/state/management/lifecycle"
+  cp "$repo_root/deployment/systemd/inspectra_safe_stop.py" "$REPO/deployment/systemd/inspectra_safe_stop.py"
+  cp "$repo_root/backend/services/lifecycle_admission.py" "$REPO/backend/services/lifecycle_admission.py"
+  sudo python3 -B - "$REPO" "$STORAGE" <<'PY'
+from pathlib import Path
+import runpy, sys
+gate = runpy.run_path(str(Path(sys.argv[1]) / "backend/services/lifecycle_admission.py"))["LifecycleGate"]
+gate(Path(sys.argv[2]) / "state/management/lifecycle").set_open(allow_missing=True)
+PY
   printf '%s\n%s\n' "$OLD_BACKEND" "$OLD_CADDY" > "$CASE_ROOT/running"
   cp "$repo_root/deployment/ci/verify_compose_policy.py" "$REPO/deployment/ci/verify_compose_policy.py"
   cp "$repo_root/deployment/compose.production.yaml" "$REPO/deployment/compose.production.yaml"
+  cp "$repo_root/deployment/compose.recovery.yaml" "$REPO/deployment/compose.recovery.yaml"
   : > "$REPO/deployment/compose.yaml"
   cat > "$REPO/deployment/storage-preflight.sh" <<'SH'
 #!/bin/sh
@@ -89,7 +100,50 @@ SH
   cat > "$MOCK_BIN/python3" <<'SH'
 #!/bin/bash
 if [[ ${1:-} == deployment/release_state.py && ${2:-} == window ]]; then exit 0; fi
+if [[ ${1:-} == deployment/release_j_recovery.py && -n ${MOCK_FORWARD_EPOCH:-} ]]; then
+  exec /usr/bin/python3 -B - "$2" "$3" "$4" <<'PY'
+import os, runpy, sys
+from pathlib import Path
+state = Path(sys.argv[1]) / ".inspectra-release-state"
+commands = runpy.run_path("deployment/release_state.py")
+receipt = commands["read"](state / "forward-commit.json")
+old = receipt["previous"]
+epoch = os.environ["MOCK_FORWARD_EPOCH"]
+phase = commands["forward_progress"](state, old, commands["pair"](sys.argv[2:]), epoch)
+print(epoch, old["backend"], old["caddy"], phase, sep="\n")
+PY
+fi
 if [[ ${1:-} == deployment/systemd/inspectra_safe_stop.py ]]; then
+  if [[ ${2:-} == require-ordinary-admission || ( -n ${MOCK_FORWARD_EPOCH:-} &&
+      ( ${2:-} == open-forward-admission || ${2:-} == maintenance-begin || ${2:-} == open-admission ) ) ]]; then
+    exec /usr/bin/python3 -B - "$@" <<'PY'
+import fcntl, importlib.util, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+case = Path(os.environ["MOCK_CASE"])
+with (case / "release.lock").open() as release_lock:
+    try:
+        fcntl.flock(release_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise SystemExit("admission was checked without the release lock")
+spec = importlib.util.spec_from_file_location("isolated_safe_stop", sys.argv[1])
+safe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(safe)
+safe.SOURCE_ROOT = case / "repo"
+safe.STORAGE_ROOT = case / "storage"
+safe.GATE_ROOT = safe.STORAGE_ROOT / "state/management/lifecycle"
+safe._verify_running_backend_gate = lambda: None
+safe._verify_checkpoint_lifecycle_image = lambda: None
+safe._wait_active_idle = lambda *args, **kwargs: True
+safe._training_state = lambda: ()
+safe._require_durable_idle = lambda: None
+safe._run = lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout='{"ok":true}')
+raise SystemExit(safe.main(sys.argv[2:]))
+PY
+  fi
   case ${2:-} in
     verify-image) [[ ${MOCK_INCOMPATIBLE:-} != "$3" ]]; exit $? ;;
     verify-maintenance-image) [[ ${MOCK_LEGACY_BACKEND:-} != "$3" ]]; exit $? ;;
@@ -103,7 +157,24 @@ SH
   cat > "$MOCK_BIN/docker" <<'SH'
 #!/bin/bash
 printf '%s|%s|%s\n' "${INSPECTRA_BACKEND_IMAGE:-}" "${INSPECTRA_CADDY_IMAGE:-}" "$*" >> "$MOCK_DOCKER_LOG"
-if [[ $1 == compose && $* == *"config --format json"* ]]; then cat "$MOCK_CONFIG"; exit 0; fi
+if [[ $1 == compose && $* == *"config --format json"* ]]; then
+  if [[ $* == *"compose.recovery.yaml"* ]]; then
+    /usr/bin/python3 -B - "$MOCK_CONFIG" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    config = json.load(stream)
+config["services"]["backend"]["volumes"].append({
+    "type": "bind", "source": "/etc/inspectra/recovery-authority", "target": "/run/inspectra-recovery-authority",
+    "read_only": True, "bind": {"create_host_path": False},
+})
+print(json.dumps(config))
+PY
+  else
+    cat "$MOCK_CONFIG"
+  fi
+  exit 0
+fi
+if [[ $1 == run && $* == *"require_health_identity"* && -n ${MOCK_FORWARD_EPOCH:-} ]]; then exit 0; fi
 if [[ $1 == network && $2 == inspect ]]; then echo "${MOCK_MONGO_NETWORK:-inspectra-db-net|bridge|true}"; exit 0; fi
 if [[ $1 == compose && $* == *" pull backend caddy"* ]]; then
   [[ ${MOCK_PULL_FAIL_NEW:-0} != 1 || ${INSPECTRA_BACKEND_IMAGE:-} != "$MOCK_NEW_BACKEND" ]] || exit 31
@@ -168,7 +239,10 @@ SH
 }
 
 run_deploy() {
-  local mode=$1
+  local mode=$1 action=${2:-deploy} expected_revision=
+  local refs=()
+  if [[ "$action" != rollback ]]; then refs=("${TARGET_BACKEND:-$NEW_BACKEND}" "${TARGET_CADDY:-$NEW_CADDY}"); fi
+  if [[ "$action" == recover-forward ]]; then expected_revision=$OLD_REV; fi
   set +e
   (cd "$REPO" && sudo env \
     "PATH=$MOCK_BIN:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
@@ -177,13 +251,14 @@ run_deploy() {
     "MOCK_OLD_CADDY=$OLD_CADDY" "MOCK_NEW_REV=$NEW_REV" "MOCK_OLD_REV=$OLD_REV" \
     "MOCK_READINESS_MODE=$mode" "MOCK_PULL_FAIL_NEW=${MOCK_PULL_FAIL_NEW:-0}" \
     "MOCK_CASE=$CASE_ROOT" "MOCK_INCOMPATIBLE=${MOCK_INCOMPATIBLE:-}" "MOCK_DRAIN_FAIL=${MOCK_DRAIN_FAIL:-0}" \
+    "MOCK_FORWARD_EPOCH=${MOCK_FORWARD_EPOCH:-}" "INSPECTRA_EXPECTED_IMAGE_REVISION=$expected_revision" \
     "MOCK_LEGACY_BACKEND=${MOCK_LEGACY_BACKEND:-}" \
     "MOCK_OPEN_FAIL=${MOCK_OPEN_FAIL:-0}" \
     "MOCK_INSPECT_FAIL_NEW=${MOCK_INSPECT_FAIL_NEW:-0}" "MOCK_REVISION_MISMATCH=${MOCK_REVISION_MISMATCH:-0}" \
     "MOCK_ACTIVATE_FAIL_NEW=${MOCK_ACTIVATE_FAIL_NEW:-0}" "MOCK_ACTIVATE_FAIL_OLD=${MOCK_ACTIVATE_FAIL_OLD:-0}" \
     "MOCK_ACTIVATE_TIMEOUT_NEW=${MOCK_ACTIVATE_TIMEOUT_NEW:-0}" \
     "MOCK_MONGO_NETWORK=${MOCK_MONGO_NETWORK:-inspectra-db-net|bridge|true}" \
-    /bin/bash "$REPO/deployment/release.sh" deploy "${TARGET_BACKEND:-$NEW_BACKEND}" "${TARGET_CADDY:-$NEW_CADDY}" \
+    /bin/bash "$REPO/deployment/release.sh" "$action" "${refs[@]}" \
     "$ENV_FILE" "$STORAGE" synthetic-uuid https://inspectra.example.test "$ACCESS_FILE") > "$OUTPUT" 2>&1
   RESULT=$?
   set -e
@@ -335,5 +410,50 @@ run_deploy success; expect 75; assert_no_candidate_activation
 sudo test -f "$STATE/transaction.json"
 unset MOCK_DRAIN_FAIL
 echo "PASS: failed drain preserves transaction without activation"
+
+make_case forward-committed-before-reopen yes
+MOCK_FORWARD_EPOCH=$(printf 'f%.0s' {1..64})
+LEGACY_BACKEND="ghcr.io/ttd12super/inspectra-backend@sha256:$(printf '5%.0s' {1..64})"
+LEGACY_CADDY="ghcr.io/ttd12super/inspectra-caddy@sha256:$(printf '6%.0s' {1..64})"
+sudo python3 -B - "$REPO" "$STORAGE" "$LEGACY_BACKEND" "$LEGACY_CADDY" "$OLD_BACKEND" "$OLD_CADDY" "$MOCK_FORWARD_EPOCH" <<'PY'
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import runpy, sys
+
+repo, storage = map(Path, sys.argv[1:3])
+source_backend, source_caddy, current_backend, current_caddy, epoch = sys.argv[3:]
+state = storage / ".inspectra-release-state"
+gate = runpy.run_path(str(repo / "backend/services/lifecycle_admission.py"))["LifecycleGate"](
+    storage / "state/management/lifecycle")
+release = runpy.run_path(str(repo / "deployment/release_state.py"))
+release["atomic_json"](state / "releases.json", {"current": release["pair"]([source_backend, source_caddy]),
+                                                  "previous": None})
+args = [str(state), source_backend, source_caddy, current_backend, current_caddy, epoch]
+release["main"](["begin-forward", *args])
+now = datetime.now(timezone.utc)
+gate.begin_close("release-j-" + epoch, now, now + timedelta(hours=1), purpose="release_maintenance")
+release["main"](["commit-forward", *args])
+PY
+gate="$STORAGE/state/management/lifecycle/state.json"
+sudo sha256sum "$STATE/releases.json" "$STATE/forward-commit.json" "$gate" > "$CASE_ROOT/before"
+for action in deploy rollback; do
+  run_deploy success "$action"; expect 75
+  grep -Fq 'another lifecycle request owns admission; ordinary release refused' "$OUTPUT"
+  sudo test ! -e "$STATE/transaction.json"
+  sudo sha256sum --status --check "$CASE_ROOT/before"
+  [[ ! -s "$DOCKER_LOG" ]] || { echo "$action reached Docker before the ownership check" >&2; exit 1; }
+done
+
+printf 'header = "CF-Access-Client-Id: synthetic-ci-only"\nheader = "CF-Access-Client-Secret: synthetic-ci-only"\n' |
+  sudo tee "$ACCESS_FILE" >/dev/null
+TARGET_BACKEND=$OLD_BACKEND TARGET_CADDY=$OLD_CADDY run_deploy success recover-forward; expect 0
+sudo test ! -e "$STATE/transaction.json"
+sudo grep -Fq '"status":"OPEN"' "$gate"
+sudo sed -n '1,2p' "$CASE_ROOT/before" | sudo sha256sum --status --check -
+! grep -q 'up --detach --no-build' "$DOCKER_LOG"
+run_deploy success; expect 0; assert_current "$NEW_BACKEND" "$OLD_BACKEND"
+sudo test ! -e "$STATE/transaction.json"
+sudo grep -Fq '"status":"OPEN"' "$gate"
+echo "PASS: competing deploy and rollback preserved committed forward recovery; same-pair resume and ordinary maintenance succeeded"
 
 echo "All isolated release-script scenarios passed."

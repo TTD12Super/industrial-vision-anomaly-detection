@@ -1,0 +1,9 @@
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: /etc/inspectra/recovery-authority
+        target: /run/inspectra-recovery-authority
+        read_only: true
+        bind:
+          create_host_path: false

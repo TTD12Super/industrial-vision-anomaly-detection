@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import hashlib
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -273,6 +274,8 @@ def compose_training_management(settings: Any) -> tuple[TrainingManagementServic
     from mvtec_system.data.dataset_import import DatasetImportLimits
     from mvtec_system.data.managed_validation import DatasetValidationConfig
     from mvtec_system.training_jobs import TrainingJobManager, TrainingJobPolicy, TrainingJobRepository
+    from mvtec_system.namespace_handoff import production_execution
+    from mvtec_system.production_recovery import AUTHORITY_DIR
     from mvtec_system.training_progress import TrainingProgressService
     from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig
     from mvtec_system.model_registry import ModelRegistry
@@ -281,7 +284,16 @@ def compose_training_management(settings: Any) -> tuple[TrainingManagementServic
 
     managed = root / "managed"
     upload_root = root / "upload-staging"
-    worker_root = root / "workers"
+    registry_root = root / "workers"
+    recovered = (getattr(settings, "deployment_mode", "local") == "protected_cloud"
+                 and os.path.lexists(AUTHORITY_DIR))
+    worker_root = registry_root / settings.training_namespace if recovered else registry_root
+    if recovered:
+        # Resolve the authority before creating any destination directories.
+        with production_execution(root / "jobs.sqlite", worker_root):
+            repository = TrainingJobRepository(root / "jobs.sqlite")
+    else:
+        repository = TrainingJobRepository(root / "jobs.sqlite")
     candidates = worker_root / "candidates"
     for path in (root, managed, upload_root, worker_root, candidates, root / "evaluations"):
         path.mkdir(parents=True, exist_ok=True)
@@ -302,12 +314,12 @@ def compose_training_management(settings: Any) -> tuple[TrainingManagementServic
     lifecycle_gate = (LifecycleGate(root / "lifecycle")
                       if getattr(settings, "deployment_mode", "local") == "protected_cloud" else None)
     jobs = TrainingJobManager(
-        TrainingJobRepository(root / "jobs.sqlite"), supervisor,
+        repository, supervisor,
         policy=TrainingJobPolicy(maximum_queued_jobs=10, maximum_active_workers=1, maximum_attempts=3),
-        namespace=settings.training_namespace, lifecycle_gate=lifecycle_gate,
+        namespace=settings.training_namespace, lifecycle_gate=lifecycle_gate, production_recovery=recovered,
     )
     progress = TrainingProgressService(jobs)
-    registry = ModelRegistry(root / "registry.sqlite", worker_root)
+    registry = ModelRegistry(root / "registry.sqlite", registry_root)
 
     def encoder_factory(manifest: dict[str, Any]):
         from mvtec_system.core.dinov2 import DINOv2Config, SharedDINOv2

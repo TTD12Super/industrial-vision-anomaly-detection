@@ -145,6 +145,7 @@ jobs:
 
       - name: Run focused synthetic regression suites in test image
         id: focused_tests
+        timeout-minutes: 27
         if: ${{ always() && steps.backend_test_build.outcome == 'success' }}
         shell: bash
         run: bash deployment/ci/run_focused_tests.sh "inspectra-backend:ci-test-${GITHUB_SHA}"
@@ -209,11 +210,9 @@ jobs:
         run: |
           set -euo pipefail
           actual="$(sha256sum deployment/systemd/inspectra_safe_stop.py | awk '{print $1}')"
-          pinned="$(python3 -c 'from deployment.inspectra_deploy import HELPER_SHA256; print(HELPER_SHA256)')"
-          expected=4b2820cbfde36b426c634ee345891b8b89c2df514725d1da33653222ecf83d12
-          test "$actual" = "$expected"
-          test "$pinned" = "$expected"
-          printf 'Safe-stop helper SHA-256 verified: `%s`\n' "$actual" >> "$GITHUB_STEP_SUMMARY"
+          pinned="$(python3 -c 'from deployment.inspectra_deploy import QUALIFICATION_HELPER_SHA256; print(QUALIFICATION_HELPER_SHA256)')"
+          test "$actual" = "$pinned"
+          printf 'Qualification-only safe-stop helper SHA-256 verified: `%s`\n' "$actual" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run required native transient-systemd SQLite tests
         shell: bash

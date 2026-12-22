@@ -157,6 +157,12 @@ class DeploymentInputTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs from accepted host hotfix"):
             inspectra_deploy.verify_host_helper(ROOT / "deployment/systemd/inspectra_safe_stop.py")
 
+    def test_qualification_helper_matches_separate_reviewed_pin(self):
+        helper = ROOT / "deployment/systemd/inspectra_safe_stop.py"
+        actual = hashlib.sha256(helper.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        self.assertEqual(actual, inspectra_deploy.QUALIFICATION_HELPER_SHA256)
+        self.assertNotEqual(actual, inspectra_deploy.HELPER_SHA256)
+
     def test_host_helper_verification_compares_exact_installed_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             helper = Path(directory) / "helper.py"

@@ -56,7 +56,6 @@ class MaintenanceWriterLock:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
-        self._thread_lock = threading.RLock()
         self._local = threading.local()
 
     @contextmanager
@@ -64,60 +63,59 @@ class MaintenanceWriterLock:
              retain_inherited: bool = False):
         if timeout_seconds <= 0:
             raise ValueError("maintenance lock timeout must be positive")
-        with self._thread_lock:
-            depth = getattr(self._local, "depth", 0)
-            outer_exclusive = getattr(self._local, "exclusive", False)
-            if depth and exclusive and not outer_exclusive:
-                raise QuiescenceEvidenceError("cannot upgrade a shared observer lock")
-            if depth:
-                self._local.depth = depth + 1
-                try:
-                    yield
-                finally:
-                    self._local.depth -= 1
-                return
-
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(self.path, flags, 0o660)
+        depth = getattr(self._local, "depth", 0)
+        outer_exclusive = getattr(self._local, "exclusive", False)
+        if depth and exclusive and not outer_exclusive:
+            raise QuiescenceEvidenceError("cannot upgrade a shared observer lock")
+        if depth:
+            self._local.depth = depth + 1
             try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode):
-                    raise QuiescenceEvidenceError("maintenance coordination lock is not a regular file")
-                deadline = time.monotonic() + timeout_seconds
-                while True:
-                    try:
-                        if os.name == "nt":
-                            import msvcrt
-                            if info.st_size == 0:
-                                os.write(fd, b"\0")
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            mode = msvcrt.LK_NBLCK
-                            msvcrt.locking(fd, mode, 1)
-                        else:
-                            import fcntl
-                            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-                            fcntl.flock(fd, mode | fcntl.LOCK_NB)
-                        break
-                    except (BlockingIOError, OSError):
-                        if time.monotonic() >= deadline:
-                            raise QuiescenceEvidenceError("observer or writer exclusion timed out")
-                        time.sleep(0.05)
-                self._local.depth = 1
-                self._local.exclusive = exclusive
+                yield
+            finally:
+                self._local.depth -= 1
+            return
+
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.path, flags, 0o660)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise QuiescenceEvidenceError("maintenance coordination lock is not a regular file")
+            deadline = time.monotonic() + timeout_seconds
+            while True:
                 try:
-                    yield fd
-                finally:
-                    self._local.depth = 0
-                    self._local.exclusive = False
                     if os.name == "nt":
                         import msvcrt
+                        if info.st_size == 0:
+                            os.write(fd, b"\0")
                         os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    elif not retain_inherited:
+                        mode = msvcrt.LK_NBLCK
+                        msvcrt.locking(fd, mode, 1)
+                    else:
                         import fcntl
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    break
+                except (BlockingIOError, OSError):
+                    if time.monotonic() >= deadline:
+                        raise QuiescenceEvidenceError("observer or writer exclusion timed out")
+                    time.sleep(0.05)
+            self._local.depth = 1
+            self._local.exclusive = exclusive
+            try:
+                yield fd
             finally:
-                os.close(fd)
+                self._local.depth = 0
+                self._local.exclusive = False
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                elif not retain_inherited:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 @dataclass(frozen=True)

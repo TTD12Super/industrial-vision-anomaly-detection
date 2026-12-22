@@ -1,13 +1,22 @@
 """Run the reviewed synthetic test inventory and reject unreviewed skips."""
 from __future__ import annotations
+import faulthandler
 import sys
 import os
 import shutil
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 FIXTURE_HEADROOM_BYTES = 512 * 1024**2
+TEST_TIMEOUT_SECONDS = 360
+
+
+def _timeout_test(nodeid: str) -> None:
+    print(f"Focused test exceeded {TEST_TIMEOUT_SECONDS}s: {nodeid}", file=sys.stderr, flush=True)
+    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+    os._exit(124)
 
 
 class ParentNodeLedger:
@@ -16,6 +25,18 @@ class ParentNodeLedger:
     def __init__(self) -> None:
         self.collected_nodeids: list[str] = []
         self.call_nodeids: set[str] = set()
+        self._watchdog: threading.Timer | None = None
+
+    def pytest_runtest_logstart(self, nodeid, location) -> None:
+        print(f"START {nodeid}", flush=True)
+        self._watchdog = threading.Timer(TEST_TIMEOUT_SECONDS, _timeout_test, args=(nodeid,))
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+    def pytest_runtest_logfinish(self, nodeid, location) -> None:
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+            self._watchdog = None
 
     def pytest_collection_finish(self, session) -> None:
         self.collected_nodeids = [item.nodeid for item in session.items]
@@ -82,7 +103,8 @@ def main() -> int:
     ledger = ParentNodeLedger()
     with tempfile.TemporaryDirectory(prefix="inspectra-focused-ci-") as temporary:
         report = Path(temporary) / "junit.xml"
-        args = ["-vv", "-rs", "-p", "no:cacheprovider", f"--basetemp={base_temp}", f"--junitxml={report}", *sys.argv[1:]]
+        args = ["-vv", "-rs", "-p", "no:cacheprovider", "-o", "faulthandler_timeout=120",
+                f"--basetemp={base_temp}", f"--junitxml={report}", *sys.argv[1:]]
         result = int(pytest.main(args, plugins=[ledger]))
         collected = ledger.collected_nodeids
         unique_collected = set(collected)

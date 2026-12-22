@@ -82,7 +82,9 @@ for test_path in "${tests[@]}"; do
   test_file=${test_path%%::*}
   [[ -f "$test_file" ]] || { echo "Required test module or node missing: $test_path" >&2; exit 2; }
 done
-docker run --rm --network none --read-only --user 10001:10001 \
+container="inspectra-focused-ci-${GITHUB_RUN_ID:-local}-${BASHPID}-${RANDOM}"
+trap 'timeout 15s docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+timeout --kill-after=15s 25m docker run --name "$container" --rm --network none --read-only --user 10001:10001 \
   --cap-drop ALL --security-opt no-new-privileges:true \
   --tmpfs /tmp:rw,size=4g,mode=1777,uid=10001,gid=10001 \
   --mount "type=bind,source=$PWD/deployment/ci,target=/ci,readonly" \

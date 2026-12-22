@@ -1,6 +1,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import threading
 import os
 import subprocess
 import sys
@@ -248,6 +249,41 @@ def test_maintenance_refuses_work_in_unverified_namespace(tmp_path, state):
                    ("job", "other", "owner", "key", "fingerprint", "{}", state, 1, "now", "now", None))
         with pytest.raises(QuiescenceEvidenceError, match="training"):
             manager._maintenance_rows(db)
+
+
+def test_writer_lock_thread_contention_obeys_timeout(tmp_path):
+    lock = MaintenanceWriterLock(tmp_path / "writer.lock")
+    outcome = []
+
+    def contender():
+        try:
+            with lock.hold(timeout_seconds=0.15):
+                outcome.append("acquired")
+        except QuiescenceEvidenceError:
+            outcome.append("timed out")
+
+    with lock.hold(exclusive=True):
+        thread = threading.Thread(target=contender, daemon=True)
+        thread.start()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert outcome == ["timed out"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires POSIX shared flock")
+def test_shared_writer_lock_allows_startup_stop_controller(tmp_path):
+    lock = MaintenanceWriterLock(tmp_path / "writer.lock")
+    requested = threading.Event()
+
+    def stop_controller():
+        with lock.hold(timeout_seconds=0.5):
+            requested.set()
+
+    with lock.hold():
+        thread = threading.Thread(target=stop_controller, daemon=True)
+        thread.start()
+        thread.join(timeout=2)
+        assert requested.is_set()
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires native Linux procfs")

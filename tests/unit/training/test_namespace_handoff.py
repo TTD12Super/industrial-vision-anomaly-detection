@@ -264,12 +264,13 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
         with pytest.raises(JobError, match="different training namespace"):
             manager.reconcile_job(context, "job")
         job = manager.submit(context, TrainingJobRequest(imported.import_id, validated.validation_id, "qualification"))
-        active = manager.dispatch_next(context)
-        assert active.job_id == job.job_id and len(children) == 1
-        with pytest.raises(JobError, match="active or unresolved"):
-            manager.dispatch_next(context)
-        deadline = time.monotonic() + 180
         try:
+            active = manager.dispatch_next(context)
+            assert active.job_id == job.job_id and len(children) == 1
+            with pytest.raises(JobError, match="active or unresolved"):
+                manager.dispatch_next(context)
+            record = active
+            deadline = time.monotonic() + 180
             while time.monotonic() < deadline:
                 record = manager.refresh(context, job.job_id)
                 if record.state not in {"STARTING", "RUNNING", "CANCEL_REQUESTED"}:
@@ -297,7 +298,10 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
             provenance.write_text(json.dumps(changed), encoding="utf-8")
             assert manager.refresh(context, job.job_id).attempts[0]["candidate_integrity"] == "invalid_or_unavailable"
         finally:
-            if children[0].poll() is None:
-                manager.cancel(context, job.job_id)
-                children[0].wait(timeout=10)
+            for child in children:
+                if child.poll() is None:
+                    try:
+                        manager.cancel(context, job.job_id)
+                    finally:
+                        child.wait(timeout=10)
     assert TrainingJobRepository(database, historical_only=True).get_job_row("job")["state"] == "UNRESOLVED"

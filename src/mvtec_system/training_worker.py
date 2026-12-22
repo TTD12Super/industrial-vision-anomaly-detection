@@ -34,6 +34,7 @@ from .namespace_handoff import (
     child_qualification, legacy_mutation, managed_worker_ledger, qualification_grant,
     require_legacy_ledger, worker_mutation,
 )
+from .production_recovery import read_production_ticket
 from .training_orchestrator import (
     OrchestrationConfig,
     TrainingOrchestrationError,
@@ -944,13 +945,25 @@ def _worker_entry(request_path: Path, bootstrap_path: Path, start_path: Path) ->
             raise WorkerError("VALIDATION_IDENTITY_CHANGED", "Child currentness gate differs from the immutable submitted request.")
         def stage_callback(evt: TrainingStageEvent) -> None:
             emit("stage", orchestrator_execution_id=evt.execution_id, stage=evt.stage.value, status=evt.status, timestamp_utc=evt.timestamp_utc, elapsed_seconds=evt.elapsed_seconds, processed_items=evt.processed_items, total_items=evt.total_items, message=(evt.message or "")[:512], failure_code=evt.failure_code)
+        def authority_is_current() -> bool:
+            if authority is not None and authority.get("purpose") == "production":
+                try:
+                    child_qualification(ledger, execution_parent.parent, bootstrap_authority)
+                except (ValueError, OSError, KeyError, sqlite3.Error):
+                    return False
+            return True
         def stop_requested() -> bool:
-            return stop_path.exists() or _identity_is_alive(supervisor_identity) is not True
+            return (stop_path.exists() or _identity_is_alive(supervisor_identity) is not True
+                    or not authority_is_current())
         authority_options = {} if authority is None else {"isolated_authority": authority}
         result = orchestrator.execute(
             TrainingRequest(request.import_id, request.validation_id, request.training_config),
             event_callback=stage_callback, stop_requested=stop_requested, **authority_options,
         )
+        # A completed candidate remains staged evidence if the fence was
+        # withdrawn during publication. It cannot receive a success receipt.
+        if not authority_is_current():
+            return 79
         candidate = None
         if result.status == "passed" and result.candidate_relative_path:
             candidate = result.candidate_relative_path
@@ -1246,6 +1259,8 @@ class WorkerSupervisor:
         else: kwargs["start_new_session"] = True
         if (grant := qualification_grant()) is not None:
             kwargs["pass_fds"] = (grant["child"]["fd"],)
+            if grant["child"]["purpose"] == "production":
+                kwargs["env"] = env | {"INSPECTRA_DEPLOYMENT_MODE": "protected_cloud"}
         process = subprocess.Popen(argv, **kwargs)
         if diagnostic_path is not None:
             maximum = 64 * 1024 if maximum_diagnostic_bytes is None else maximum_diagnostic_bytes
@@ -1370,7 +1385,14 @@ class WorkerSupervisor:
                 raise WorkerError("REQUEST_STATE_MISMATCH", "Stored request and execution state do not agree.")
             child_alive = _identity_is_alive(state.get("process_identity"))
             supervisor_alive = _identity_is_alive(state.get("supervisor_identity"))
-            if child_alive is True or supervisor_alive is True:
+            owned_terminal = (
+                qualification_grant() is not None
+                and qualification_grant()["child"]["purpose"] == "production"
+                and supervisor_alive is True and state["supervisor_identity"].get("pid") == os.getpid()
+                and child_alive is False and state.get("state") == "SUCCEEDED"
+                and state.get("child_exit_code") == 0
+            )
+            if child_alive is True or (supervisor_alive is True and not owned_terminal):
                 raise WorkerError("WORKER_BUSY", "A recorded worker or supervisor process is still alive.")
             if (state.get("launch_phase") == "PREPARED"
                     and state.get("process_identity") is None
@@ -1442,7 +1464,7 @@ class WorkerSupervisor:
                     and state["error"].get("code") == "OPERATOR_RECONCILED_INTERRUPTED"):
                 return self._receipt_from_state(directory, state)
             if (candidate is not None and orchestration_matches and state.get("child_exit_code") == 0
-                    and old_state in _ACTIVE_STATES):
+                    and old_state in _ACTIVE_STATES | {"SUCCEEDED"}):
                 stored_candidate = state.get("candidate")
                 if stored_candidate is not None and not isinstance(stored_candidate, dict):
                     raise WorkerError("STATE_CANDIDATE_MISMATCH", "Stored candidate state is malformed.")
@@ -1633,11 +1655,19 @@ def _verify_candidate_for_request(
     provenance = _read_json(provenance_path, maximum=16 * 1024 * 1024)
     if (grant := qualification_grant()) is not None:
         expected_authority = {key: value for key, value in grant["child"].items() if key != "fd"}
-        if (provenance.get("isolated_authority") != expected_authority
-                or receipt.get("isolated_authority") != expected_authority):
-            raise WorkerError("CANDIDATE_AUTHORITY_MISMATCH", "Candidate provenance differs from the active isolated handoff.")
-    elif "isolated_authority" in provenance or "isolated_authority" in receipt:
-        raise WorkerError("CANDIDATE_AUTHORITY_MISMATCH", "Isolated candidate requires its original qualification scope.")
+        authority_field = "isolated_authority"
+        alternate = "production_authority"
+        if expected_authority["purpose"] == "production":
+            authority_field, alternate = alternate, authority_field
+            ticket = read_production_ticket(grant["database"], grant["worker_root"])
+            if ticket["epoch"] != expected_authority["epoch"]:
+                raise WorkerError("CANDIDATE_AUTHORITY_MISMATCH", "Production recovery authority changed.")
+        if (provenance.get(authority_field) != expected_authority
+                or receipt.get(authority_field) != expected_authority
+                or alternate in provenance or alternate in receipt):
+            raise WorkerError("CANDIDATE_AUTHORITY_MISMATCH", "Candidate provenance differs from the active handoff.")
+    elif {"isolated_authority", "production_authority"}.intersection(provenance.keys() | receipt.keys()):
+        raise WorkerError("CANDIDATE_AUTHORITY_MISMATCH", "Candidate requires its original execution authority.")
     expected_receipt = {
         "schema_version": "inspectra-training-candidate-v1",
         "execution_id": candidate.name,

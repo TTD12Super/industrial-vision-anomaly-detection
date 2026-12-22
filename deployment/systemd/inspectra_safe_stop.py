@@ -244,28 +244,47 @@ def _training_state() -> tuple[str, ...]:
     return states
 
 
-def _assert_training_maintenance_safe(states: tuple[str, ...]) -> None:
+def _assert_training_maintenance_safe(states: tuple[str, ...], *, offline: bool = False) -> None:
     if {"STARTING", "RUNNING", "CANCEL_REQUESTED"}.intersection(states):
         raise SafeStopError("active training work prevents maintenance")
-    if "UNRESOLVED" not in states:
+    if "UNRESOLVED" not in states and not offline:
         return
-    result = _run([
-        "docker", "exec", "--user", "10001:10001", BACKEND_CONTAINER,
-        "python", "/app/scripts/verify_maintenance_quiescence.py",
-        "--storage-uuid", STORAGE_UUID, "--host-gate-fenced",
-    ], timeout=20, check=False)
+    if offline:
+        ref = _checkpoint_backend_ref()
+        prefix = [
+            "docker", "run", "--rm", "--pull", "never", "--network", "none",
+            "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true",
+            "--mount", f"type=bind,source={STORAGE_ROOT / 'state'},target=/var/lib/inspectra",
+            "--env-file", "/etc/inspectra/compose.env", "--env", "INSPECTRA_DEPLOYMENT_MODE=protected_cloud",
+            "--env", "INSPECTRA_TRAINING_MANAGEMENT_ROOT=/var/lib/inspectra/management",
+            "--env", "INSPECTRA_TRAINING_DINO_CACHE_DIR=/var/cache/inspectra/torch/hub",
+            "--entrypoint", "python", ref,
+        ]
+    else:
+        prefix = ["docker", "exec", "--user", "10001:10001", BACKEND_CONTAINER, "python"]
+    result = _run([*prefix, "/app/scripts/verify_maintenance_quiescence.py",
+                   "--storage-uuid", STORAGE_UUID, "--host-gate-fenced"], timeout=20, check=False)
     try:
         payload = json.loads(result.stdout)
     except (json.JSONDecodeError, UnicodeError) as exc:
         raise SafeStopError("unresolved training state has no verifiable maintenance disposition") from exc
     if (result.returncode or not isinstance(payload, dict) or payload.get("ok") is not True
             or type(payload.get("verified_unresolved")) is not int
-            or payload["verified_unresolved"] < 1):
+            or payload["verified_unresolved"] < int("UNRESOLVED" in states)):
         raise SafeStopError("unresolved training state failed maintenance certificate revalidation")
 
 
 def _require_durable_idle() -> None:
     _assert_training_maintenance_safe(_training_state())
+
+
+def _require_start_idle() -> None:
+    ticket = STORAGE_ROOT / "state/.release-j-authority.json"
+    if os.path.lexists(ticket):
+        _assert_training_maintenance_safe(_training_state(), offline=True)
+    else:
+        _require_durable_idle()
 
 
 def _wait_active_idle(gate, timeout: float = 300.0) -> bool:
@@ -349,7 +368,7 @@ def recover_start() -> int:
         expiry = datetime.fromisoformat(str(state["expires_at_utc"])).astimezone(TZ)
         if not (_window(now) or now >= expiry):
             raise SafeStopError("an unexpired night shutdown request prevents application startup")
-        gate.set_open_when_idle(expected_purpose=purpose, check_idle=_require_durable_idle, timeout=2)
+        gate.set_open_when_idle(expected_purpose=purpose, check_idle=_require_start_idle, timeout=2)
     elif state["status"] != "OPEN":
         raise SafeStopError("lifecycle gate state is invalid")
     return 0
@@ -412,7 +431,7 @@ def _cancel_expired(gate) -> int:
             return 0
         else:
             fcntl.flock(fd, fcntl.LOCK_UN)
-            gate.set_open_when_idle(expected_purpose="scheduled_shutdown", check_idle=_require_durable_idle,
+            gate.set_open_when_idle(expected_purpose="scheduled_shutdown", check_idle=_require_start_idle,
                                     timeout=2)
             should_start_app = True
         finally:

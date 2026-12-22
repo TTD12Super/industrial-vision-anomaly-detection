@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from backend.config import get_settings
 from backend.services.lifecycle_admission import LifecycleGate
+from mvtec_system.production_recovery import TICKET_NAME
 from mvtec_system.training_jobs import (
     TrainingJobManager,
     TrainingJobPolicy,
@@ -26,6 +28,9 @@ def main(argv: list[str] | None = None) -> int:
     if root is None or cache is None or not args.storage_uuid:
         raise RuntimeError("protected persistent management configuration is unavailable")
     worker_root = root / "workers"
+    recovered = settings.deployment_mode == "protected_cloud" and os.path.lexists(root.parent / TICKET_NAME)
+    if recovered:
+        worker_root /= settings.training_namespace
     supervisor = WorkerSupervisor(WorkerSupervisorConfig(
         worker_root=worker_root, managed_root=root / "managed", torch_hub_cache=cache,
         protected_roots=(), python_executable=__import__("pathlib").Path(
@@ -35,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     gate = LifecycleGate(root / "lifecycle")
     manager = TrainingJobManager(
         repository, supervisor, policy=TrainingJobPolicy(),
-        namespace=settings.training_namespace, lifecycle_gate=gate,
+        namespace=settings.training_namespace, lifecycle_gate=gate, production_recovery=recovered,
     )
     count = manager.verify_maintenance_quiescence(storage_uuid=args.storage_uuid,
                                                   host_gate_fenced=args.host_gate_fenced)

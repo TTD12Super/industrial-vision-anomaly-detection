@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import json
 import os
@@ -209,12 +209,77 @@ def _install_child_test_encoder():
         config=config, backbone=Backbone(), device="cpu")
 
 
+def _synthetic_production_ticket(database, worker_root):
+    """Fixture-only evidence. It never reaches the real root ticket reader."""
+    from mvtec_system.production_recovery import SCHEMA, validate_ticket
+
+    return validate_ticket({
+        "schema": SCHEMA, "issued_at": 10, "expires_at": 100, "boot_id": "test-boot",
+        "source_instance": "i-11111111", "destination_instance": "i-22222222",
+        "source_volume": "vol-11111111", "destination_volume": "vol-22222222",
+        "source": "legacy", "destination": "fresh", "checkpoint_sha256": "a" * 64,
+        "epoch": "b" * 64, "drain_evidence_sha256": "c" * 64,
+        "restart_fence_sha256": "d" * 64, "custody_evidence_sha256": "e" * 64,
+        "database_identity": [database.stat().st_dev, database.stat().st_ino],
+        "worker_identity": [worker_root.stat().st_dev, worker_root.stat().st_ino],
+    }, database, worker_root, now=50, boot_id="test-boot")
+
+
+def _install_synthetic_production_provider(reader):
+    from mvtec_system import namespace_handoff, production_recovery, training_worker
+    for module in (namespace_handoff, production_recovery, training_worker):
+        module.read_production_ticket = reader
+
+
+def test_production_ticket_rejects_stale_or_conflicting_evidence(recovery):
+    from mvtec_system.production_recovery import read_production_ticket, validate_ticket
+
+    database, workers, _, _ = recovery
+    root = workers / "fresh"
+    ticket = _synthetic_production_ticket(database, root)
+    for change, now, boot in (({}, 101, "test-boot"), ({}, 50, "different-boot"),
+                              ({"destination_volume": "vol-11111111"}, 50, "test-boot"),
+                              ({"worker_identity": [0, 0]}, 50, "test-boot"),
+                              ({"drain_evidence_sha256": "test-only"}, 50, "test-boot")):
+        with pytest.raises(QuiescenceEvidenceError):
+            validate_ticket(ticket | change, database, root, now=now, boot_id=boot)
+    with pytest.raises(QuiescenceEvidenceError):
+        read_production_ticket(database, root)
+
+
+def test_production_ledger_accepts_renewed_boot_custody_only_for_the_original_volume_and_inodes(recovery, monkeypatch):
+    from mvtec_system import namespace_handoff, production_recovery
+
+    database, workers, _, _ = recovery
+    root = workers / "fresh"
+    ticket = _synthetic_production_ticket(database, root)
+    for module in (namespace_handoff, production_recovery):
+        monkeypatch.setattr(module, "read_production_ticket", _synthetic_production_ticket)
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE job_meta SET value='inspectra-training-jobs-v1' WHERE key='schema'")
+    IsolatedNamespaceHandoff.handoff_production(database, root)
+    renewed = ticket | {
+        "boot_id": "new-boot", "database_identity": [42, ticket["database_identity"][1]],
+        "worker_identity": [42, ticket["worker_identity"][1]],
+    }
+    monkeypatch.setattr(namespace_handoff, "read_production_ticket", lambda *_: renewed)
+    with sqlite3.connect(database) as db:
+        payload = json.loads(db.execute("SELECT value FROM job_meta WHERE key='execution_authority'").fetchone()[0])
+        namespace_handoff.check_production_ledger(db, database, root, payload)
+        assert db.execute("SELECT state FROM jobs WHERE job_id='job'").fetchone() == ("UNRESOLVED",)
+        renewed["worker_identity"][1] += 1
+        with pytest.raises(QuiescenceEvidenceError, match="committed recovery epoch"):
+            namespace_handoff.check_production_ledger(db, database, root, payload)
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux inherited flock and procfs")
-def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp_path, monkeypatch):
+@pytest.mark.parametrize("production", [False, True], ids=["isolated", "production-contract"])
+def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp_path, monkeypatch, production):
     from PIL import Image
     from mvtec_system.data.dataset_import import DatasetImportLimits, DatasetImportRequest, import_dataset
     from mvtec_system.data.managed_validation import ManagedDatasetValidationRequest, validate_managed_dataset
     from mvtec_system.training_jobs import TrainingJobManager, TrainingJobRequest, local_operator_context
+    from mvtec_system.namespace_handoff import production_execution
     from mvtec_system.training_worker import (
         TrainingWorkerRequest, WorkerError, WorkerSupervisor, WorkerSupervisorConfig,
         _verify_candidate_for_request,
@@ -222,7 +287,25 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
 
     database, workers, evidence, verifier = recovery
     handoff = IsolatedNamespaceHandoff(database, workers, verifier)
-    handoff.handoff()
+    destination = workers / "fresh"
+    if production:
+        from mvtec_system import namespace_handoff, production_recovery, training_worker
+        for module in (namespace_handoff, production_recovery, training_worker):
+            monkeypatch.setattr(module, "read_production_ticket", _synthetic_production_ticket)
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE job_meta SET value='inspectra-training-jobs-v1' WHERE key='schema'")
+        IsolatedNamespaceHandoff.handoff_production(database, destination)
+        # Replay the same journal-bound handoff after a simulated restart.
+        IsolatedNamespaceHandoff.handoff_production(database, destination)
+        monkeypatch.setenv("INSPECTRA_DEPLOYMENT_MODE", "protected_cloud")
+        scope = lambda: production_execution(database, destination)
+        epoch = _synthetic_production_ticket(database, destination)["epoch"]
+        authority_field = "production_authority"
+    else:
+        handoff.handoff()
+        scope = handoff.qualify_destination_for_test
+        epoch = evidence.fence_epoch
+        authority_field = "isolated_authority"
     with monkeypatch.context() as env:
         env.setenv("INSPECTRA_DEPLOYMENT_MODE", "protected_cloud")
         with pytest.raises(QuiescenceEvidenceError, match="unavailable"):
@@ -242,7 +325,6 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
     ))
     validated = validate_managed_dataset(ManagedDatasetValidationRequest(managed, imported.import_id, profile))
     assert validated.state == "VALIDATED" and validated.validation_id
-    destination = workers / "fresh"
     supervisor = WorkerSupervisor(WorkerSupervisorConfig(
         destination, managed, cache, (), python_executable=Path(sys.executable),
         startup_timeout_seconds=45, execution_timeout_seconds=180, shutdown_grace_seconds=5,
@@ -256,7 +338,10 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
         # encoder is substituted, and this fixture is absent from runtime images.
         code = (
             "import runpy; "
-            f"runpy.run_path({str(Path(__file__).resolve())!r})['_install_child_test_encoder'](); "
+            f"fixture = runpy.run_path({str(Path(__file__).resolve())!r}); "
+            "fixture['_install_child_test_encoder'](); "
+            + ("fixture['_install_synthetic_production_provider'](fixture['_synthetic_production_ticket']); " if production else "")
+            +
             "from mvtec_system.training_worker import run_worker_entry; "
             "raise SystemExit(run_worker_entry())"
         )
@@ -265,8 +350,10 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
         return child
 
     supervisor._spawn = fixture_spawn
-    with handoff.qualify_destination_for_test():
-        manager = TrainingJobManager(TrainingJobRepository(database), supervisor, namespace="fresh")
+    with scope():
+        repository = TrainingJobRepository(database)
+    with (nullcontext() if production else scope()):
+        manager = TrainingJobManager(repository, supervisor, namespace="fresh", production_recovery=production)
         context = local_operator_context("owner", "fresh")
         with pytest.raises(JobError, match="different training namespace"):
             manager.reconcile_job(context, "job")
@@ -296,23 +383,31 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
                 json.loads((execution_dir / "request.json").read_text(encoding="utf-8"))
             )
             result = json.loads((execution_dir / "result.json").read_text(encoding="utf-8"))
-            verified = _verify_candidate_for_request(request, candidate_root, result)
+            if production:
+                with scope():
+                    verified = _verify_candidate_for_request(request, candidate_root, result)
+            else:
+                verified = _verify_candidate_for_request(request, candidate_root, result)
             assert verified is not None and verified["bundle_verification"]["pair"]["status"] == "passed"
             receipts = list((candidate_root / "candidates").glob("*/candidate_receipt.json"))
             assert len(receipts) == 1
             receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
-            assert receipt["isolated_authority"]["namespace"] == "fresh"
-            assert receipt["isolated_authority"]["epoch"] == evidence.fence_epoch
+            assert receipt[authority_field]["namespace"] == "fresh"
+            assert receipt[authority_field]["epoch"] == epoch
             assert receipt["deployment_authorized"] is False
             from mvtec_system.model_registry import ModelRegistry, ModelRegistryError
-            with pytest.raises(ModelRegistryError, match="qualification candidates"):
+            with pytest.raises(ModelRegistryError, match="qualification candidates|separate promotion"):
                 ModelRegistry._load_candidate(receipts[0].parent)
             provenance = receipts[0].parent / "provenance" / "training_execution.json"
             changed = json.loads(provenance.read_text(encoding="utf-8"))
-            changed["isolated_authority"]["epoch"] = "different-epoch"
+            changed[authority_field]["epoch"] = "different-epoch"
             provenance.write_text(json.dumps(changed), encoding="utf-8")
             with pytest.raises(WorkerError) as error:
-                _verify_candidate_for_request(request, candidate_root, result)
+                if production:
+                    with scope():
+                        _verify_candidate_for_request(request, candidate_root, result)
+                else:
+                    _verify_candidate_for_request(request, candidate_root, result)
             assert error.value.code == "CANDIDATE_AUTHORITY_MISMATCH"
         finally:
             for child in children:
@@ -322,3 +417,10 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
                     finally:
                         child.wait(timeout=10)
     assert TrainingJobRepository(database, historical_only=True).get_job_row("job")["state"] == "UNRESOLVED"
+    if production:
+        from mvtec_system import namespace_handoff
+        def revoked(*args):
+            raise QuiescenceEvidenceError("qualification source fence withdrawn")
+        monkeypatch.setattr(namespace_handoff, "read_production_ticket", revoked)
+        with pytest.raises(QuiescenceEvidenceError, match="withdrawn"):
+            manager.dispatch_next(context)

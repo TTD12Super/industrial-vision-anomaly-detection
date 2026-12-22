@@ -545,6 +545,20 @@ class HostShutdownPolicyTests(unittest.TestCase):
         self.assertTrue(any("verify_maintenance_quiescence.py" in item for item in command))
         self.assertIn("--host-gate-fenced", command)
 
+    def test_recovered_cold_start_uses_checkpoint_verifier_without_network_or_pull(self):
+        result = SimpleNamespace(returncode=0, stdout='{"ok":true,"verified_unresolved":1}')
+        checkpoint = "ghcr.io/ttd12super/inspectra-backend@sha256:" + "a" * 64
+        with patch.object(safe.os.path, "lexists", return_value=True), \
+                patch.object(safe, "_checkpoint_backend_ref", return_value=checkpoint), \
+                patch.object(safe, "_training_state", return_value=("UNRESOLVED",)), \
+                patch.object(safe, "_run", return_value=result) as run:
+            safe._require_start_idle()
+        args = run.call_args.args[0]
+        self.assertEqual(args[:2], ["docker", "run"])
+        self.assertEqual(args[args.index("--pull") + 1], "never")
+        self.assertEqual(args[args.index("--network") + 1], "none")
+        self.assertIn(checkpoint, args)
+
     def test_unresolved_or_active_training_without_certificate_remains_blocked(self):
         failed = SimpleNamespace(returncode=1, stdout='{"ok":false}', stderr="")
         with patch.object(safe, "_run", return_value=failed):

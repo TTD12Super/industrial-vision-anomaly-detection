@@ -429,7 +429,7 @@ def start_stack() -> int:
             raise StartupError("systemd-managed MongoDB container is not running")
         _wait_for_database(env_file, refs["backend"])
         lifecycle = _run(["/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
-                          "recover-start"], timeout=10)
+                          "recover-start"], timeout=35)
         if lifecycle.returncode != 0:
             raise StartupError("lifecycle admission could not be safely recovered for startup")
         command = _compose_up_command(env_file)

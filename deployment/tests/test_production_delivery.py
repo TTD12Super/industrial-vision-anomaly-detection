@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from deployment import inspectra_deploy, release_state
+from deployment import inspectra_deploy, release_j_recovery, release_state
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,6 +17,29 @@ ROOT = Path(__file__).resolve().parents[2]
 def refs(character: str) -> dict[str, str]:
     return {name: f"ghcr.io/ttd12super/inspectra-{name}@sha256:{character * 64}"
             for name in ("backend", "caddy")}
+
+
+class ForwardFenceTests(unittest.TestCase):
+    def test_source_evidence_requires_independent_review_of_each_scoped_fence(self):
+        scope = dict(zip(release_j_recovery.SCOPE_KEYS, ("i-a", "vol-a", "i-b", "vol-b")))
+        ticket = scope.copy()
+        reports = {}
+        for name, (key, assertions) in release_j_recovery.SOURCE_EVIDENCE.items():
+            reports[f"{name}.json"] = json.dumps(scope | dict.fromkeys(assertions, True)).encode()
+            ticket[key] = release_j_recovery.digest(reports[f"{name}.json"])
+
+        with patch.object(release_j_recovery, "protected_bytes", side_effect=lambda p, _: reports[p.name]):
+            release_j_recovery.verify_source_evidence(ticket)
+            report = reports["restart-fence.json"]
+            restart = json.loads(report)
+            for change in ({"source_start_denied": False}, {"destination_volume": "vol-c"}):
+                with self.subTest(change=change):
+                    reports["restart-fence.json"] = json.dumps(restart | change).encode()
+                    with self.assertRaisesRegex(ValueError, "evidence changed"):
+                        release_j_recovery.verify_source_evidence(ticket)
+                    rebound = ticket | {"restart_fence_sha256": release_j_recovery.digest(reports["restart-fence.json"])}
+                    with self.assertRaisesRegex(ValueError, "unfenced recovery"):
+                        release_j_recovery.verify_source_evidence(rebound)
 
 
 class ReleaseTransactionTests(unittest.TestCase):
@@ -43,6 +66,26 @@ class ReleaseTransactionTests(unittest.TestCase):
             release_state.main(["clear", str(self.root)])
         release_state.main(["write", str(self.root)])
         self.assertEqual(json.loads(self.checkpoint.read_text()), {"current": self.new, "previous": self.old})
+        release_state.main(["finish", str(self.root)])
+        self.assertFalse(self.journal.exists())
+
+    def test_forward_recovery_replays_only_the_reviewed_epoch_and_never_keeps_legacy_as_rollback(self):
+        begin = ["begin-forward", str(self.root), *self.old.values(), *self.new.values(), "a" * 64]
+        release_state.main(begin)
+        release_state.main(begin)
+        with self.assertRaises(ValueError):
+            release_state.main([*begin[:-1], "b" * 64])
+        with self.assertRaises(ValueError):
+            release_state.main(["write", str(self.root)])
+        with self.assertRaises(ValueError):
+            release_state.main(["finish", str(self.root)])
+        with patch.object(release_state, "sync_dir", side_effect=OSError("synthetic interruption after checkpoint replace")):
+            with self.assertRaises(OSError):
+                release_state.main(["write-forward", str(self.root)])
+        self.assertTrue(self.journal.exists())
+        release_state.main(begin)
+        release_state.main(["write-forward", str(self.root)])
+        self.assertEqual(json.loads(self.checkpoint.read_text()), {"current": self.new, "previous": None})
         release_state.main(["finish", str(self.root)])
         self.assertFalse(self.journal.exists())
 
@@ -83,8 +126,9 @@ class ReleaseTransactionTests(unittest.TestCase):
         tail = script[script.index("# A production release requires") :]
         self.assertLess(tail.index('prepare_pair "$new_backend"'), tail.index("maintenance-begin"))
         self.assertLess(tail.index('prepare_pair "$old_backend"'), tail.index("maintenance-begin"))
-        self.assertLess(tail.index("Current pair already accepted"), tail.index('release_control begin'))
-        self.assertLess(tail.index('release_control write'), tail.index('open-admission', tail.index('release_control write')))
+        self.assertLess(tail.index("Current pair already accepted"), tail.index('release_control begin "'))
+        write = tail.index('release_control write "')
+        self.assertLess(write, tail.index('open-admission', write))
         self.assertIn('if apply_pair "$old_backend" "$old_caddy"', tail)
         self.assertIn("Checkpoint persistence is uncertain", tail)
         self.assertIn("verify-image", script)
@@ -95,7 +139,7 @@ class ReleaseTransactionTests(unittest.TestCase):
         for pair in ("new_backend", "old_backend"):
             with self.subTest(pair=pair):
                 probe = tail.index(f'verify_maintenance_runtime "${pair}"')
-                self.assertLess(probe, tail.index("release_control begin"))
+                self.assertLess(probe, tail.index('release_control begin "'))
         self.assertIn('verify-maintenance-image "$1" "$env_file"', script)
         self.assertIn("Running pair changed during readiness. Preserve the transaction", tail)
 

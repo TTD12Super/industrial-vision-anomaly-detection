@@ -120,6 +120,8 @@ class ModelRegistry:
             raise ModelRegistryError("candidate receipt does not meet the verified non-deployment contract")
         if "isolated_authority" in receipt:
             raise ModelRegistryError("isolated qualification candidates cannot enter the model registry")
+        if "production_authority" in receipt:
+            raise ModelRegistryError("recovery candidates require separate promotion qualification")
         exact_rel = receipt.get("exact_knn", {}).get("relative_path") if isinstance(receipt.get("exact_knn"), dict) else None
         patch_rel = receipt.get("raw_patchcore", {}).get("relative_path") if isinstance(receipt.get("raw_patchcore"), dict) else None
         if exact_rel != "exact_knn" or patch_rel != "raw_patchcore":

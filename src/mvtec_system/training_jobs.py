@@ -46,7 +46,8 @@ from .maintenance_quiescence import (
     verify_certificate,
 )
 from .namespace_handoff import (
-    HANDOFF_SCHEMA, ISOLATED_SCHEMA, application_writer_lock, qualification_grant, qualification_matches,
+    HANDOFF_SCHEMA, ISOLATED_SCHEMA, application_writer_lock, check_production_ledger,
+    production_execution, qualification_grant, qualification_matches,
 )
 
 
@@ -184,6 +185,10 @@ def _writer_coordinated(method):
     """Hold observer/writer coordination across state and worker operations."""
     @wraps(method)
     def wrapped(self, *args, **kwargs):
+        if (self.production_recovery and qualification_grant() is None
+                and method.__name__ not in {"get", "list"}):
+            with production_execution(self.repository.database, Path(self.supervisor.config.worker_root)):
+                return wrapped(self, *args, **kwargs)
         with self.repository.maintenance_lock.hold(
                 exclusive=False, timeout_seconds=self.policy.busy_timeout_seconds):
             if method.__name__ not in {"get", "list"}:
@@ -234,6 +239,9 @@ class TrainingJobRepository:
         if row is not None and row[0] == HANDOFF_SCHEMA and qualification_matches(self.database):
             saved = db.execute("SELECT value FROM job_meta WHERE key='execution_authority'").fetchone()
             if saved is not None and saved[0] == qualification_grant()["payload"]:
+                grant = qualification_grant()
+                if grant["child"]["purpose"] == "production":
+                    check_production_ledger(db, self.database, grant["worker_root"], json.loads(saved[0]))
                 return
         raise JobError("UNSUPPORTED_DATABASE_SCHEMA", "Training job database schema is unsupported for this operation.")
 
@@ -456,12 +464,13 @@ class TrainingJobManager:
 
     def __init__(self, repository: TrainingJobRepository, supervisor: WorkerSupervisor,
                  *, policy: TrainingJobPolicy = TrainingJobPolicy(), namespace: str = "default",
-                 lifecycle_gate: Any | None = None) -> None:
+                 lifecycle_gate: Any | None = None, production_recovery: bool = False) -> None:
         self.repository = repository
         self.supervisor = supervisor
         self.policy = policy
         self.namespace = namespace
         self.lifecycle_gate = lifecycle_gate
+        self.production_recovery = production_recovery
         self._handles: dict[str, TrainingWorkerHandle] = {}
         self._lock = threading.RLock()
 
@@ -508,6 +517,24 @@ class TrainingJobManager:
         return worker_root, state, worker_identity, supervisor_identity, storage_identity, state_identity
 
     def _maintenance_rows(self, db: sqlite3.Connection) -> list[sqlite3.Row]:
+        if self.production_recovery:
+            saved = db.execute("SELECT value FROM job_meta WHERE key='execution_authority'").fetchone()
+            if saved is None:
+                raise QuiescenceEvidenceError("production authority is missing")
+            payload = json.loads(saved[0])
+            check_production_ledger(db, self.repository.database, Path(self.supervisor.config.worker_root), payload)
+            if payload["destination"] != self.namespace:
+                raise QuiescenceEvidenceError("maintenance namespace disagrees with production authority")
+            if db.execute(
+                "SELECT 1 FROM jobs WHERE state IN ('STARTING','RUNNING','CANCEL_REQUESTED') OR "
+                "(namespace=? AND state='UNRESOLVED') UNION ALL "
+                "SELECT 1 FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+                "WHERE a.state IN ('LAUNCHING','RUNNING','CANCEL_REQUESTED') OR "
+                "(j.namespace=? AND a.state='UNRESOLVED') LIMIT 1",
+                (self.namespace, self.namespace),
+            ).fetchone():
+                raise QuiescenceEvidenceError("destination training is active or unresolved")
+            return []
         active = db.execute(
             "SELECT COUNT(*) FROM jobs WHERE state IN (?,?,?)",
             (JobState.STARTING.value, JobState.RUNNING.value,
@@ -562,7 +589,8 @@ class TrainingJobManager:
                 db = self.repository._connect()
                 try:
                     db.execute("BEGIN IMMEDIATE")
-                    self.repository._check_schema(db)
+                    if not self.production_recovery:
+                        self.repository._check_schema(db)
                     rows = self._maintenance_rows(db)
                     for row in rows:
                         if row["job_state"] != JobState.UNRESOLVED.value or row["attempt_state"] != AttemptState.UNRESOLVED.value:
@@ -629,8 +657,13 @@ class TrainingJobManager:
                 db = self.repository._connect(read_only=True)
                 try:
                     db.execute("BEGIN")
-                    self.repository._check_schema(db)
+                    if not self.production_recovery:
+                        self.repository._check_schema(db)
                     rows = self._maintenance_rows(db)
+                    if self.production_recovery:
+                        count = db.execute("SELECT COUNT(*) FROM jobs WHERE state='UNRESOLVED'").fetchone()[0]
+                        db.commit()
+                        return count
                     for row in rows:
                         if row["job_state"] != JobState.UNRESOLVED.value or row["attempt_state"] != AttemptState.UNRESOLVED.value:
                             raise QuiescenceEvidenceError("job and attempt unresolved dispositions do not agree")

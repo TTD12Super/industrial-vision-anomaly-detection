@@ -1,10 +1,65 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from backend.config import build_settings
 from backend.services.active_runtime_service import ActiveRuntimeService
 from backend.services.training_management_composition import compose_training_management
+from backend.services.training_management_composition import LocalTrainingDispatcher
+
+
+class _ObserverError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _ObserverManager:
+    def __init__(self):
+        self.error = None
+
+    def refresh(self, _context, _job_id):
+        if self.error is not None:
+            raise self.error
+
+
+def _observer_item():
+    return SimpleNamespace(job_id="a" * 32, attempts=({"worker_execution_id": "b" * 32},))
+
+
+def test_observer_deduplicates_identical_missing_evidence_warning(caplog):
+    manager = _ObserverManager()
+    manager.error = _ObserverError("WORKER_EVIDENCE_UNAVAILABLE", "missing worker evidence")
+    dispatcher = LocalTrainingDispatcher(manager, namespace="test", poll_seconds=1)
+
+    dispatcher._observe_job(_observer_item())
+    dispatcher._observe_job(_observer_item())
+
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "job=" + "a" * 32 in warnings[0].message
+    assert "execution=" + "b" * 32 in warnings[0].message
+    assert "WORKER_EVIDENCE_UNAVAILABLE" in warnings[0].message
+
+
+def test_observer_reports_changed_error_and_recovery(caplog):
+    manager = _ObserverManager()
+    dispatcher = LocalTrainingDispatcher(manager, namespace="test", poll_seconds=1)
+    manager.error = _ObserverError("WORKER_EVIDENCE_UNAVAILABLE", "missing state")
+    dispatcher._observe_job(_observer_item())
+    manager.error = _ObserverError("PROCESS_OWNERSHIP_UNRESOLVED", "owner uncertain")
+    dispatcher._observe_job(_observer_item())
+    manager.error = None
+    dispatcher._observe_job(_observer_item())
+
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    recoveries = [record for record in caplog.records if record.levelname == "INFO"]
+    assert len(warnings) == 2
+    assert "WORKER_EVIDENCE_UNAVAILABLE" in warnings[0].message
+    assert "PROCESS_OWNERSHIP_UNRESOLVED" in warnings[1].message
+    assert len(recoveries) == 1 and "recovered" in recoveries[0].message
 
 
 class _BaselineRuntime:

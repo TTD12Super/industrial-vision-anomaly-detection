@@ -8,6 +8,7 @@ roots. It does not connect to MongoDB.
 from __future__ import annotations
 
 import logging
+import hashlib
 import threading
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,30 @@ class LocalTrainingDispatcher:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lease = None
+        self._observer_failures: dict[str, tuple[str, str]] = {}
+
+    def _observe_job(self, item: Any) -> None:
+        job_id = str(getattr(item, "job_id", "unknown"))[:64]
+        execution_id = "unknown"
+        attempts = getattr(item, "attempts", ())
+        if attempts:
+            execution_id = str(attempts[-1].get("worker_execution_id", "unknown"))[:64]
+        try:
+            self.manager.refresh(self.context, job_id)
+        except Exception as exc:
+            code = str(getattr(exc, "code", type(exc).__name__))[:96]
+            detail = str(getattr(exc, "message", type(exc).__name__))[:512]
+            fingerprint = hashlib.sha256(detail.encode("utf-8", errors="replace")).hexdigest()[:12]
+            current = (code, fingerprint)
+            if self._observer_failures.get(job_id) != current:
+                logger.warning("Training observer unresolved job=%s execution=%s code=%s detail_id=%s error_type=%s",
+                               job_id, execution_id, code, fingerprint, type(exc).__name__)
+                self._observer_failures[job_id] = current
+            return
+        previous = self._observer_failures.pop(job_id, None)
+        if previous is not None:
+            logger.info("Training observer recovered job=%s execution=%s previous_code=%s",
+                        job_id, execution_id, previous[0])
 
     def start(self) -> None:
         if self._thread is not None:
@@ -59,11 +84,7 @@ class LocalTrainingDispatcher:
                     "STARTING", "RUNNING", "CANCEL_REQUESTED", "UNRESOLVED",
                 }]
                 for item in active:
-                    try:
-                        self.manager.refresh(self.context, item.job_id)
-                    except Exception as exc:
-                        logger.warning("Training job observer retained an unresolved execution (%s).",
-                                       type(exc).__name__)
+                    self._observe_job(item)
                 if not active:
                     # A lease used to observe an earlier active job cannot
                     # authorize a later queued dispatch after host closure.

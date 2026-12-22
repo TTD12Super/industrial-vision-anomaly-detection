@@ -488,7 +488,9 @@ class TrainingJobManager:
                 self._set_candidate_integrity(job_id, attempt["attempt_id"], "invalid_or_unavailable")
                 return self.get(context, job_id)
             if exc.code in {"EXECUTION_RECORD_MISSING", "UNSAFE_WORKER_STORAGE"}:
-                raise JobError("WORKER_EVIDENCE_UNAVAILABLE", "Worker state cannot be safely inspected; job remains unchanged.") from exc
+                safe_worker_id = worker_id if _valid_id(worker_id) else "invalid"
+                raise JobError("WORKER_EVIDENCE_UNAVAILABLE",
+                               f"Worker evidence unavailable for execution {safe_worker_id} ({exc.code}); job remains unchanged.") from exc
             raise JobError(exc.code, exc.message) from exc
         if record.state == JobState.SUCCEEDED.value and receipt.state != "SUCCEEDED":
             self._set_candidate_integrity(job_id, attempt["attempt_id"], "invalid_or_unavailable")

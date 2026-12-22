@@ -298,6 +298,27 @@ def test_unresolved_refresh_uses_reconciliation_and_stays_fail_closed(tmp_path, 
     assert inspected == []
 
 
+def test_refresh_missing_execution_evidence_is_typed_and_keeps_dispatch_blocked(tmp_path, monkeypatch):
+    from mvtec_system.training_worker import WorkerError
+    manager, repo, supervisor = _manager(tmp_path)
+    job = manager.submit(_context(), _request())
+    active = manager.dispatch_next(_context())
+    attempt = active.attempts[0]
+    manager._mark_unresolved(job.job_id, attempt["attempt_id"], "UNRESOLVED_PREVIOUS_EXECUTION", "Synthetic missing execution.")
+    monkeypatch.setattr(supervisor, "reconcile", lambda _wid: (_ for _ in ()).throw(
+        WorkerError("EXECUTION_RECORD_MISSING", "Synthetic missing evidence.")))
+
+    with pytest.raises(JobError) as error:
+        manager.refresh(_context(), job.job_id)
+
+    assert error.value.code == "WORKER_EVIDENCE_UNAVAILABLE"
+    assert attempt["worker_execution_id"] in error.value.message
+    assert manager.get(_context(), job.job_id).state == JobState.UNRESOLVED
+    with pytest.raises(JobError):
+        manager.dispatch_next(_context())
+    assert len(repo.snapshot()["attempts"]) == 1
+
+
 def test_delayed_worker_receipt_cannot_regress_terminal_job_state(tmp_path):
     manager, repo, supervisor = _manager(tmp_path)
     job = manager.submit(_context(), _request())

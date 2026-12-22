@@ -819,6 +819,61 @@ def test_prelaunch_rejection_refuses_conflicting_candidate_root(tmp_path, monkey
     assert error.value.code == "LAUNCH_EVIDENCE_CONFLICT"
 
 
+def _prelaunch_rejection_evidence(supervisor, worker_id="c" * 32):
+    root = Path(supervisor.config.worker_root)
+    intent_root = root / "launch-intents"
+    intent_root.mkdir(parents=True, exist_ok=True)
+    (intent_root / f"{worker_id}.json").write_text(json.dumps({
+        "schema": "inspectra-worker-launch-intent-v1", "worker_execution_id": worker_id,
+        "request_fingerprint": "a" * 64, "job_request_fingerprint": "f" * 64,
+        "namespace_id": supervisor._namespace_id, "phase": "NAMESPACE_REJECTED",
+        "rejection_code": "UNRESOLVED_PREVIOUS_EXECUTION",
+    }), encoding="utf-8")
+    (root / "candidates").mkdir(exist_ok=True)
+    return root / "candidates", root / "candidates" / worker_id
+
+
+def test_prelaunch_rejection_accepts_explicitly_absent_candidate_root(tmp_path, monkeypatch):
+    _module, supervisor, _request, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    _parent, candidate_root = _prelaunch_rejection_evidence(supervisor)
+
+    assert not candidate_root.exists()
+    assert supervisor.verified_prelaunch_rejection("c" * 32, "f" * 64) == "UNRESOLVED_PREVIOUS_EXECUTION"
+
+
+@pytest.mark.parametrize("failure", [PermissionError("denied"), OSError("I/O failure")], ids=["permission", "io-error"])
+def test_prelaunch_rejection_refuses_candidate_lstat_errors(tmp_path, monkeypatch, failure):
+    _module, supervisor, _request, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    _parent, candidate_root = _prelaunch_rejection_evidence(supervisor)
+    original_lstat = Path.lstat
+
+    def failing_lstat(path):
+        if path == candidate_root:
+            raise failure
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    with pytest.raises(WorkerError) as error:
+        supervisor.verified_prelaunch_rejection("c" * 32, "f" * 64)
+    assert error.value.code == "CANDIDATE_EVIDENCE_UNAVAILABLE"
+
+
+def test_prelaunch_rejection_refuses_inaccessible_candidate_parent(tmp_path, monkeypatch):
+    _module, supervisor, _request, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    candidate_parent, _candidate_root = _prelaunch_rejection_evidence(supervisor)
+    original_lstat = Path.lstat
+
+    def failing_lstat(path):
+        if path == candidate_parent:
+            raise PermissionError("synthetic inaccessible parent")
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    with pytest.raises(WorkerError) as error:
+        supervisor.verified_prelaunch_rejection("c" * 32, "f" * 64)
+    assert error.value.code == "CANDIDATE_EVIDENCE_UNAVAILABLE"
+
+
 def test_explicit_interruption_refuses_result_or_completed_candidate_receipt(tmp_path, monkeypatch):
     _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
     (execution / "result.json").write_text("{}", encoding="utf-8")

@@ -1264,11 +1264,27 @@ class WorkerSupervisor:
                 raise WorkerError("LAUNCH_EVIDENCE_CONFLICT", "Rejected launch also has execution evidence.")
             candidate_parent = root / "candidates"
             candidate_root = candidate_parent / worker_execution_id
-            if (candidate_parent.is_symlink() or candidate_root.is_symlink()
-                    or (hasattr(os.path, "isjunction") and
-                        (os.path.isjunction(candidate_parent) or os.path.isjunction(candidate_root)))):
-                raise WorkerError("UNSAFE_CANDIDATE_REFERENCE", "Candidate storage is redirected.")
-            if not candidate_parent.is_dir() or candidate_root.exists():
+            try:
+                if (candidate_parent.is_symlink() or candidate_root.is_symlink()
+                        or (hasattr(os.path, "isjunction") and
+                            (os.path.isjunction(candidate_parent) or os.path.isjunction(candidate_root)))):
+                    raise WorkerError("UNSAFE_CANDIDATE_REFERENCE", "Candidate storage is redirected.")
+                parent_metadata = candidate_parent.lstat()
+                if not stat.S_ISDIR(parent_metadata.st_mode):
+                    raise WorkerError("UNSAFE_CANDIDATE_REFERENCE", "Candidate parent is not a directory.")
+                if not candidate_parent.resolve(strict=True).is_relative_to(root):
+                    raise WorkerError("UNSAFE_CANDIDATE_REFERENCE", "Candidate parent escapes worker storage.")
+            except WorkerError:
+                raise
+            except OSError as exc:
+                raise WorkerError("CANDIDATE_EVIDENCE_UNAVAILABLE", "Candidate parent could not be safely inspected.") from exc
+            try:
+                candidate_root.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise WorkerError("CANDIDATE_EVIDENCE_UNAVAILABLE", "Candidate evidence could not be safely inspected.") from exc
+            else:
                 raise WorkerError("LAUNCH_EVIDENCE_CONFLICT", "Rejected launch has unavailable or conflicting candidate evidence.")
             code = record.get("rejection_code")
             return code if isinstance(code, str) and 0 < len(code) <= 96 else None

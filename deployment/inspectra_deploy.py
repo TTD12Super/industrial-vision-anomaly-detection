@@ -15,12 +15,19 @@ ENV_FILE = Path("/etc/inspectra/compose.env")
 ACCESS_FILE = Path("/etc/inspectra/access-readiness.curl")
 APPROVED_PAIRS = Path("/etc/inspectra/approved-release-pairs.json")
 HELPER_SHA256 = "4b2820cbfde36b426c634ee345891b8b89c2df514725d1da33653222ecf83d12"
+# Qualification only. The installed host still requires HELPER_SHA256.
+QUALIFICATION_HELPER_SHA256 = "7925546493e2bcf4131b1718a7767b5d29cedfe71f3b97c65811d98922a7391e"
 
 
 def protected_file(path: Path) -> None:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
         raise ValueError("invalid protected configuration")
+
+
+def verify_host_helper(path: Path) -> None:
+    if hashlib.sha256(path.read_bytes()).hexdigest() != HELPER_SHA256:
+        raise ValueError("installed safe-stop helper differs from accepted host hotfix")
 
 
 def validate(args: list[str], access_file: Path = ACCESS_FILE, helper: Path | None = None,
@@ -44,8 +51,8 @@ def validate(args: list[str], access_file: Path = ACCESS_FILE, helper: Path | No
         headers.append(match.group(1))
     if sorted(headers) != ["CF-Access-Client-Id", "CF-Access-Client-Secret"]:
         raise ValueError("readiness requires both service credentials")
-    if helper is not None and hashlib.sha256(helper.read_bytes()).hexdigest() != HELPER_SHA256:
-        raise ValueError("installed safe-stop helper differs from accepted host hotfix")
+    if helper is not None:
+        verify_host_helper(helper)
     return [
         "/bin/bash", "deployment/release.sh", "deploy",
         f"ghcr.io/ttd12super/inspectra-backend@sha256:{args[1]}",

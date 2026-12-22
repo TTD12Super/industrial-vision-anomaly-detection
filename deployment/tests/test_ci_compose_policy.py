@@ -134,9 +134,10 @@ class ComposePolicyTests(unittest.TestCase):
     def test_release_state_is_written_only_after_readiness(self) -> None:
         script = (DEPLOYMENT / "release.sh").read_text(encoding="utf-8")
         success = script.index('if apply_pair "$new_backend" "$new_caddy"; then')
+        verify = script.index('if ! verify_running_pair "$new_backend" "$new_caddy"; then', success)
         write = script.index('release_control write "$release_state"', success)
         reopen = script.index('open-admission', write)
-        self.assertLess(success, write)
+        self.assertLess(verify, write)
         self.assertLess(write, reopen)
         self.assertIn("Checkpoint persistence is uncertain", script)
 

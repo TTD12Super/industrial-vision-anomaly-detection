@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 SOURCE_ROOT = Path("/opt/inspectra/releases/task4-9-training-safe-shutdown")
 STORAGE_ROOT = Path("/mnt/inspectra")
+STORAGE_UUID = "1d6ae6a8-a402-4ce7-b90b-6d8c732fe976"
 GATE_ROOT = STORAGE_ROOT / "state/management/lifecycle"
 JOBS_DB = STORAGE_ROOT / "state/management/jobs.sqlite"
 RELEASE_LOCK = Path("/run/lock/inspectra-release.lock")
@@ -77,7 +78,16 @@ def _check_storage() -> None:
         raise SafeStopError("persistent EBS mount preflight failed")
 
 
-def _verify_lifecycle_image(backend_ref: str, env_file: Path) -> None:
+def _verify_lifecycle_image(backend_ref: str, env_file: Path, *, maintenance: bool = False) -> None:
+    probe = LIFECYCLE_PROBE
+    if maintenance:
+        probe += (
+            "from scripts.verify_maintenance_quiescence import main as verify_quiescence\n"
+            "from mvtec_system.training_jobs import TrainingJobManager\n"
+            "assert callable(verify_quiescence)\n"
+            "assert callable(TrainingJobManager.certify_maintenance_quiescence)\n"
+            "assert callable(TrainingJobManager.verify_maintenance_quiescence)\n"
+        )
     result = _run([
         "docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",
         "--cap-drop=ALL", "--security-opt", "no-new-privileges:true", "--memory", "512m",
@@ -86,9 +96,11 @@ def _verify_lifecycle_image(backend_ref: str, env_file: Path) -> None:
         "--env-file", str(env_file), "--env",
         "INSPECTRA_DEPLOYMENT_MODE=protected_cloud", "--env",
         "INSPECTRA_LIFECYCLE_ROOT=/var/lib/inspectra/management/lifecycle",
-        "--entrypoint", "python", backend_ref, "-c", LIFECYCLE_PROBE,
+        "--entrypoint", "python", backend_ref, "-c", probe,
     ], timeout=35, check=False)
     if result.returncode:
+        if maintenance:
+            raise SafeStopError("Backend image lacks the required maintenance-quiescence runtime")
         raise SafeStopError("Backend image does not provide the protected-cloud lifecycle gate")
 
 
@@ -232,9 +244,28 @@ def _training_state() -> tuple[str, ...]:
     return states
 
 
+def _assert_training_maintenance_safe(states: tuple[str, ...]) -> None:
+    if {"STARTING", "RUNNING", "CANCEL_REQUESTED"}.intersection(states):
+        raise SafeStopError("active training work prevents maintenance")
+    if "UNRESOLVED" not in states:
+        return
+    result = _run([
+        "docker", "exec", "--user", "10001:10001", BACKEND_CONTAINER,
+        "python", "/app/scripts/verify_maintenance_quiescence.py",
+        "--storage-uuid", STORAGE_UUID, "--host-gate-fenced",
+    ], timeout=20, check=False)
+    try:
+        payload = json.loads(result.stdout)
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise SafeStopError("unresolved training state has no verifiable maintenance disposition") from exc
+    if (result.returncode or not isinstance(payload, dict) or payload.get("ok") is not True
+            or type(payload.get("verified_unresolved")) is not int
+            or payload["verified_unresolved"] < 1):
+        raise SafeStopError("unresolved training state failed maintenance certificate revalidation")
+
+
 def _require_durable_idle() -> None:
-    if ACTIVE_STATES.intersection(_training_state()):
-        raise SafeStopError("durable training state prevents safe admission reopening")
+    _assert_training_maintenance_safe(_training_state())
 
 
 def _wait_active_idle(gate, timeout: float = 300.0) -> bool:
@@ -248,10 +279,10 @@ def _wait_active_idle(gate, timeout: float = 300.0) -> bool:
                 monotonic_time.sleep(0.5)
                 continue
             states = _training_state()
-            if ACTIVE_STATES.intersection(states):
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            try:
+                _assert_training_maintenance_safe(states)
+            except SafeStopError:
                 return False
-            fcntl.flock(fd, fcntl.LOCK_UN)
             return True
         return False
     finally:
@@ -331,9 +362,7 @@ def fail_start() -> int:
         gate.begin_close("startup-failed", now, _next_open(now), purpose="startup_failed")
     if not _wait_active_idle(gate, timeout=60):
         raise SafeStopError("partial startup has active work; automatic container cleanup is refused")
-    states = _training_state()
-    if ACTIVE_STATES.intersection(states):
-        raise SafeStopError("partial startup has unresolved durable work; automatic cleanup is refused")
+    _assert_training_maintenance_safe(_training_state())
     return 0
 
 
@@ -347,9 +376,7 @@ def maintenance_begin() -> int:
         raise SafeStopError("a scheduled stop request already owns the lifecycle gate")
     if not _wait_active_idle(gate, timeout=300):
         raise SafeStopError("active work or unresolved training state prevents release maintenance")
-    states = _training_state()
-    if ACTIVE_STATES.intersection(states):
-        raise SafeStopError("durable workload state prevents release maintenance")
+    _assert_training_maintenance_safe(_training_state())
     return 0
 
 
@@ -420,8 +447,10 @@ def attempt() -> int:
             print("Shutdown deferred: active work lease or unresolved training state remains.")
             return 0
         states = _training_state()
-        if ACTIVE_STATES.intersection(states):
-            print("Shutdown deferred: durable training state is active or unresolved.")
+        try:
+            _assert_training_maintenance_safe(states)
+        except SafeStopError:
+            print("Shutdown deferred: durable training work is active or lacks a current quiescence certificate.")
             return 0
     finally:
         os.close(release_fd)
@@ -461,8 +490,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args and args[0] == "request" and len(args) <= 2:
             return request(args[1] if len(args) == 2 else None)
-        if len(args) == 3 and args[0] == "verify-image":
-            _verify_lifecycle_image(args[1], Path(args[2]))
+        if len(args) == 3 and args[0] in {"verify-image", "verify-maintenance-image"}:
+            if args[0] == "verify-maintenance-image":
+                _verify_lifecycle_image(args[1], Path(args[2]), maintenance=True)
+            else:
+                _verify_lifecycle_image(args[1], Path(args[2]))
             return 0
         if len(args) == 1 and args[0] in commands:
             return commands[args[0]]()
@@ -472,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"Inspectra safe-stop failed closed ({type(exc).__name__}).", file=sys.stderr)
         return 1
-    print("Usage: inspectra_safe_stop.py initialize-open|request [REQUEST_ID]|attempt|recover-start|fail-start|maintenance-begin|open-admission|verify-stop-safe", file=sys.stderr)
+    print("Usage: inspectra_safe_stop.py initialize-open|request [REQUEST_ID]|attempt|recover-start|fail-start|maintenance-begin|open-admission|verify-stop-safe|verify-image IMAGE ENV_FILE|verify-maintenance-image IMAGE ENV_FILE", file=sys.stderr)
     return 64
 
 

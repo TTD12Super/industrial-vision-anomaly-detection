@@ -33,6 +33,15 @@ tests=(
   tests/unit/training/test_training_jobs.py::test_job_manager_terminalizes_only_verified_prelaunch_namespace_rejection
   tests/unit/training/test_training_jobs.py::test_job_manager_keeps_missing_prelaunch_evidence_unresolved_and_blocks_retry
   tests/unit/training/test_training_jobs.py::test_job_manager_uses_real_supervisor_namespace_rejection_evidence
+  tests/unit/training/test_training_jobs.py::test_launch_exception_after_worker_record_does_not_create_second_launch
+  tests/unit/training/test_training_jobs.py::test_submit_database_busy_leaves_no_job_and_succeeds_after_lock_release
+  tests/unit/training/test_training_jobs.py::test_recover_keeps_legacy_missing_execution_unresolved_and_preserves_history
+  tests/unit/training/test_training_jobs.py::test_recover_terminalizes_only_verified_identity_bound_prelaunch_rejection
+  tests/unit/training/test_training_jobs.py::test_recover_keeps_unverified_or_conflicting_launch_intent_unresolved
+  tests/unit/training/test_training_jobs.py::test_recover_keeps_inaccessible_execution_storage_unresolved
+  tests/unit/training/test_training_jobs.py::test_untrusted_synthetic_quiescence_evidence_does_not_unblock_unresolved_job
+  tests/unit/training/test_maintenance_quiescence.py
+  tests/unit/training/test_namespace_handoff.py
   tests/unit/training/test_training_worker.py::test_orphaned_execution_can_be_explicitly_interrupted_without_losing_failure_evidence
   tests/unit/training/test_training_worker.py::test_orphaned_execution_with_live_owner_remains_unresolved
   tests/unit/training/test_training_worker.py::test_prepared_launch_phase_proves_subprocess_was_not_created
@@ -73,7 +82,9 @@ for test_path in "${tests[@]}"; do
   test_file=${test_path%%::*}
   [[ -f "$test_file" ]] || { echo "Required test module or node missing: $test_path" >&2; exit 2; }
 done
-docker run --rm --network none --read-only --user 10001:10001 \
+container="inspectra-focused-ci-${GITHUB_RUN_ID:-local}-${BASHPID}-${RANDOM}"
+trap 'timeout 15s docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+timeout --kill-after=15s 25m docker run --name "$container" --rm --network none --read-only --user 10001:10001 \
   --cap-drop ALL --security-opt no-new-privileges:true \
   --tmpfs /tmp:rw,size=4g,mode=1777,uid=10001,gid=10001 \
   --mount "type=bind,source=$PWD/deployment/ci,target=/ci,readonly" \

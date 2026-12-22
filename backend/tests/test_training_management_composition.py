@@ -80,6 +80,27 @@ class _BaselineRuntime:
         return None
 
 
+def test_closed_gate_observes_active_job_before_certifying():
+    events = []
+    item = SimpleNamespace(job_id="a" * 32, attempts=(), state="RUNNING")
+    gate = SimpleNamespace(state=lambda: {"status": "CLOSING"})
+    manager = SimpleNamespace(
+        list=lambda *args, **kwargs: [item],
+        refresh=lambda *args: events.append("refresh"),
+    )
+    dispatcher = LocalTrainingDispatcher(manager, namespace="test", poll_seconds=0, lifecycle_gate=gate)
+    dispatcher._lease = SimpleNamespace(__exit__=lambda *args: events.append("release"))
+    dispatcher._stop.wait = lambda *args: dispatcher._stop.set()
+
+    def certify(*args, **kwargs):
+        events.append("certify")
+        dispatcher._stop.set()
+
+    manager.certify_maintenance_quiescence = certify
+    dispatcher._run()
+    assert events == ["refresh", "certify", "release"]
+
+
 def test_opt_in_composition_uses_real_local_services_and_separate_storage(tmp_path: Path, monkeypatch):
     cache = tmp_path / "dino-cache"
     cache.mkdir()

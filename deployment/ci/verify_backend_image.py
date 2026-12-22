@@ -57,7 +57,9 @@ import model.inference  # noqa: E402,F401
 import mvtec_system.runtime_artifacts  # noqa: E402,F401
 import scripts.run_training_worker  # noqa: E402,F401
 import scripts.verify_production_artifacts  # noqa: E402,F401
+import scripts.verify_maintenance_quiescence  # noqa: E402,F401
 require(Path("/app/scripts/verify_production_artifacts.py").is_file(), "artifact verifier missing")
+require(Path("/app/scripts/verify_maintenance_quiescence.py").is_file(), "maintenance verifier missing")
 for path in (Path("/var/lib/inspectra/predictions"), Path("/var/lib/inspectra/management"),
              Path("/var/cache/inspectra/dinov2"), Path("/var/tmp/inspectra")):
     require(path.is_dir() and os.access(path, os.W_OK), f"runtime path not writable: {path}")
@@ -83,6 +85,6 @@ for root in (Path("/app"), Path("/opt/inspectra")):
             require(path.name not in {"id_rsa", "id_ed25519"}, "private key file in image")
             require(path.suffix.lower() not in prohibited_suffixes,
                     f"prohibited artifact, dataset, database, or image payload: {path}")
-subprocess.run([sys.executable, "/ci/verify_backend_worker_startup.py"], check=True,
+subprocess.run([sys.executable, "-u", "/ci/verify_backend_worker_startup.py"], check=True, timeout=180,
                stdin=subprocess.DEVNULL, env=os.environ.copy())
 print("Backend image passed imports, CPU/NMS, pip check, non-root, writable paths and content checks.")

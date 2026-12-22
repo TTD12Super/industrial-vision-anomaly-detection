@@ -134,6 +134,7 @@ jobs:
 
       - name: Run focused synthetic regression suites in test image
         id: focused_tests
+        timeout-minutes: 27
         if: ${{ always() && steps.build_backend_images.outcome == 'success' }}
         shell: bash
         run: bash deployment/ci/run_focused_tests.sh "inspectra-backend:release-test-${GITHUB_SHA}"

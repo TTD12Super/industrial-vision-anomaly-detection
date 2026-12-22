@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .model_registry import ModelRegistry, ModelRegistryError
+from .namespace_handoff import legacy_mutation
 
 
 class ModelActivationError(ValueError):
@@ -137,6 +138,7 @@ class ModelActivationService:
         if callable(close):
             close()
 
+    @legacy_mutation(lambda self, *args, **kwargs: self.registry.database.parent / "jobs.sqlite")
     def activate(self, model_id: str, version_id: str, grant: ActivationGrant,
                  *, expected_active: tuple[str | None, str | None] | None) -> dict[str, Any]:
         self._authorized(grant, "activate", model_id, version_id)
@@ -190,6 +192,7 @@ class ModelActivationService:
             self._retire(old)
         return {"status": "restored", **self._active}
 
+    @legacy_mutation(lambda self, *args, **kwargs: self.registry.database.parent / "jobs.sqlite")
     def rollback(self, grant: ActivationGrant, *, expected_active: tuple[str | None, str | None] | None) -> dict[str, Any]:
         self._authorized(grant, "rollback")
         with self._connect() as db:

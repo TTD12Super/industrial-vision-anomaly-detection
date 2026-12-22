@@ -430,7 +430,8 @@ class TrainingJobManager:
             return self.get(context, row["job_id"])
         try:
             handle = self.supervisor.launch(request_body["import_id"], request_body["validation_id"], training,
-                                            worker_execution_id=worker_id)
+                                            worker_execution_id=worker_id,
+                                            job_request_fingerprint=row["request_fingerprint"])
             with self._lock:
                 self._handles[worker_id] = handle
             current = self.repository.get_job_row(row["job_id"])
@@ -455,6 +456,19 @@ class TrainingJobManager:
             self._finish_attempt_binding(attempt_id, job_id, receipt)
             return
         code = getattr(exc, "code", "LAUNCH_OUTCOME_UNRESOLVED")
+        if code == "UNRESOLVED_PREVIOUS_EXECUTION":
+            with self.repository.transaction_scope() as db:
+                attempt = db.execute("SELECT request_fingerprint FROM attempts WHERE attempt_id=? AND job_id=?",
+                                     (attempt_id, job_id)).fetchone()
+            if attempt is not None:
+                try:
+                    rejection = self.supervisor.verified_prelaunch_rejection(worker_id, attempt["request_fingerprint"])
+                except WorkerError:
+                    rejection = None
+                if rejection == code:
+                    self._mark_terminal_without_worker(job_id, attempt_id, JobState.FAILED.value,
+                                                       rejection, "Namespace reconciliation rejected launch before subprocess creation.")
+                    return
         # A durable launch intent without a verifiable worker record is not
         # retried automatically; it blocks namespace reuse until reconciliation.
         now = _utc()
@@ -488,7 +502,9 @@ class TrainingJobManager:
                 self._set_candidate_integrity(job_id, attempt["attempt_id"], "invalid_or_unavailable")
                 return self.get(context, job_id)
             if exc.code in {"EXECUTION_RECORD_MISSING", "UNSAFE_WORKER_STORAGE"}:
-                raise JobError("WORKER_EVIDENCE_UNAVAILABLE", "Worker state cannot be safely inspected; job remains unchanged.") from exc
+                safe_worker_id = worker_id if _valid_id(worker_id) else "invalid"
+                raise JobError("WORKER_EVIDENCE_UNAVAILABLE",
+                               f"Worker evidence unavailable for execution {safe_worker_id} ({exc.code}); job remains unchanged.") from exc
             raise JobError(exc.code, exc.message) from exc
         if record.state == JobState.SUCCEEDED.value and receipt.state != "SUCCEEDED":
             self._set_candidate_integrity(job_id, attempt["attempt_id"], "invalid_or_unavailable")

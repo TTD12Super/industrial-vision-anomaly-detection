@@ -666,6 +666,214 @@ def test_forced_termination_resolves_only_after_dead_owners_and_missing_completi
     assert partial.read_bytes() == b"retain untrusted partial output"
 
 
+def test_orphaned_execution_can_be_explicitly_interrupted_without_losing_failure_evidence(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="UNRESOLVED")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state.update({
+        "error": {"code": "ORPHAN_RECONCILIATION_REQUIRED", "message": "Original startup failure."},
+        "child_exit_code": 1,
+    })
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    partial = Path(supervisor.config.worker_root) / "candidates" / request.worker_execution_id / "partial.bin"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b"retain partial evidence")
+
+    reviewed = supervisor.reconcile(request.worker_execution_id)
+    assert reviewed.state == "UNRESOLVED"
+    assert reviewed.error["code"] == "CANDIDATE_OR_RESULT_UNRESOLVED"
+    assert reviewed.child_exit_code == 1
+
+    resolved = supervisor.resolve_interrupted(request.worker_execution_id)
+    stored = json.loads(state_path.read_text("utf-8"))
+    assert resolved.state == "INTERRUPTED"
+    assert resolved.child_exit_code == 1
+    assert stored["historical_error"] == {"code": "ORPHAN_RECONCILIATION_REQUIRED", "message": "Original startup failure."}
+    assert stored["child_exit_code"] == 1
+    assert partial.read_bytes() == b"retain partial evidence"
+
+
+def test_orphaned_execution_with_live_owner_remains_unresolved(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="UNRESOLVED")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state["error"] = {"code": "ORPHAN_RECONCILIATION_REQUIRED", "message": "Original startup failure."}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(module, "_identity_is_alive", lambda _identity: True)
+
+    with pytest.raises(WorkerError) as error:
+        supervisor.resolve_interrupted(request.worker_execution_id)
+
+    assert error.value.code == "WORKER_BUSY"
+    assert json.loads(state_path.read_text("utf-8"))["error"]["code"] == "ORPHAN_RECONCILIATION_REQUIRED"
+
+
+def test_prepared_launch_phase_proves_subprocess_was_not_created(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="STARTING")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state.update({"launch_phase": "PREPARED", "process_identity": None})
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(module, "_identity_is_alive", lambda identity: None if identity is None else False)
+
+    receipt = supervisor.reconcile(request.worker_execution_id)
+
+    assert receipt.state == "FAILED"
+    assert receipt.error["code"] == "PROVEN_PRELAUNCH_REJECTION"
+    assert receipt.child_exit_code is None
+    assert json.loads(state_path.read_text("utf-8"))["recovery_basis"] == "immutable_execution_identity_and_pre_spawn_phase"
+
+
+def test_spawn_requested_crash_window_remains_unresolved(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="UNRESOLVED")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state.update({"launch_phase": "SPAWN_REQUESTED", "process_identity": None,
+                  "error": {"code": "LAUNCH_OUTCOME_UNRESOLVED", "message": "Ambiguous spawn boundary."}})
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    receipt = supervisor.reconcile(request.worker_execution_id)
+
+    assert receipt.state == "UNRESOLVED"
+    assert receipt.error["code"] == "LAUNCH_OUTCOME_UNRESOLVED"
+    assert receipt.child_exit_code is None
+
+
+def test_prepared_launch_with_conflicting_candidate_evidence_is_not_rejected_as_prelaunch(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="STARTING")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state.update({"launch_phase": "PREPARED", "process_identity": None})
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(module, "_identity_is_alive", lambda identity: None if identity is None else False)
+    (Path(supervisor.config.worker_root) / "candidates" / request.worker_execution_id).mkdir(parents=True)
+
+    with pytest.raises(WorkerError) as error:
+        supervisor.reconcile(request.worker_execution_id)
+
+    assert error.value.code == "LAUNCH_EVIDENCE_CONFLICT"
+
+
+def test_launch_namespace_rejection_persists_identity_bound_prelaunch_evidence(tmp_path, monkeypatch):
+    module, supervisor, old_request, old_execution = _recovery_fixture(tmp_path, monkeypatch, state_name="RUNNING")
+    managed = tmp_path / "managed"
+    cache = tmp_path / "cache"
+    managed.mkdir()
+    cache.mkdir()
+    worker_root = Path(supervisor.config.worker_root)
+    monkeypatch.setattr(supervisor, "_validate_roots", lambda: (worker_root, managed, cache, Path(sys.executable), ()))
+    monkeypatch.setattr(supervisor, "_parent_gate", lambda *_args: {
+        "import_content_fingerprint": "1" * 64, "import_manifest_sha256": "2" * 64,
+        "dataset_spec_fingerprint": "3" * 64, "policy_identity": "4" * 64,
+    })
+
+    with pytest.raises(WorkerError) as error:
+        supervisor.launch("a" * 32, "b" * 32, worker_execution_id="c" * 32,
+                          job_request_fingerprint="d" * 64)
+
+    assert error.value.code == "UNRESOLVED_PREVIOUS_EXECUTION"
+    intent_path = worker_root / "launch-intents" / ("c" * 32 + ".json")
+    intent = json.loads(intent_path.read_text("utf-8"))
+    assert intent["worker_execution_id"] == "c" * 32
+    assert intent["phase"] == "NAMESPACE_REJECTED"
+    assert intent["rejection_code"] == "UNRESOLVED_PREVIOUS_EXECUTION"
+    assert not (worker_root / "executions" / ("c" * 32)).exists()
+    assert json.loads((old_execution / "execution_state.json").read_text("utf-8"))["error"]["code"] == "ORPHAN_RECONCILIATION_REQUIRED"
+    assert supervisor.verified_prelaunch_rejection("c" * 32, "d" * 64) == error.value.code
+
+
+def test_prelaunch_intent_missing_mismatch_and_pending_evidence_are_not_trusted(tmp_path, monkeypatch):
+    _module, supervisor, _request, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    worker_id = "c" * 32
+    assert supervisor.verified_prelaunch_rejection(worker_id, "f" * 64) is None
+    intent_path = Path(supervisor.config.worker_root) / "launch-intents" / (worker_id + ".json")
+    intent_path.parent.mkdir(parents=True)
+    record = {"schema": "inspectra-worker-launch-intent-v1", "worker_execution_id": worker_id,
+              "request_fingerprint": "f" * 64, "job_request_fingerprint": "f" * 64,
+              "namespace_id": supervisor._namespace_id,
+              "phase": "NAMESPACE_CHECK_PENDING"}
+    intent_path.write_text(json.dumps(record), encoding="utf-8")
+    assert supervisor.verified_prelaunch_rejection(worker_id, "f" * 64) is None
+    with pytest.raises(WorkerError) as error:
+        supervisor.verified_prelaunch_rejection(worker_id, "e" * 64)
+    assert error.value.code == "LAUNCH_EVIDENCE_IDENTITY_MISMATCH"
+
+
+def test_prelaunch_rejection_refuses_conflicting_candidate_root(tmp_path, monkeypatch):
+    _module, supervisor, _request, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    worker_id = "c" * 32
+    root = Path(supervisor.config.worker_root)
+    intent_root = root / "launch-intents"
+    intent_root.mkdir(parents=True)
+    (intent_root / f"{worker_id}.json").write_text(json.dumps({
+        "schema": "inspectra-worker-launch-intent-v1", "worker_execution_id": worker_id,
+        "request_fingerprint": "a" * 64, "job_request_fingerprint": "f" * 64,
+        "namespace_id": supervisor._namespace_id, "phase": "NAMESPACE_REJECTED",
+        "rejection_code": "UNRESOLVED_PREVIOUS_EXECUTION",
+    }), encoding="utf-8")
+    (root / "candidates" / worker_id).mkdir(parents=True)
+
+    with pytest.raises(WorkerError) as error:
+        supervisor.verified_prelaunch_rejection(worker_id, "f" * 64)
+
+    assert error.value.code == "LAUNCH_EVIDENCE_CONFLICT"
+
+
+def _prelaunch_rejection_evidence(supervisor, worker_id="c" * 32):
+    root = Path(supervisor.config.worker_root)
+    intent_root = root / "launch-intents"
+    intent_root.mkdir(parents=True, exist_ok=True)
+    (intent_root / f"{worker_id}.json").write_text(json.dumps({
+        "schema": "inspectra-worker-launch-intent-v1", "worker_execution_id": worker_id,
+        "request_fingerprint": "a" * 64, "job_request_fingerprint": "f" * 64,
+        "namespace_id": supervisor._namespace_id, "phase": "NAMESPACE_REJECTED",
+        "rejection_code": "UNRESOLVED_PREVIOUS_EXECUTION",
+    }), encoding="utf-8")
+    (root / "candidates").mkdir(exist_ok=True)
+    return root / "candidates", root / "candidates" / worker_id
+
+
+def test_prelaunch_rejection_accepts_explicitly_absent_candidate_root(tmp_path, monkeypatch):
+    _module, supervisor, _request, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    _parent, candidate_root = _prelaunch_rejection_evidence(supervisor)
+
+    assert not candidate_root.exists()
+    assert supervisor.verified_prelaunch_rejection("c" * 32, "f" * 64) == "UNRESOLVED_PREVIOUS_EXECUTION"
+
+
+@pytest.mark.parametrize("failure", [PermissionError("denied"), OSError("I/O failure")], ids=["permission", "io-error"])
+def test_prelaunch_rejection_refuses_candidate_lstat_errors(tmp_path, monkeypatch, failure):
+    _module, supervisor, _request, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    _parent, candidate_root = _prelaunch_rejection_evidence(supervisor)
+    original_lstat = Path.lstat
+
+    def failing_lstat(path):
+        if path == candidate_root:
+            raise failure
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    with pytest.raises(WorkerError) as error:
+        supervisor.verified_prelaunch_rejection("c" * 32, "f" * 64)
+    assert error.value.code == "CANDIDATE_EVIDENCE_UNAVAILABLE"
+
+
+def test_prelaunch_rejection_refuses_inaccessible_candidate_parent(tmp_path, monkeypatch):
+    _module, supervisor, _request, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    candidate_parent, _candidate_root = _prelaunch_rejection_evidence(supervisor)
+    original_lstat = Path.lstat
+
+    def failing_lstat(path):
+        if path == candidate_parent:
+            raise PermissionError("synthetic inaccessible parent")
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    with pytest.raises(WorkerError) as error:
+        supervisor.verified_prelaunch_rejection("c" * 32, "f" * 64)
+    assert error.value.code == "CANDIDATE_EVIDENCE_UNAVAILABLE"
+
+
 def test_explicit_interruption_refuses_result_or_completed_candidate_receipt(tmp_path, monkeypatch):
     _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
     (execution / "result.json").write_text("{}", encoding="utf-8")

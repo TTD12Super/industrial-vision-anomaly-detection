@@ -66,7 +66,7 @@ class _Supervisor:
         return {"import_content_fingerprint": "1" * 64, "import_manifest_sha256": "2" * 64,
                 "dataset_spec_fingerprint": "3" * 64, "policy_identity": "4" * 64}
 
-    def launch(self, import_id, validation_id, training, *, worker_execution_id):
+    def launch(self, import_id, validation_id, training, *, worker_execution_id, job_request_fingerprint=None):
         self.launches.append((import_id, validation_id, worker_execution_id))
         receipt = _Receipt(worker_execution_id, "RUNNING")
         self.receipts[worker_execution_id] = receipt
@@ -296,6 +296,109 @@ def test_unresolved_refresh_uses_reconciliation_and_stays_fail_closed(tmp_path, 
     assert error.value.code == "PROCESS_OWNERSHIP_UNRESOLVED"
     assert manager.get(_context(), job.job_id).state == JobState.UNRESOLVED
     assert inspected == []
+
+
+def test_refresh_missing_execution_evidence_is_typed_and_keeps_dispatch_blocked(tmp_path, monkeypatch):
+    from mvtec_system.training_worker import WorkerError
+    manager, repo, supervisor = _manager(tmp_path)
+    job = manager.submit(_context(), _request())
+    active = manager.dispatch_next(_context())
+    attempt = active.attempts[0]
+    manager._mark_unresolved(job.job_id, attempt["attempt_id"], "UNRESOLVED_PREVIOUS_EXECUTION", "Synthetic missing execution.")
+    monkeypatch.setattr(supervisor, "reconcile", lambda _wid: (_ for _ in ()).throw(
+        WorkerError("EXECUTION_RECORD_MISSING", "Synthetic missing evidence.")))
+
+    with pytest.raises(JobError) as error:
+        manager.refresh(_context(), job.job_id)
+
+    assert error.value.code == "WORKER_EVIDENCE_UNAVAILABLE"
+    assert attempt["worker_execution_id"] in error.value.message
+    assert manager.get(_context(), job.job_id).state == JobState.UNRESOLVED
+    with pytest.raises(JobError):
+        manager.dispatch_next(_context())
+    assert len(repo.snapshot()["attempts"]) == 1
+
+
+def test_job_manager_terminalizes_only_verified_prelaunch_namespace_rejection(tmp_path, monkeypatch):
+    from mvtec_system.training_worker import WorkerError
+    manager, repo, supervisor = _manager(tmp_path)
+    manager.submit(_context(), _request())
+    supervisor.launch = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        WorkerError("UNRESOLVED_PREVIOUS_EXECUTION", "Prior execution blocks namespace."))
+    supervisor.inspect = lambda _wid: (_ for _ in ()).throw(WorkerError("EXECUTION_RECORD_MISSING", "missing"))
+    monkeypatch.setattr(supervisor, "verified_prelaunch_rejection", lambda _wid, _fp: "UNRESOLVED_PREVIOUS_EXECUTION", raising=False)
+
+    record = manager.dispatch_next(_context())
+
+    assert record.state == JobState.FAILED
+    assert record.error["code"] == "UNRESOLVED_PREVIOUS_EXECUTION"
+    snapshot = repo.snapshot()
+    assert snapshot["attempts"][0]["state"] == JobState.FAILED
+    assert len(snapshot["attempts"]) == 1
+
+
+def test_job_manager_keeps_missing_prelaunch_evidence_unresolved_and_blocks_retry(tmp_path, monkeypatch):
+    from mvtec_system.training_worker import WorkerError
+    manager, repo, supervisor = _manager(tmp_path)
+    manager.submit(_context(), _request())
+    supervisor.launch = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        WorkerError("UNRESOLVED_PREVIOUS_EXECUTION", "Prior execution blocks namespace."))
+    supervisor.inspect = lambda _wid: (_ for _ in ()).throw(WorkerError("EXECUTION_RECORD_MISSING", "missing"))
+    monkeypatch.setattr(supervisor, "verified_prelaunch_rejection", lambda _wid, _fp: None, raising=False)
+
+    record = manager.dispatch_next(_context())
+
+    assert record.state == JobState.UNRESOLVED
+    assert len(repo.snapshot()["attempts"]) == 1
+    with pytest.raises(JobError):
+        manager.dispatch_next(_context())
+    assert len(repo.snapshot()["attempts"]) == 1
+
+
+@pytest.mark.parametrize("candidate_conflict", [False, True])
+def test_job_manager_uses_real_supervisor_namespace_rejection_evidence(tmp_path, monkeypatch, candidate_conflict):
+    from mvtec_system.training_worker import WorkerError, WorkerSupervisor, WorkerSupervisorConfig
+    manager, repo, _stub = _manager(tmp_path)
+    worker_root = tmp_path / "workers"
+    managed = tmp_path / "managed"
+    cache = tmp_path / "cache"
+    worker_root.mkdir()
+    managed.mkdir()
+    cache.mkdir()
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=worker_root, managed_root=managed, torch_hub_cache=cache,
+        protected_roots=(), minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    monkeypatch.setattr(supervisor, "_validate_roots",
+                        lambda: (worker_root, managed, cache, Path(sys.executable), ()))
+    monkeypatch.setattr(supervisor, "_parent_gate", lambda *_args: {
+        "import_content_fingerprint": "1" * 64, "import_manifest_sha256": "2" * 64,
+        "dataset_spec_fingerprint": "3" * 64, "policy_identity": "4" * 64,
+    })
+    monkeypatch.setattr(supervisor, "_assert_namespace_reconciled",
+                        lambda _root: (_ for _ in ()).throw(WorkerError(
+                            "UNRESOLVED_PREVIOUS_EXECUTION", "Prior execution blocks namespace.")))
+    manager.supervisor = supervisor
+    manager.submit(_context(), _request())
+    original_inspect = supervisor.inspect
+
+    def inspect(worker_id):
+        if candidate_conflict:
+            (worker_root / "candidates" / worker_id).mkdir(parents=True, exist_ok=True)
+        return original_inspect(worker_id)
+
+    monkeypatch.setattr(supervisor, "inspect", inspect)
+    result = manager.dispatch_next(_context())
+
+    snapshot = repo.snapshot()
+    if candidate_conflict:
+        assert result.state == JobState.UNRESOLVED
+        assert snapshot["attempts"][0]["state"] == JobState.UNRESOLVED
+    else:
+        assert result.state == JobState.FAILED
+        assert result.error["code"] == "UNRESOLVED_PREVIOUS_EXECUTION"
+        assert snapshot["attempts"][0]["state"] == JobState.FAILED
+    assert len(snapshot["attempts"]) == 1
 
 
 def test_delayed_worker_receipt_cannot_regress_terminal_job_state(tmp_path):

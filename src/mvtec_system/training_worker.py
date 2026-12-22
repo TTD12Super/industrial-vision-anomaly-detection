@@ -1020,7 +1020,7 @@ class WorkerSupervisor:
         if unresolved:
             raise WorkerError("UNRESOLVED_PREVIOUS_EXECUTION", "An earlier worker execution is unresolved; no new worker was launched.")
 
-    def launch(self, import_id: str, validation_id: str, training_config: TrainingConfig | None = None, *, worker_execution_id: str | None = None) -> "TrainingWorkerHandle":
+    def launch(self, import_id: str, validation_id: str, training_config: TrainingConfig | None = None, *, worker_execution_id: str | None = None, job_request_fingerprint: str | None = None) -> "TrainingWorkerHandle":
         training = training_config or TrainingConfig(batch_size=2)
         worker_root, managed, cache, python, protected = self._validate_roots()
         worker_root.mkdir(parents=True, exist_ok=True)
@@ -1054,7 +1054,24 @@ class WorkerSupervisor:
             mutex.close()
             raise WorkerError("WORKER_BUSY", "Another worker owns this trusted worker namespace.")
         try:
-            self._assert_namespace_reconciled(worker_root)
+            intent_root = worker_root / "launch-intents"
+            intent_root.mkdir(parents=True, exist_ok=True)
+            if (intent_root.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(intent_root))
+                    or not intent_root.resolve(strict=True).is_relative_to(worker_root)):
+                raise WorkerError("UNSAFE_WORKER_STORAGE", "Launch evidence storage is redirected.")
+            intent_path = intent_root / f"{worker_id}.json"
+            intent = {"schema": "inspectra-worker-launch-intent-v1", "worker_execution_id": worker_id,
+                      "request_fingerprint": fingerprint, "namespace_id": self._namespace_id,
+                      "job_request_fingerprint": job_request_fingerprint,
+                      "phase": "NAMESPACE_CHECK_PENDING", "created_at_utc": _utc()}
+            _write_json_exclusive(intent_path, intent)
+            try:
+                self._assert_namespace_reconciled(worker_root)
+            except WorkerError as exc:
+                intent.update({"phase": "NAMESPACE_REJECTED", "rejection_code": exc.code,
+                               "updated_at_utc": _utc()})
+                _atomic_json(intent_path, intent)
+                raise
         except Exception:
             mutex.close()
             raise
@@ -1083,11 +1100,12 @@ class WorkerSupervisor:
                 "cpu_threads": self.config.cpu_threads,
             }
             _write_json_exclusive(bootstrap_path, bootstrap)
-            state = {"schema_version": STATE_SCHEMA, "worker_execution_id": worker_id, "request_fingerprint": fingerprint, "namespace_id": self._namespace_id, "state": "STARTING", "started_at_utc": _utc(), "updated_at_utc": _utc(), "supervisor_identity": _current_process_identity(), "process_identity": None, "latest_stage": None, "child_exit_code": None, "candidate": None, "error": None, "resource_summary": {"samples": 0, "max_working_set_bytes_observed": None, "monitoring_enforced_memory_ceiling": self.config.maximum_observed_working_set_bytes is not None, "os_memory_limit_enforced": self.config.os_process_memory_limit_bytes is not None}}
+            state = {"schema_version": STATE_SCHEMA, "worker_execution_id": worker_id, "request_fingerprint": fingerprint, "namespace_id": self._namespace_id, "state": "STARTING", "launch_phase": "PREPARED", "started_at_utc": _utc(), "updated_at_utc": _utc(), "supervisor_identity": _current_process_identity(), "process_identity": None, "latest_stage": None, "child_exit_code": None, "candidate": None, "error": None, "resource_summary": {"samples": 0, "max_working_set_bytes_observed": None, "monitoring_enforced_memory_ceiling": self.config.maximum_observed_working_set_bytes is not None, "os_memory_limit_enforced": self.config.os_process_memory_limit_bytes is not None}}
             _atomic_json(state_path, state)
             if os.name == "nt":
                 job = _WindowsJob(self.config.os_process_memory_limit_bytes)
             argv = [str(python), "-m", "mvtec_system.training_worker", "--request", str(request_path), "--bootstrap", str(bootstrap_path), "--start", str(start_path)]
+            state["launch_phase"] = "SPAWN_REQUESTED"; state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
             process = self._spawn(
                 argv, repo=Path(__file__).resolve().parents[2],
                 env=_controlled_environment(Path(__file__).resolve().parents[2]),
@@ -1095,6 +1113,7 @@ class WorkerSupervisor:
                 maximum_diagnostic_bytes=self.config.maximum_diagnostic_bytes,
             )
             identity = _process_identity(process) | {"worker_execution_id": worker_id}
+            state["launch_phase"] = "SPAWNED"
             if os.name == "nt":
                 assert isinstance(job, _WindowsJob)
                 job.assign(process._handle)
@@ -1147,11 +1166,16 @@ class WorkerSupervisor:
             diagnostic_status = None if process is None else self._join_worker_diagnostics(process)
             if state is not None and state_path.exists():
                 try:
-                    state["state"] = "FAILED"
+                    state["state"] = ("UNRESOLVED" if process is None and state.get("launch_phase") == "SPAWN_REQUESTED" else "FAILED")
                     state["child_exit_code"] = None if process is None else process.poll()
                     if diagnostic_status is not None:
                         state["diagnostic_status"] = diagnostic_status
-                    state["error"] = {"code": getattr(exc, "code", "WORKER_LAUNCH_FAILED"), "message": getattr(exc, "message", "Worker process could not be safely launched.")[:512]}
+                    error_code = ("LAUNCH_OUTCOME_UNRESOLVED" if state["state"] == "UNRESOLVED"
+                                  else getattr(exc, "code", "WORKER_LAUNCH_FAILED"))
+                    error_message = ("Subprocess creation crossed the durable launch boundary; process outcome requires reconciliation."
+                                     if state["state"] == "UNRESOLVED"
+                                     else getattr(exc, "message", "Worker process could not be safely launched.")[:512])
+                    state["error"] = {"code": error_code, "message": error_message}
                     state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
                 except OSError: pass
             mutex.close()
@@ -1207,6 +1231,66 @@ class WorkerSupervisor:
             raise WorkerError("EXECUTION_IDENTITY_MISMATCH", "Stored worker state does not belong to this namespace.")
         return self._receipt_from_state(directory, state)
 
+    def verified_prelaunch_rejection(self, worker_execution_id: str, job_request_fingerprint: str) -> str | None:
+        """Return a namespace rejection code only from locked, identity-bound evidence."""
+        _safe_id(worker_execution_id, "worker execution ID")
+        root = Path(self.config.worker_root).expanduser().resolve(strict=True)
+        mutex = _NamespaceLock.create(_mutex_name(root))
+        try:
+            if not mutex.acquire(0):
+                raise WorkerError("WORKER_BUSY", "Another supervisor or worker still owns this namespace.")
+            intent_root = root / "launch-intents"
+            if intent_root.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(intent_root)):
+                raise WorkerError("UNSAFE_WORKER_STORAGE", "Launch evidence storage is redirected.")
+            if not intent_root.exists():
+                return None
+            if not intent_root.resolve(strict=True).is_relative_to(root):
+                raise WorkerError("UNSAFE_WORKER_STORAGE", "Launch evidence storage escapes worker storage.")
+            path = intent_root / f"{worker_execution_id}.json"
+            if path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path)):
+                raise WorkerError("UNSAFE_WORKER_STORAGE", "Launch evidence is redirected.")
+            if not path.is_file():
+                return None
+            record = _read_json(path)
+            if (record.get("schema") != "inspectra-worker-launch-intent-v1"
+                    or record.get("worker_execution_id") != worker_execution_id
+                    or record.get("job_request_fingerprint") != job_request_fingerprint
+                    or record.get("namespace_id") != self._namespace_id):
+                raise WorkerError("LAUNCH_EVIDENCE_IDENTITY_MISMATCH", "Launch evidence does not match the immutable attempt identity.")
+            if record.get("phase") != "NAMESPACE_REJECTED":
+                return None
+            executions = root / "executions" / worker_execution_id
+            if executions.exists():
+                raise WorkerError("LAUNCH_EVIDENCE_CONFLICT", "Rejected launch also has execution evidence.")
+            candidate_parent = root / "candidates"
+            candidate_root = candidate_parent / worker_execution_id
+            try:
+                if (candidate_parent.is_symlink() or candidate_root.is_symlink()
+                        or (hasattr(os.path, "isjunction") and
+                            (os.path.isjunction(candidate_parent) or os.path.isjunction(candidate_root)))):
+                    raise WorkerError("UNSAFE_CANDIDATE_REFERENCE", "Candidate storage is redirected.")
+                parent_metadata = candidate_parent.lstat()
+                if not stat.S_ISDIR(parent_metadata.st_mode):
+                    raise WorkerError("UNSAFE_CANDIDATE_REFERENCE", "Candidate parent is not a directory.")
+                if not candidate_parent.resolve(strict=True).is_relative_to(root):
+                    raise WorkerError("UNSAFE_CANDIDATE_REFERENCE", "Candidate parent escapes worker storage.")
+            except WorkerError:
+                raise
+            except OSError as exc:
+                raise WorkerError("CANDIDATE_EVIDENCE_UNAVAILABLE", "Candidate parent could not be safely inspected.") from exc
+            try:
+                candidate_root.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise WorkerError("CANDIDATE_EVIDENCE_UNAVAILABLE", "Candidate evidence could not be safely inspected.") from exc
+            else:
+                raise WorkerError("LAUNCH_EVIDENCE_CONFLICT", "Rejected launch has unavailable or conflicting candidate evidence.")
+            code = record.get("rejection_code")
+            return code if isinstance(code, str) and 0 < len(code) <= 96 else None
+        finally:
+            mutex.close()
+
     def reconcile(self, worker_execution_id: str) -> WorkerExecutionReceipt:
         """Safely reconcile one stopped execution while holding its namespace lock.
 
@@ -1240,6 +1324,20 @@ class WorkerSupervisor:
             supervisor_alive = _identity_is_alive(state.get("supervisor_identity"))
             if child_alive is True or supervisor_alive is True:
                 raise WorkerError("WORKER_BUSY", "A recorded worker or supervisor process is still alive.")
+            if (state.get("launch_phase") == "PREPARED"
+                    and state.get("process_identity") is None
+                    and child_alive is None
+                    and supervisor_alive is False):
+                result_path = directory / "result.json"
+                candidate_root = worker_root / "candidates" / worker_execution_id
+                if result_path.exists() or candidate_root.exists():
+                    raise WorkerError("LAUNCH_EVIDENCE_CONFLICT", "Pre-launch evidence conflicts with result or candidate output.")
+                state.update({"state": "FAILED", "candidate": None,
+                              "error": {"code": "PROVEN_PRELAUNCH_REJECTION", "message": "Durable launch phase proves subprocess creation was not entered."},
+                              "recovery_basis": "immutable_execution_identity_and_pre_spawn_phase",
+                              "updated_at_utc": _utc()})
+                _atomic_json(state_path, state)
+                return self._receipt_from_state(directory, state)
             if child_alive is None or supervisor_alive is None:
                 if state.get("state") != "UNRESOLVED":
                     state.update({"state": "UNRESOLVED", "error": {"code": "PROCESS_OWNERSHIP_UNRESOLVED", "message": "Worker or supervisor process identity could not be conclusively checked."}, "updated_at_utc": _utc()})
@@ -1341,8 +1439,19 @@ class WorkerSupervisor:
                 and isinstance(state.get("error"), dict)
                 and state["error"].get("code") == "FORCED_TERMINATION_UNRESOLVED"
             )
-            if old_state != "UNRESOLVED" or not state.get("error") or forced_stop_unresolved:
-                state.update({"state": "UNRESOLVED", "candidate": None, "error": {"code": "CANDIDATE_OR_RESULT_UNRESOLVED", "message": "Stopped execution lacks consistent result and candidate evidence; artifacts were retained."}, "updated_at_utc": _utc()})
+            orphan_unresolved = (
+                old_state == "UNRESOLVED"
+                and isinstance(state.get("error"), dict)
+                and state["error"].get("code") == "ORPHAN_RECONCILIATION_REQUIRED"
+            )
+            if old_state != "UNRESOLVED" or not state.get("error") or forced_stop_unresolved or orphan_unresolved:
+                historical_error = state.get("historical_error")
+                if orphan_unresolved and historical_error is None:
+                    historical_error = state.get("error")
+                state.update({"state": "UNRESOLVED", "candidate": None,
+                              "historical_error": historical_error,
+                              "error": {"code": "CANDIDATE_OR_RESULT_UNRESOLVED", "message": "Stopped execution lacks consistent result and candidate evidence; artifacts were retained."},
+                              "updated_at_utc": _utc()})
                 _atomic_json(state_path, state)
             return self._receipt_from_state(directory, state)
         finally:

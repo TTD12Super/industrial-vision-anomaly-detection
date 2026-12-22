@@ -39,6 +39,7 @@ tests=(
   tests/unit/training/test_training_jobs.py::test_recover_keeps_inaccessible_execution_storage_unresolved
   tests/unit/training/test_training_jobs.py::test_untrusted_synthetic_quiescence_evidence_does_not_unblock_unresolved_job
   tests/unit/training/test_maintenance_quiescence.py
+  tests/unit/training/test_namespace_handoff.py
   tests/unit/training/test_training_worker.py::test_orphaned_execution_can_be_explicitly_interrupted_without_losing_failure_evidence
   tests/unit/training/test_training_worker.py::test_orphaned_execution_with_live_owner_remains_unresolved
   tests/unit/training/test_training_worker.py::test_prepared_launch_phase_proves_subprocess_was_not_created

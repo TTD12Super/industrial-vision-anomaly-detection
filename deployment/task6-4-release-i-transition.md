@@ -88,3 +88,22 @@ use an independently qualified compatible pair or retain the maintenance
 gate and recover forward through a reviewed transaction. No privileged
 container stop, unpinned host helper, or manual state change is part of this
 procedure.
+
+## Isolated namespace authority qualification
+
+`IsolatedNamespaceHandoff` accepts only a database marked with the isolated
+recovery schema. It has no production fence provider or CLI. Synthetic tests
+prepare that schema in temporary storage. The handoff commits the authority
+row and incompatible schema marker together, without updating jobs or
+attempts. It pins the verified fence epoch, storage and recovery checkpoint
+identities, and the source and destination worker directories. Execution
+qualification requires the same verified fence and an exclusive lease, and
+only accepts the destination namespace and directory.
+
+Current job-manager versions refuse the migrated schema. That guard covers
+clients opening the job database. Standalone legacy workers, existing open
+clients, and registry or activation paths still require an external source
+fence and an authority-aware integration before any real cutover. A fresh
+worker directory alone does not provide that fence. The isolated authority
+lease is a testable admission boundary, not a production training entrypoint.
+Restoration must preserve both the ledger and its exclusive writer fence.

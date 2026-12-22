@@ -319,6 +319,42 @@ def test_refresh_missing_execution_evidence_is_typed_and_keeps_dispatch_blocked(
     assert len(repo.snapshot()["attempts"]) == 1
 
 
+def test_job_manager_terminalizes_only_verified_prelaunch_namespace_rejection(tmp_path, monkeypatch):
+    from mvtec_system.training_worker import WorkerError
+    manager, repo, supervisor = _manager(tmp_path)
+    manager.submit(_context(), _request())
+    supervisor.launch = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        WorkerError("UNRESOLVED_PREVIOUS_EXECUTION", "Prior execution blocks namespace."))
+    supervisor.inspect = lambda _wid: (_ for _ in ()).throw(WorkerError("EXECUTION_RECORD_MISSING", "missing"))
+    monkeypatch.setattr(supervisor, "verified_prelaunch_rejection", lambda _wid, _fp: "UNRESOLVED_PREVIOUS_EXECUTION", raising=False)
+
+    record = manager.dispatch_next(_context())
+
+    assert record.state == JobState.FAILED
+    assert record.error["code"] == "UNRESOLVED_PREVIOUS_EXECUTION"
+    snapshot = repo.snapshot()
+    assert snapshot["attempts"][0]["state"] == JobState.FAILED
+    assert len(snapshot["attempts"]) == 1
+
+
+def test_job_manager_keeps_missing_prelaunch_evidence_unresolved_and_blocks_retry(tmp_path, monkeypatch):
+    from mvtec_system.training_worker import WorkerError
+    manager, repo, supervisor = _manager(tmp_path)
+    manager.submit(_context(), _request())
+    supervisor.launch = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        WorkerError("UNRESOLVED_PREVIOUS_EXECUTION", "Prior execution blocks namespace."))
+    supervisor.inspect = lambda _wid: (_ for _ in ()).throw(WorkerError("EXECUTION_RECORD_MISSING", "missing"))
+    monkeypatch.setattr(supervisor, "verified_prelaunch_rejection", lambda _wid, _fp: None, raising=False)
+
+    record = manager.dispatch_next(_context())
+
+    assert record.state == JobState.UNRESOLVED
+    assert len(repo.snapshot()["attempts"]) == 1
+    with pytest.raises(JobError):
+        manager.dispatch_next(_context())
+    assert len(repo.snapshot()["attempts"]) == 1
+
+
 def test_delayed_worker_receipt_cannot_regress_terminal_job_state(tmp_path):
     manager, repo, supervisor = _manager(tmp_path)
     job = manager.submit(_context(), _request())

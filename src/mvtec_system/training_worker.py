@@ -1054,7 +1054,23 @@ class WorkerSupervisor:
             mutex.close()
             raise WorkerError("WORKER_BUSY", "Another worker owns this trusted worker namespace.")
         try:
-            self._assert_namespace_reconciled(worker_root)
+            intent_root = worker_root / "launch-intents"
+            intent_root.mkdir(parents=True, exist_ok=True)
+            if (intent_root.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(intent_root))
+                    or not intent_root.resolve(strict=True).is_relative_to(worker_root)):
+                raise WorkerError("UNSAFE_WORKER_STORAGE", "Launch evidence storage is redirected.")
+            intent_path = intent_root / f"{worker_id}.json"
+            intent = {"schema": "inspectra-worker-launch-intent-v1", "worker_execution_id": worker_id,
+                      "request_fingerprint": fingerprint, "namespace_id": self._namespace_id,
+                      "phase": "NAMESPACE_CHECK_PENDING", "created_at_utc": _utc()}
+            _write_json_exclusive(intent_path, intent)
+            try:
+                self._assert_namespace_reconciled(worker_root)
+            except WorkerError as exc:
+                intent.update({"phase": "NAMESPACE_REJECTED", "rejection_code": exc.code,
+                               "updated_at_utc": _utc()})
+                _atomic_json(intent_path, intent)
+                raise
         except Exception:
             mutex.close()
             raise
@@ -1213,6 +1229,42 @@ class WorkerSupervisor:
         if state.get("worker_execution_id") != worker_execution_id or state.get("namespace_id") != self._namespace_id:
             raise WorkerError("EXECUTION_IDENTITY_MISMATCH", "Stored worker state does not belong to this namespace.")
         return self._receipt_from_state(directory, state)
+
+    def verified_prelaunch_rejection(self, worker_execution_id: str, request_fingerprint: str) -> str | None:
+        """Return a namespace rejection code only from locked, identity-bound evidence."""
+        _safe_id(worker_execution_id, "worker execution ID")
+        root = Path(self.config.worker_root).expanduser().resolve(strict=True)
+        mutex = _NamespaceLock.create(_mutex_name(root))
+        try:
+            if not mutex.acquire(0):
+                raise WorkerError("WORKER_BUSY", "Another supervisor or worker still owns this namespace.")
+            intent_root = root / "launch-intents"
+            if intent_root.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(intent_root)):
+                raise WorkerError("UNSAFE_WORKER_STORAGE", "Launch evidence storage is redirected.")
+            if not intent_root.exists():
+                return None
+            if not intent_root.resolve(strict=True).is_relative_to(root):
+                raise WorkerError("UNSAFE_WORKER_STORAGE", "Launch evidence storage escapes worker storage.")
+            path = intent_root / f"{worker_execution_id}.json"
+            if path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path)):
+                raise WorkerError("UNSAFE_WORKER_STORAGE", "Launch evidence is redirected.")
+            if not path.is_file():
+                return None
+            record = _read_json(path)
+            if (record.get("schema") != "inspectra-worker-launch-intent-v1"
+                    or record.get("worker_execution_id") != worker_execution_id
+                    or record.get("request_fingerprint") != request_fingerprint
+                    or record.get("namespace_id") != self._namespace_id):
+                raise WorkerError("LAUNCH_EVIDENCE_IDENTITY_MISMATCH", "Launch evidence does not match the immutable attempt identity.")
+            if record.get("phase") != "NAMESPACE_REJECTED":
+                return None
+            executions = root / "executions" / worker_execution_id
+            if executions.exists():
+                raise WorkerError("LAUNCH_EVIDENCE_CONFLICT", "Rejected launch also has execution evidence.")
+            code = record.get("rejection_code")
+            return code if isinstance(code, str) and 0 < len(code) <= 96 else None
+        finally:
+            mutex.close()
 
     def reconcile(self, worker_execution_id: str) -> WorkerExecutionReceipt:
         """Safely reconcile one stopped execution while holding its namespace lock.

@@ -754,6 +754,49 @@ def test_prepared_launch_with_conflicting_candidate_evidence_is_not_rejected_as_
     assert error.value.code == "LAUNCH_EVIDENCE_CONFLICT"
 
 
+def test_launch_namespace_rejection_persists_identity_bound_prelaunch_evidence(tmp_path, monkeypatch):
+    module, supervisor, old_request, old_execution = _recovery_fixture(tmp_path, monkeypatch, state_name="RUNNING")
+    managed = tmp_path / "managed"
+    cache = tmp_path / "cache"
+    managed.mkdir()
+    cache.mkdir()
+    worker_root = Path(supervisor.config.worker_root)
+    monkeypatch.setattr(supervisor, "_validate_roots", lambda: (worker_root, managed, cache, Path(sys.executable), ()))
+    monkeypatch.setattr(supervisor, "_parent_gate", lambda *_args: {
+        "import_content_fingerprint": "1" * 64, "import_manifest_sha256": "2" * 64,
+        "dataset_spec_fingerprint": "3" * 64, "policy_identity": "4" * 64,
+    })
+
+    with pytest.raises(WorkerError) as error:
+        supervisor.launch("a" * 32, "b" * 32, worker_execution_id="c" * 32)
+
+    assert error.value.code == "UNRESOLVED_PREVIOUS_EXECUTION"
+    intent_path = worker_root / "launch-intents" / ("c" * 32 + ".json")
+    intent = json.loads(intent_path.read_text("utf-8"))
+    assert intent["worker_execution_id"] == "c" * 32
+    assert intent["phase"] == "NAMESPACE_REJECTED"
+    assert intent["rejection_code"] == "UNRESOLVED_PREVIOUS_EXECUTION"
+    assert not (worker_root / "executions" / ("c" * 32)).exists()
+    assert json.loads((old_execution / "execution_state.json").read_text("utf-8"))["error"]["code"] == "ORPHAN_RECONCILIATION_REQUIRED"
+    assert supervisor.verified_prelaunch_rejection("c" * 32, intent["request_fingerprint"]) == error.value.code
+
+
+def test_prelaunch_intent_missing_mismatch_and_pending_evidence_are_not_trusted(tmp_path, monkeypatch):
+    _module, supervisor, _request, _execution = _recovery_fixture(tmp_path, monkeypatch)
+    worker_id = "c" * 32
+    assert supervisor.verified_prelaunch_rejection(worker_id, "f" * 64) is None
+    intent_path = Path(supervisor.config.worker_root) / "launch-intents" / (worker_id + ".json")
+    intent_path.parent.mkdir(parents=True)
+    record = {"schema": "inspectra-worker-launch-intent-v1", "worker_execution_id": worker_id,
+              "request_fingerprint": "f" * 64, "namespace_id": supervisor._namespace_id,
+              "phase": "NAMESPACE_CHECK_PENDING"}
+    intent_path.write_text(json.dumps(record), encoding="utf-8")
+    assert supervisor.verified_prelaunch_rejection(worker_id, "f" * 64) is None
+    with pytest.raises(WorkerError) as error:
+        supervisor.verified_prelaunch_rejection(worker_id, "e" * 64)
+    assert error.value.code == "LAUNCH_EVIDENCE_IDENTITY_MISMATCH"
+
+
 def test_explicit_interruption_refuses_result_or_completed_candidate_receipt(tmp_path, monkeypatch):
     _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
     (execution / "result.json").write_text("{}", encoding="utf-8")

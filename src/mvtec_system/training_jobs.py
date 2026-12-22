@@ -455,6 +455,19 @@ class TrainingJobManager:
             self._finish_attempt_binding(attempt_id, job_id, receipt)
             return
         code = getattr(exc, "code", "LAUNCH_OUTCOME_UNRESOLVED")
+        if code == "UNRESOLVED_PREVIOUS_EXECUTION":
+            with self.repository.transaction_scope() as db:
+                attempt = db.execute("SELECT request_fingerprint FROM attempts WHERE attempt_id=? AND job_id=?",
+                                     (attempt_id, job_id)).fetchone()
+            if attempt is not None:
+                try:
+                    rejection = self.supervisor.verified_prelaunch_rejection(worker_id, attempt["request_fingerprint"])
+                except WorkerError:
+                    rejection = None
+                if rejection == code:
+                    self._mark_terminal_without_worker(job_id, attempt_id, JobState.FAILED.value,
+                                                       rejection, "Namespace reconciliation rejected launch before subprocess creation.")
+                    return
         # A durable launch intent without a verifiable worker record is not
         # retried automatically; it blocks namespace reuse until reconciliation.
         now = _utc()

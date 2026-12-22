@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from deployment import inspectra_deploy, release_j_recovery, release_state
+import recovery_approval
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,26 +21,71 @@ def refs(character: str) -> dict[str, str]:
 
 
 class ForwardFenceTests(unittest.TestCase):
-    def test_source_evidence_requires_independent_review_of_each_scoped_fence(self):
-        scope = dict(zip(release_j_recovery.SCOPE_KEYS, ("i-a", "vol-a", "i-b", "vol-b")))
-        ticket = scope.copy()
+    def approval(self, *, reviewed_at=110, boot="boot"):
+        scope = dict(zip(recovery_approval.SCOPE_FIELDS, ("i-a", "vol-a", "i-b", "vol-b", "legacy", "new", "e" * 64)))
+        identity = scope | {"review_id": "a" * 64, "boot_id": boot}
+        approval = identity | {"checkpoint_sha256": "f" * 64, "reviewed_at": reviewed_at,
+                               "valid_until": reviewed_at + 100, "reports": {}}
         reports = {}
-        for name, (key, assertions) in release_j_recovery.SOURCE_EVIDENCE.items():
-            reports[f"{name}.json"] = json.dumps(scope | dict.fromkeys(assertions, True)).encode()
-            ticket[key] = release_j_recovery.digest(reports[f"{name}.json"])
+        for name, assertions in recovery_approval.SOURCE_EVIDENCE.items():
+            reports[f"{name}.json"] = json.dumps(identity | {"observed_at": reviewed_at - 10}
+                                                  | dict.fromkeys(assertions, True)).encode()
+            approval["reports"][name] = {"sha256": recovery_approval.digest(reports[f"{name}.json"]),
+                                         "observed_at": reviewed_at - 10}
+        return approval, reports
 
+    def test_source_evidence_requires_independent_review_of_each_scoped_fence(self):
+        approval, reports = self.approval()
         with patch.object(release_j_recovery, "protected_bytes", side_effect=lambda p, _: reports[p.name]):
-            release_j_recovery.verify_source_evidence(ticket)
-            report = reports["restart-fence.json"]
-            restart = json.loads(report)
-            for change in ({"source_start_denied": False}, {"destination_volume": "vol-c"}):
+            release_j_recovery.verify_source_evidence(approval)
+            restart = json.loads(reports["restart-fence.json"])
+            rebound = json.loads(json.dumps(approval))
+            for change in ({"source_start_denied": False}, {"destination_volume": "vol-c"},
+                           {"epoch": "0" * 64}, {"observed_at": 1}, {"review_id": "0" * 64}):
                 with self.subTest(change=change):
                     reports["restart-fence.json"] = json.dumps(restart | change).encode()
                     with self.assertRaisesRegex(ValueError, "evidence changed"):
-                        release_j_recovery.verify_source_evidence(ticket)
-                    rebound = ticket | {"restart_fence_sha256": release_j_recovery.digest(reports["restart-fence.json"])}
+                        release_j_recovery.verify_source_evidence(approval)
+                    rebound["reports"]["restart-fence"]["sha256"] = recovery_approval.digest(reports["restart-fence.json"])
                     with self.assertRaisesRegex(ValueError, "unfenced recovery"):
                         release_j_recovery.verify_source_evidence(rebound)
+
+    def test_renewal_expiry_is_bound_to_current_observations_and_boot(self):
+        approval, _ = self.approval()
+        recovery_approval.validate_approval(approval, approval, now=180, boot_id="boot")
+        for value, now, boot in ((approval, 210, "boot"), (approval, 180, "other-boot"),
+                                 (approval | {"reviewed_at": 8000, "valid_until": 8100}, 8000, "boot")):
+            with self.subTest(now=now, boot=boot), self.assertRaisesRegex(ValueError, "stale"):
+                recovery_approval.validate_approval(value, approval, now=now, boot_id=boot)
+
+    def test_runtime_rejects_replayed_ticket_and_withdrawn_approval(self):
+        approval, _ = self.approval()
+        def documents(review):
+            ticket = review | {"approval_sha256": recovery_approval.approval_digest(review),
+                               "issued_at": review["reviewed_at"], "expires_at": review["valid_until"]}
+            return {"approval": review, "ticket": ticket}
+        old = documents(approval)
+        renewed, _ = self.approval(reviewed_at=160)
+        renewed["review_id"] = "b" * 64
+        recovery_approval.validate_renewal(approval, renewed)
+        with self.assertRaisesRegex(ValueError, "replays"):
+            recovery_approval.validate_renewal(renewed, approval)
+        current = documents(renewed)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(recovery_approval, "protected_dir"), \
+                patch.object(recovery_approval, "protected_bytes", side_effect=lambda *_: json.dumps(current).encode()):
+            path = Path(tmp)
+            recovery_approval.verify_approval(path, now=180, boot_id="boot")
+            new_ticket = current["ticket"]
+            with patch.object(recovery_approval, "protected_bytes", side_effect=PermissionError("approval unreadable")):
+                with self.assertRaises(PermissionError):
+                    recovery_approval.verify_approval(path, now=180, boot_id="boot")
+            current["ticket"] = old["ticket"]
+            with self.assertRaisesRegex(ValueError, "match current approval"):
+                recovery_approval.verify_approval(path, now=180, boot_id="boot")
+            current["ticket"] = new_ticket
+            (path / "revoked").touch()
+            with self.assertRaisesRegex(ValueError, "revoked"):
+                recovery_approval.verify_approval(path, now=180, boot_id="boot")
 
 
 class ReleaseTransactionTests(unittest.TestCase):
@@ -71,6 +117,8 @@ class ReleaseTransactionTests(unittest.TestCase):
 
     def test_forward_recovery_replays_only_the_reviewed_epoch_and_never_keeps_legacy_as_rollback(self):
         begin = ["begin-forward", str(self.root), *self.old.values(), *self.new.values(), "a" * 64]
+        commit = ["commit-forward", *begin[1:]]
+        receipt = self.root / "forward-commit.json"
         release_state.main(begin)
         release_state.main(begin)
         with self.assertRaises(ValueError):
@@ -81,13 +129,31 @@ class ReleaseTransactionTests(unittest.TestCase):
             release_state.main(["finish", str(self.root)])
         with patch.object(release_state, "sync_dir", side_effect=OSError("synthetic interruption after checkpoint replace")):
             with self.assertRaises(OSError):
-                release_state.main(["write-forward", str(self.root)])
+                release_state.main(commit)
         self.assertTrue(self.journal.exists())
+        self.assertFalse(receipt.exists())
         release_state.main(begin)
-        release_state.main(["write-forward", str(self.root)])
+        real_sync = release_state.sync_dir
+        def fail_receipt_sync(root):
+            if receipt.exists():
+                raise OSError("synthetic interruption after receipt replace")
+            real_sync(root)
+        with patch.object(release_state, "sync_dir", side_effect=fail_receipt_sync):
+            with self.assertRaises(OSError):
+                release_state.main(commit)
+        self.assertTrue(self.journal.exists())
+        self.assertTrue(receipt.exists())
+        def fail_after_unlink(root):
+            if not self.journal.exists():
+                raise OSError("synthetic interruption after journal removal")
+            real_sync(root)
+        with patch.object(release_state, "sync_dir", side_effect=fail_after_unlink):
+            with self.assertRaises(OSError):
+                release_state.main(commit)
         self.assertEqual(json.loads(self.checkpoint.read_text()), {"current": self.new, "previous": None})
-        release_state.main(["finish", str(self.root)])
         self.assertFalse(self.journal.exists())
+        release_state.main(commit)
+        self.assertEqual(json.loads(receipt.read_text())["candidate"], self.new)
 
     def test_checkpoint_fsync_failure_keeps_journal_even_after_replace(self):
         self.begin()

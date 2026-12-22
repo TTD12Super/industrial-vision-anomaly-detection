@@ -198,7 +198,6 @@ def _check_production_payload(database: Path, root: Path, payload: dict) -> dict
 def _durable_custody(ticket: dict) -> dict:
     facts = {key: ticket[key] for key in (
         "source_instance", "destination_instance", "source_volume", "destination_volume",
-        "drain_evidence_sha256", "restart_fence_sha256", "custody_evidence_sha256",
     )}
     return facts | {"database_inode": ticket["database_identity"][1], "worker_inode": ticket["worker_identity"][1]}
 

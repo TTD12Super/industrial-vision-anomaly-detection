@@ -28,7 +28,7 @@ def main() -> None:
             fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
             state = gate._read_state()
             now = datetime.now(timezone.utc)
-            request_id = "release-j-" + ticket["epoch"][:32]
+            request_id = "release-j-" + ticket["epoch"]
             if state.get("status") == "OPEN" or (
                 state.get("purpose") == "scheduled_shutdown"
                 and datetime.fromisoformat(str(state["expires_at_utc"])) <= now

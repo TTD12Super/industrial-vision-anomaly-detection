@@ -275,7 +275,7 @@ def compose_training_management(settings: Any) -> tuple[TrainingManagementServic
     from mvtec_system.data.managed_validation import DatasetValidationConfig
     from mvtec_system.training_jobs import TrainingJobManager, TrainingJobPolicy, TrainingJobRepository
     from mvtec_system.namespace_handoff import production_execution
-    from mvtec_system.production_recovery import TICKET_NAME
+    from mvtec_system.production_recovery import AUTHORITY_DIR
     from mvtec_system.training_progress import TrainingProgressService
     from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig
     from mvtec_system.model_registry import ModelRegistry
@@ -286,7 +286,7 @@ def compose_training_management(settings: Any) -> tuple[TrainingManagementServic
     upload_root = root / "upload-staging"
     registry_root = root / "workers"
     recovered = (getattr(settings, "deployment_mode", "local") == "protected_cloud"
-                 and os.path.lexists(root.parent / TICKET_NAME))
+                 and os.path.lexists(AUTHORITY_DIR))
     worker_root = registry_root / settings.training_namespace if recovered else registry_root
     if recovered:
         # Resolve the authority before creating any destination directories.

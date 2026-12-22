@@ -102,76 +102,83 @@ separate test origin, and the protected readiness configuration. Validate
 the unit dependency tree for that host. Keep the production SSM registration
 outside this rehearsal.
 
+## Issue or renew recovery authority
+
 The independent approver supplies root-owned mode 0600 `scope.json` in the
-evidence directory. Its exact keys are the four evidence scope keys above
-and `source` (legacy training namespace), `destination` (a distinct reviewed
-namespace), and `epoch` (a generated 64-character lowercase hex identifier).
-Configure that destination in the protected Compose environment. Before
-minting or renewing the ticket, recheck the independent source fence and
-current Nitro instance and EBS custody. Mount the recovery volume at
-`/mnt/inspectra` and check the expected filesystem UUID and NVMe volume ID.
-The following issuer touches the ticket only. It does not edit SQLite.
+evidence directory. Its exact keys are `source_instance`, `destination_instance`,
+`source_volume`, `destination_volume`, `source`, `destination`, and `epoch`.
+Use a new random 64-character lowercase hexadecimal epoch for the initial
+handoff. Configure the destination in protected Compose. On the mounted
+recovery volume stage the empty destination worker directory owned by
+10001:10001, mode 0700. Never replace it on renewal.
+
+For every approval collect the observations again. Each of the three reports
+must include all scope keys, the destination Linux `boot_id`, a new random
+64-character hexadecimal `review_id`, an integer UTC Unix `observed_at`, and
+its verified boolean fields. The approver records the following in a root-owned
+0600 `fence-approval.json`:
+
+- Every scope key, the same `review_id` and `boot_id`, and the SHA-256 of the
+  preserved source checkpoint as `checkpoint_sha256`.
+- Integer UTC Unix `reviewed_at` and `valid_until`. No observation may postdate
+  the review. Expiry must be at most two hours after the oldest observation and
+  at most two hours after review.
+- `reports` with exactly `drain`, `restart-fence`, and `custody`. Each value
+  has `sha256` for the exact report bytes and its matching `observed_at`.
+
+The issuer validates the approved reports, current destination and storage
+under the release lock. On the recovery host, from the installed source root:
 
 ```bash
-sudo python3 - <<'PY'
-import hashlib, json, os, re, stat, tempfile, time
-from pathlib import Path
-evidence = Path("/etc/inspectra/recovery-evidence")
-state = Path("/mnt/inspectra/state")
-def protected(name):
-    path = evidence / name
-    status = path.lstat()
-    assert not path.is_symlink() and stat.S_ISREG(status.st_mode)
-    assert status.st_uid == 0 and stat.S_IMODE(status.st_mode) == 0o600
-    return path.read_bytes()
-scope = json.loads(protected("scope.json"))
-assert set(scope) == {"source_instance", "destination_instance", "source_volume", "destination_volume",
-                      "source", "destination", "epoch"}
-assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scope["destination"])
-assert scope["source"] != scope["destination"] and re.fullmatch(r"[a-f0-9]{64}", scope["epoch"])
-assert Path("/sys/devices/virtual/dmi/id/board_asset_tag").read_text().strip() == scope["destination_instance"]
-db = state / "management/jobs.sqlite"
-worker = state / "management/workers" / scope["destination"]
-assert worker.parent.resolve(strict=True) == worker.parent
-worker.mkdir(mode=0o700, exist_ok=True)
-assert not worker.is_symlink() and worker.resolve(strict=True) == worker
-assert db.is_file() and not db.is_symlink() and db.resolve(strict=True) == db
-os.chown(worker, 10001, 10001)
-def identity(path):
-    s = path.stat()
-    return [s.st_dev, s.st_ino]
-now = int(time.time())
-ticket = scope | {
-    "schema": "inspectra-production-recovery-v1", "issued_at": now, "expires_at": now + 7200,
-    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-    "database_identity": identity(db), "worker_identity": identity(worker),
-}
-for file, key in (("source-checkpoint.json", "checkpoint_sha256"), ("drain.json", "drain_evidence_sha256"),
-                  ("restart-fence.json", "restart_fence_sha256"), ("custody.json", "custody_evidence_sha256")):
-    ticket[key] = hashlib.sha256(protected(file)).hexdigest()
-fd, path = tempfile.mkstemp(prefix=".release-j-", dir=state)
-with os.fdopen(fd, "w", encoding="utf-8") as stream:
-    os.fchmod(stream.fileno(), 0o444)
-    json.dump(ticket, stream, sort_keys=True)
-    stream.flush()
-    os.fsync(stream.fileno())
-os.replace(path, state / ".release-j-authority.json")
-directory = os.open(state, os.O_DIRECTORY)
-try:
-    os.fsync(directory)
-finally:
-    os.close(directory)
-PY
+sudo install -d -o root -g root -m 0755 /etc/inspectra/recovery-authority
+sudo bash deployment/storage-preflight.sh check /mnt/inspectra "$STORAGE_UUID"
+sudo python3 deployment/release_j_recovery.py issue /mnt/inspectra
 ```
 
-Renew only after renewed independent review, using the same stable evidence,
-epoch, EBS volume IDs and file inodes. The ticket records the current block
-device number, which Linux can assign differently after reboot. Restart changes the Linux boot ID and
-invalidates the old ticket. Ticket withdrawal or expiry denies further
-mutations and triggers cooperative stop at the worker stage boundary. It
-does not release a still-owned writer lock. An alternate recovery volume or
-altered legacy records require a fresh reviewed recovery from the preserved
-pre-cutover copy and verified reconciliation of any post-cutover operations.
+The Backend receives only this root-owned, read-only directory. The issuer
+atomically replaces `authorization.json`, which contains the approval and its
+matching ticket. The ticket expires at that approval's deadline.
+Renewal requires a later independent review with new observations. Replaying
+the current review cannot extend its expiry. A new boot requires new evidence
+bound to that boot. Keep the original epoch, checkpoint, volumes, namespaces
+and file inodes. The relocated device number may change across boots.
+
+If a fence fails, the approver must revoke authority immediately and independently
+keep infrastructure startup and competing writers fenced:
+
+```bash
+sudo install -o root -g root -m 0444 /dev/null /etc/inspectra/recovery-authority/revoked
+```
+
+The mount is a directory so the marker is visible to running Backend and worker
+processes. Leave it in place on any uncertain outcome. Approval withdrawal
+or unreadability also denies training. The worker stops cooperatively at a
+stage boundary and retains its existing ownership until it exits. Never
+interrupt a workload solely to remove a blocker. Reinstating a revoked epoch
+is outside the automatic issuer and requires separate reconciliation.
+
+## Prepare cold authenticated readiness
+
+Use a distinct **locally managed** recovery tunnel and HTTPS hostname with the
+existing Access service identity contract. Approve the hostname, route it to
+this tunnel, and use a Service Auth policy for the authorized machine identity
+and the audience configured in the candidate Backend. Keep ordinary
+`inspectra-app.service` and `inspectra-cloudflared.service` inactive during cold
+recovery. Docker and the authenticated isolated MongoDB service must be available.
+Install the reviewed `/usr/bin/cloudflared` binary and stage root-owned 0600
+`readiness-tunnel.json` under the evidence directory with exact fields
+`origin` and `tunnel_id`, and the tunnel credentials as
+`readiness-tunnel-credentials.json`. The helper approval's `readiness_origin`
+must match this dedicated origin. Keep tunnel and service credentials separate.
+
+The release launcher starts the mounted candidate pair first, then runs a
+bounded transient readiness service with no app-unit dependency. Its local
+proxy accepts only exact `GET /api/health`, forwards the Access assertion to
+the verified candidate's loopback Caddy listener, and returns a fresh proof
+only on a healthy, authenticated response. The temporary connector is reaped
+on exit. systemd bounds the lifetime of the entire transient service even if
+the release launcher is interrupted. The ordinary systemd dependency and
+startup checks remain in force.
 
 ## Execute and rehearse interruption
 
@@ -187,22 +194,35 @@ sudo env INSPECTRA_EXPECTED_IMAGE_REVISION="$REVISION" \
 ```
 
 Expect an approved forward journal, a closed lifecycle gate, a transactional
-one-way ledger handoff, healthy matching digests, and authenticated readiness
-before writing the checkpoint and opening admission. Verify the existing
+one-way ledger handoff, healthy matching digests, and authenticated readiness.
+Recovery then fsyncs the checkpoint and `forward-commit.json`, removes the
+pending journal and fsyncs that removal before reopening. The commit receipt
+remains on EBS. Reopening rechecks the exact epoch, checkpoint, running pair,
+authority and durable idle state. Verify the existing
 history and Case A's failure/exit code are unchanged and Case B retains its
 original unresolved job/attempt disposition. The checkpoint's previous pair
 is deliberately empty. Release G/H must never be resumed on migrated state.
 
-On an uncertain failure preserve the journal, keep automation fenced, and
+On an uncertain failure preserve the journal and commit receipt, keep automation fenced, and
 verify actual container identities and storage. After the same pair, boot
 ticket and epoch are confirmed, rerun the **same** forward command. It checks
-the original approvals and replays committed work without rewriting history.
-No different pair may take over that journal. If a different pair or volume is
+the exact approved identities. Before commit it can replay activation. After
+commit it leaves a running matching pair alone and resumes reopening. On a
+cold host it reruns the authenticated readiness path for that same pair and
+verifies current approval. Repeating an already successful reopening does
+not drain new work or reclose admission. If admission is already open and the
+pair is missing or differs, stop cold replay and use the ordinary guarded
+startup or operator reconciliation. No different pair may take over the
+journal or receipt. If a different pair or volume is
 necessary, stop for independent reconciliation and recover from the archived
 checkpoint. Before hosting production, rehearse interruption before ledger
 handoff and after checkpoint fsync, lost or expired ticket, restart with
 renewed evidence, conflicting writer, and failed readiness. Require refusal
-or verified same-pair recovery in each case.
+or verified same-pair recovery in each case. Include interruption after receipt
+replacement, after pending-journal removal, during reopening, and after
+reopening. The ordinary units can be started after forward recovery succeeds.
+Verify the permanent connector serves the production origin before any public
+acceptance, then decommission the temporary recovery hostname and credentials.
 
 Final live acceptance needs separate owner and deployment approval. Require
 authenticated HTTP 200 readiness with MongoDB and AI integrity, then import

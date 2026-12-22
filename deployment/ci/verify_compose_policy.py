@@ -35,6 +35,15 @@ def main() -> int:
         "/opt/inspectra/artifacts/exact-knn", "/opt/inspectra/artifacts/raw-patchcore"}]
     if len(frozen) != 2 or any(mount.get("read_only") is not True for mount in frozen):
         raise SystemExit("Both frozen artifact mounts must remain read-only")
+    authority_mounts = [mount for mount in backend.get("volumes", [])
+                        if mount.get("target") == "/run/inspectra-recovery-authority"]
+    if authority_mounts or "--require-recovery-authority" in sys.argv[1:]:
+        if len(authority_mounts) != 1:
+            raise SystemExit("Exactly one protected recovery authority mount is required")
+        mount = authority_mounts[0]
+        if (mount.get("type") != "bind" or mount.get("source") != "/etc/inspectra/recovery-authority"
+                or mount.get("read_only") is not True or mount.get("bind", {}).get("create_host_path") is not False):
+            raise SystemExit("Recovery authority must use the approved existing read-only bind")
     if "--require-private-mongodb" in sys.argv[1:]:
         backend_networks = backend.get("networks", {})
         caddy_networks = caddy.get("networks", {})

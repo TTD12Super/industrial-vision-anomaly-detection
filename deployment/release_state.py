@@ -28,10 +28,12 @@ def sync_dir(root: Path) -> None:
         os.close(fd)
 
 
-def atomic_json(path: Path, data: dict) -> None:
+def atomic_json(path: Path, data: dict, *, mode: int = 0o600) -> None:
     fd, name = tempfile.mkstemp(prefix=".release-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if mode != 0o600:
+                os.fchmod(stream.fileno(), mode)
             json.dump(data, stream, sort_keys=True)
             stream.write("\n")
             stream.flush()
@@ -49,6 +51,62 @@ def read(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def forward_record(old: dict, candidate: dict, epoch: str) -> dict:
+    if not re.fullmatch(r"[a-f0-9]{64}", epoch):
+        raise ValueError("an approved recovery epoch is required")
+    return {"previous": old, "candidate": candidate, "forward_epoch": epoch}
+
+
+def forward_checkpoint(record: dict) -> dict:
+    return {"current": record["candidate"], "previous": None}
+
+
+def forward_progress(root: Path, old: dict, candidate: dict, epoch: str) -> str:
+    tx = forward_record(old, candidate, epoch)
+    checkpoint = read(root / "releases.json")
+    journal, receipt = root / "transaction.json", root / "forward-commit.json"
+    if os.path.lexists(journal) and read(journal) != tx:
+        raise ValueError("a different transaction owns recovery")
+    if os.path.lexists(receipt):
+        if read(receipt) != tx or checkpoint != forward_checkpoint(tx):
+            raise ValueError("forward commit conflicts with the approved recovery")
+        return "committed"
+    if os.path.lexists(journal):
+        if checkpoint.get("current") != old and checkpoint != forward_checkpoint(tx):
+            raise ValueError("staged checkpoint differs from the approved recovery")
+        return "pending"
+    if checkpoint.get("current") != old:
+        raise ValueError("source checkpoint changed")
+    return "new"
+
+
+def forward_command(action: str, root: Path, args: list[str]) -> None:
+    old, candidate = pair(args[:2]), pair(args[2:4])
+    if len(args) != 5:
+        raise ValueError("exact forward recovery arguments are required")
+    epoch = args[4]
+    record = forward_record(old, candidate, epoch)
+    phase = forward_progress(root, old, candidate, epoch)
+    journal = root / "transaction.json"
+    if action == "begin-forward":
+        if phase == "new":
+            atomic_json(journal, record)
+        else:
+            sync_dir(root)
+        return
+    if phase == "new":
+        raise ValueError("forward recovery has no journal")
+    if phase == "pending":
+        atomic_json(root / "releases.json", forward_checkpoint(record))
+        atomic_json(root / "forward-commit.json", record)
+    else:
+        # Reconfirm fsync if the prior process died after replacing the receipt.
+        sync_dir(root)
+    if os.path.lexists(journal):
+        journal.unlink()
+    sync_dir(root)
+
+
 def main(args: list[str]) -> None:
     action = args[0]
     if action == "window":
@@ -59,27 +117,17 @@ def main(args: list[str]) -> None:
         return
     root = Path(args[1])
     checkpoint, journal = root / "releases.json", root / "transaction.json"
+    if action in {"begin-forward", "commit-forward"}:
+        forward_command(action, root, args[2:])
+        return
     if action == "clear":
         if journal.exists() or journal.is_symlink():
             raise ValueError("unresolved release transaction requires operator reconciliation")
-    elif action in {"begin", "begin-forward"}:
+    elif action == "begin":
         old, new = pair(args[2:4]), pair(args[4:6])
-        if action == "begin-forward":
-            if len(args) != 7 or not re.fullmatch(r"[a-f0-9]{64}", args[6]):
-                raise ValueError("an approved recovery epoch is required")
-            tx = {"previous": old, "candidate": new, "forward_epoch": args[6]}
-            if journal.exists():
-                if read(journal) != tx or read(checkpoint).get("current") not in (old, new):
-                    raise ValueError("forward recovery journal conflicts with the approved pair")
-                sync_dir(root)
-                return
-        else:
-            tx = {"previous": old, "candidate": new}
+        tx = {"previous": old, "candidate": new}
         if read(checkpoint).get("current") != old or journal.exists() or journal.is_symlink():
             raise ValueError("release state changed or a transaction already exists")
-        if action == "begin-forward":
-            atomic_json(journal, tx)
-            return
         fd = os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(tx, stream, sort_keys=True)
@@ -87,15 +135,11 @@ def main(args: list[str]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         sync_dir(root)
-    elif action in {"write", "write-forward"}:
+    elif action == "write":
         tx = read(journal)
-        forward = "forward_epoch" in tx
-        if forward != (action == "write-forward"):
+        if "forward_epoch" in tx:
             raise ValueError("release transaction mode conflicts with the write")
-        next_state = {"current": tx["candidate"], "previous": None if forward else tx["previous"]}
-        if forward and read(checkpoint) == next_state:
-            sync_dir(root)
-            return
+        next_state = {"current": tx["candidate"], "previous": tx["previous"]}
         if read(checkpoint).get("current") != tx["previous"]:
             raise ValueError("checkpoint changed during release")
         atomic_json(checkpoint, next_state)
@@ -103,8 +147,7 @@ def main(args: list[str]) -> None:
             raise ValueError("checkpoint readback failed")
     elif action == "finish":
         tx = read(journal)
-        allowed = (tx["candidate"],) if "forward_epoch" in tx else (tx["previous"], tx["candidate"])
-        if read(checkpoint).get("current") not in allowed:
+        if "forward_epoch" in tx or read(checkpoint).get("current") not in (tx["previous"], tx["candidate"]):
             raise ValueError("checkpoint does not match transaction")
         journal.unlink()
         sync_dir(root)

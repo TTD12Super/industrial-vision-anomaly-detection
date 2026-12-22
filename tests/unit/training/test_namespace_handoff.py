@@ -181,7 +181,7 @@ def test_direct_worker_child_refuses_migrated_ledger_before_writing(recovery):
     assert list(execution.iterdir()) == [request]
 
 
-def _install_child_test_encoder():
+def _install_child_test_encoder(barrier=None):
     """Substitute the encoder in the test process only; keep normal builders."""
     import torch
     from mvtec_system.core.dinov2 import SharedDINOv2
@@ -205,21 +205,32 @@ def _install_child_test_encoder():
             return [(result["x_norm_patchtokens"] * (layer / 12),
                      result["x_norm_clstoken"]) for layer in n]
 
-    TrainingOrchestrator._get_encoder = lambda self, config, cache: SharedDINOv2(
-        config=config, backbone=Backbone(), device="cpu")
+    def encoder(self, config, cache):
+        if barrier is not None:
+            root = Path(barrier)
+            (root / "fixture-active").touch()
+            deadline = time.monotonic() + 25
+            while not (root / "fixture-release").is_file():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("test encoder barrier was not released")
+                time.sleep(0.05)
+        return SharedDINOv2(config=config, backbone=Backbone(), device="cpu")
+
+    TrainingOrchestrator._get_encoder = encoder
 
 
 def _synthetic_production_ticket(database, worker_root):
     """Fixture-only evidence. It never reaches the real root ticket reader."""
     from mvtec_system.production_recovery import SCHEMA, validate_ticket
 
+    if (database.parent / "fixture-revoked").is_file():
+        raise QuiescenceEvidenceError("qualification source fence withdrawn")
     return validate_ticket({
         "schema": SCHEMA, "issued_at": 10, "expires_at": 100, "boot_id": "test-boot",
         "source_instance": "i-11111111", "destination_instance": "i-22222222",
         "source_volume": "vol-11111111", "destination_volume": "vol-22222222",
         "source": "legacy", "destination": "fresh", "checkpoint_sha256": "a" * 64,
-        "epoch": "b" * 64, "drain_evidence_sha256": "c" * 64,
-        "restart_fence_sha256": "d" * 64, "custody_evidence_sha256": "e" * 64,
+        "epoch": "b" * 64, "approval_sha256": "c" * 64,
         "database_identity": [database.stat().st_dev, database.stat().st_ino],
         "worker_identity": [worker_root.stat().st_dev, worker_root.stat().st_ino],
     }, database, worker_root, now=50, boot_id="test-boot")
@@ -240,7 +251,7 @@ def test_production_ticket_rejects_stale_or_conflicting_evidence(recovery):
     for change, now, boot in (({}, 101, "test-boot"), ({}, 50, "different-boot"),
                               ({"destination_volume": "vol-11111111"}, 50, "test-boot"),
                               ({"worker_identity": [0, 0]}, 50, "test-boot"),
-                              ({"drain_evidence_sha256": "test-only"}, 50, "test-boot")):
+                              ({"approval_sha256": "test-only"}, 50, "test-boot")):
         with pytest.raises(QuiescenceEvidenceError):
             validate_ticket(ticket | change, database, root, now=now, boot_id=boot)
     with pytest.raises(QuiescenceEvidenceError):
@@ -260,7 +271,7 @@ def test_production_ledger_accepts_renewed_boot_custody_only_for_the_original_vo
     IsolatedNamespaceHandoff.handoff_production(database, root)
     renewed = ticket | {
         "boot_id": "new-boot", "database_identity": [42, ticket["database_identity"][1]],
-        "worker_identity": [42, ticket["worker_identity"][1]],
+        "worker_identity": [42, ticket["worker_identity"][1]], "approval_sha256": "f" * 64,
     }
     monkeypatch.setattr(namespace_handoff, "read_production_ticket", lambda *_: renewed)
     with sqlite3.connect(database) as db:
@@ -273,19 +284,20 @@ def test_production_ledger_accepts_renewed_boot_custody_only_for_the_original_vo
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux inherited flock and procfs")
-@pytest.mark.parametrize("production", [False, True], ids=["isolated", "production-contract"])
-def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp_path, monkeypatch, production):
+@pytest.mark.parametrize("mode", ["isolated", "production-contract", "revoked"])
+def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp_path, monkeypatch, mode):
     from PIL import Image
     from mvtec_system.data.dataset_import import DatasetImportLimits, DatasetImportRequest, import_dataset
     from mvtec_system.data.managed_validation import ManagedDatasetValidationRequest, validate_managed_dataset
     from mvtec_system.training_jobs import TrainingJobManager, TrainingJobRequest, local_operator_context
-    from mvtec_system.namespace_handoff import production_execution
+    from mvtec_system.namespace_handoff import application_writer_lock, production_execution
     from mvtec_system.training_worker import (
         TrainingWorkerRequest, WorkerError, WorkerSupervisor, WorkerSupervisorConfig,
         _verify_candidate_for_request,
     )
 
     database, workers, evidence, verifier = recovery
+    production = mode != "isolated"
     handoff = IsolatedNamespaceHandoff(database, workers, verifier)
     destination = workers / "fresh"
     if production:
@@ -339,7 +351,7 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
         code = (
             "import runpy; "
             f"fixture = runpy.run_path({str(Path(__file__).resolve())!r}); "
-            "fixture['_install_child_test_encoder'](); "
+            f"fixture['_install_child_test_encoder']({str(tmp_path) if mode == 'revoked' else None!r}); "
             + ("fixture['_install_synthetic_production_provider'](fixture['_synthetic_production_ticket']); " if production else "")
             +
             "from mvtec_system.training_worker import run_worker_entry; "
@@ -363,6 +375,27 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
             assert active.job_id == job.job_id and len(children) == 1
             with pytest.raises(JobError, match="active or unresolved"):
                 manager.dispatch_next(context)
+            if mode == "revoked":
+                deadline = time.monotonic() + 25
+                while not (tmp_path / "fixture-active").is_file() and children[0].poll() is None:
+                    assert time.monotonic() < deadline, "worker did not reach revocation barrier"
+                    time.sleep(0.05)
+                assert (tmp_path / "fixture-active").is_file()
+                (tmp_path / "fixture-revoked").touch()
+                with pytest.raises(QuiescenceEvidenceError, match="withdrawn"):
+                    manager.refresh(context, job.job_id)
+                with pytest.raises(QuiescenceEvidenceError, match="exclusion timed out"):
+                    with application_writer_lock(database).hold(exclusive=True, timeout_seconds=0.2):
+                        pytest.fail("revocation freed an active child's writer lease")
+                (tmp_path / "fixture-release").touch()
+                assert children[0].wait(timeout=20) == 79
+                assert not list(destination.glob("executions/*/result.json"))
+                history = TrainingJobRepository(database, historical_only=True)
+                assert history.get_job_row("job")["state"] == "UNRESOLVED"
+                assert history.get_job_row(job.job_id)["state"] in {"STARTING", "RUNNING"}
+                with application_writer_lock(database).hold(exclusive=True, timeout_seconds=1):
+                    pass
+                return
             record = active
             deadline = time.monotonic() + 180
             while time.monotonic() < deadline:
@@ -410,12 +443,19 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
                     _verify_candidate_for_request(request, candidate_root, result)
             assert error.value.code == "CANDIDATE_AUTHORITY_MISMATCH"
         finally:
+            if mode == "revoked":
+                (tmp_path / "fixture-release").touch()
             for child in children:
                 if child.poll() is None:
                     try:
-                        manager.cancel(context, job.job_id)
+                        if mode != "revoked":
+                            manager.cancel(context, job.job_id)
                     finally:
-                        child.wait(timeout=10)
+                        try:
+                            child.wait(timeout=10)
+                        except __import__("subprocess").TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=5)
     assert TrainingJobRepository(database, historical_only=True).get_job_row("job")["state"] == "UNRESOLVED"
     if production:
         from mvtec_system import namespace_handoff

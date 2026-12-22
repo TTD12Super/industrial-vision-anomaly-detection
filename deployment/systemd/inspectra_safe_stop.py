@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time as monotonic_time
@@ -256,6 +257,7 @@ def _assert_training_maintenance_safe(states: tuple[str, ...], *, offline: bool 
             "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true",
             "--mount", f"type=bind,source={STORAGE_ROOT / 'state'},target=/var/lib/inspectra",
+            "--mount", "type=bind,source=/etc/inspectra/recovery-authority,target=/run/inspectra-recovery-authority,readonly",
             "--env-file", "/etc/inspectra/compose.env", "--env", "INSPECTRA_DEPLOYMENT_MODE=protected_cloud",
             "--env", "INSPECTRA_TRAINING_MANAGEMENT_ROOT=/var/lib/inspectra/management",
             "--env", "INSPECTRA_TRAINING_DINO_CACHE_DIR=/var/cache/inspectra/torch/hub",
@@ -280,8 +282,7 @@ def _require_durable_idle() -> None:
 
 
 def _require_start_idle() -> None:
-    ticket = STORAGE_ROOT / "state/.release-j-authority.json"
-    if os.path.lexists(ticket):
+    if os.path.lexists("/etc/inspectra/recovery-authority"):
         _assert_training_maintenance_safe(_training_state(), offline=True)
     else:
         _require_durable_idle()
@@ -402,10 +403,65 @@ def maintenance_begin() -> int:
 def open_admission() -> int:
     _verify_checkpoint_lifecycle_image()
     gate = _gate_class()(GATE_ROOT)
-    if gate.state().get("purpose") != "release_maintenance":
+    state = gate.state()
+    if (state.get("purpose") != "release_maintenance"
+            or str(state.get("request_id")).startswith("release-j-")):
         raise SafeStopError("release admission can only reopen a release-maintenance gate")
     gate.set_open_when_idle(expected_purpose="release_maintenance", check_idle=_require_durable_idle,
                             timeout=2)
+    return 0
+
+
+def open_forward_admission(epoch: str) -> int:
+    if not re.fullmatch(r"[a-f0-9]{64}", epoch):
+        raise SafeStopError("forward admission requires the exact epoch")
+    state_root = STORAGE_ROOT / ".inspectra-release-state"
+    if os.path.lexists(state_root / "transaction.json"):
+        raise SafeStopError("the forward recovery transaction is pending")
+    receipt = state_root / "forward-commit.json"
+    checkpoint = state_root / "releases.json"
+    for path in (receipt, checkpoint):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+            raise SafeStopError("forward commit evidence is not protected")
+    commit = json.loads(receipt.read_text(encoding="utf-8"))
+    if (commit["forward_epoch"] != epoch
+            or json.loads(checkpoint.read_text(encoding="utf-8")) != {"current": commit["candidate"], "previous": None}):
+        raise SafeStopError("the forward commit differs from the checkpoint")
+    _verify_running_backend_gate()
+    gate = _gate_class()(GATE_ROOT)
+
+    def verify(*, authority_only: bool = False) -> None:
+        argv = ["docker", "exec", "--user", "10001:10001", BACKEND_CONTAINER,
+                "python", "/app/scripts/verify_maintenance_quiescence.py", "--storage-uuid", STORAGE_UUID,
+                "--recovery-epoch", epoch, "--host-gate-fenced"]
+        if authority_only:
+            argv.append("--authority-only")
+        result = _run(argv, timeout=25, check=False)
+        if result.returncode or json.loads(result.stdout).get("ok") is not True:
+            raise SafeStopError("forward authority or durable idle state could not be revalidated")
+
+    state = gate.state()
+    if state.get("status") == "OPEN":
+        verify(authority_only=True)
+        fd = os.open(GATE_ROOT, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return 0
+    if state.get("purpose") != "release_maintenance" or state.get("request_id") != "release-j-" + epoch:
+        raise SafeStopError("the closed gate belongs to a different operation")
+    gate.set_open_when_idle(expected_purpose="release_maintenance", check_idle=verify, timeout=2,
+                            expected_request_id="release-j-" + epoch)
+    return 0
+
+
+def require_forward_closed(epoch: str) -> int:
+    state = _gate_class()(GATE_ROOT).state()
+    if (not re.fullmatch(r"[a-f0-9]{64}", epoch) or state.get("status") != "CLOSING"
+            or state.get("purpose") != "release_maintenance" or state.get("request_id") != "release-j-" + epoch):
+        raise SafeStopError("cold replay requires the exact closed forward gate")
     return 0
 
 
@@ -515,6 +571,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 _verify_lifecycle_image(args[1], Path(args[2]))
             return 0
+        if len(args) == 2 and args[0] == "open-forward-admission":
+            return open_forward_admission(args[1])
+        if len(args) == 2 and args[0] == "require-forward-closed":
+            return require_forward_closed(args[1])
         if len(args) == 1 and args[0] in commands:
             return commands[args[0]]()
     except SafeStopError as exc:

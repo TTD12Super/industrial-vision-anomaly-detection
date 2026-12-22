@@ -559,6 +559,61 @@ class HostShutdownPolicyTests(unittest.TestCase):
         self.assertEqual(args[args.index("--network") + 1], "none")
         self.assertIn(checkpoint, args)
 
+    @unittest.skipUnless(hasattr(os, "O_DIRECTORY"), "requires POSIX directory fsync")
+    def test_forward_admission_stays_closed_until_commit_and_resumes_after_reopen(self):
+        epoch = "a" * 64
+        success = SimpleNamespace(returncode=0, stdout='{"ok":true}')
+        failed = SimpleNamespace(returncode=1, stdout='{"ok":false}')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_root = root / ".inspectra-release-state"
+            state_root.mkdir()
+            lifecycle = root / "lifecycle"
+            lifecycle.mkdir()
+            gate = gate_module.LifecycleGate(lifecycle)
+            gate.set_open(allow_missing=True)
+            now = datetime.now(timezone.utc)
+            gate.begin_close("release-j-" + epoch, now, now + timedelta(hours=1), purpose="release_maintenance")
+            pair = {"backend": "approved-backend", "caddy": "approved-caddy"}
+            release = state_root / "releases.json"
+            journal = state_root / "transaction.json"
+            receipt = state_root / "forward-commit.json"
+            release.write_text(json.dumps({"current": pair, "previous": None}))
+            journal.touch()
+            receipt.write_text(json.dumps({"candidate": pair, "forward_epoch": epoch}))
+            for path in (release, receipt):
+                path.chmod(0o600)
+            original = Path.lstat
+
+            def owned(path):
+                info = original(path)
+                if path in (release, receipt):
+                    return SimpleNamespace(st_uid=0, st_mode=info.st_mode)
+                return info
+
+            with patch.object(safe, "STORAGE_ROOT", root), patch.object(safe, "GATE_ROOT", lifecycle), \
+                    patch.object(safe, "_gate_class", return_value=gate_module.LifecycleGate), \
+                    patch.object(safe, "_verify_running_backend_gate"), \
+                    patch.object(safe, "_verify_checkpoint_lifecycle_image"), \
+                    patch.object(safe, "_run", side_effect=[failed, success, success]) as run, patch.object(Path, "lstat", owned):
+                with self.assertRaisesRegex(safe.SafeStopError, "pending"):
+                    safe.open_forward_admission(epoch)
+                with self.assertRaises(safe.SafeStopError):
+                    safe.open_admission()
+                journal.unlink()
+                with self.assertRaisesRegex(safe.SafeStopError, "checkpoint"):
+                    safe.open_forward_admission("b" * 64)
+                with self.assertRaisesRegex(safe.SafeStopError, "revalidated"):
+                    safe.open_forward_admission(epoch)
+                self.assertEqual(gate.state()["status"], "CLOSING")
+                self.assertEqual(safe.require_forward_closed(epoch), 0)
+                self.assertEqual(safe.open_forward_admission(epoch), 0)
+                self.assertEqual(gate.state()["status"], "OPEN")
+                with self.assertRaisesRegex(safe.SafeStopError, "closed forward gate"):
+                    safe.require_forward_closed(epoch)
+                self.assertEqual(safe.open_forward_admission(epoch), 0)
+                self.assertIn("--authority-only", run.call_args.args[0])
+
     def test_unresolved_or_active_training_without_certificate_remains_blocked(self):
         failed = SimpleNamespace(returncode=1, stdout='{"ok":false}', stderr="")
         with patch.object(safe, "_run", return_value=failed):

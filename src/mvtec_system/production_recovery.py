@@ -7,7 +7,6 @@ ticket. The Backend cannot query AWS or attest remote EC2 custody.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import json
 import os
 from pathlib import Path
 import re
@@ -15,11 +14,11 @@ import stat
 import time
 
 from .maintenance_quiescence import QuiescenceEvidenceError
+from .recovery_approval import MAX_APPROVAL_AGE, verify_approval
 
 
-TICKET_NAME = ".release-j-authority.json"
+AUTHORITY_DIR = Path("/run/inspectra-recovery-authority")
 SCHEMA = "inspectra-production-recovery-v1"
-MAX_LIFETIME = 24 * 60 * 60
 DATABASE = Path("/var/lib/inspectra/management/jobs.sqlite")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _NAMESPACE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -36,20 +35,13 @@ def _node(path: Path, expected) -> list[int]:
 
 def read_production_ticket(database: Path, worker_root: Path) -> dict:
     """Check trust, freshness and mounted storage at every admission boundary."""
-    path = database.parent.parent / TICKET_NAME
     try:
         if os.name != "posix" or not hasattr(os, "O_NOFOLLOW") or database != DATABASE:
             raise QuiescenceEvidenceError("production recovery requires Linux host authority")
-        _node(path.parent, stat.S_ISDIR)
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
-                    or stat.S_IMODE(info.st_mode) != 0o444 or info.st_size > 8192):
-                raise QuiescenceEvidenceError("production recovery ticket must be a root-owned immutable input")
-            payload = json.loads(stream.read(8193), object_pairs_hook=_unique)
-        ticket = validate_ticket(payload, database, worker_root, now=int(time.time()),
-                                 boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        now = int(time.time())
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        payload, _ = verify_approval(AUTHORITY_DIR, now=now, boot_id=boot)
+        ticket = validate_ticket(payload, database, worker_root, now=now, boot_id=boot)
         if Path("/sys/devices/virtual/dmi/id/board_asset_tag").read_text().strip() != ticket["destination_instance"]:
             raise QuiescenceEvidenceError("production authority belongs to another EC2 instance")
         device = ticket["database_identity"][0]
@@ -66,20 +58,11 @@ def read_production_ticket(database: Path, worker_root: Path) -> dict:
         raise QuiescenceEvidenceError("production recovery ticket is unavailable or invalid") from exc
 
 
-def _unique(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise QuiescenceEvidenceError("production recovery ticket has duplicate fields")
-        result[key] = value
-    return result
-
-
 def validate_ticket(ticket: dict, database: Path, worker_root: Path, *, now: int, boot_id: str) -> dict:
     required = {
         "schema", "issued_at", "expires_at", "boot_id", "source_instance", "destination_instance",
         "source_volume", "destination_volume", "source", "destination", "checkpoint_sha256", "epoch",
-        "drain_evidence_sha256", "restart_fence_sha256", "custody_evidence_sha256",
+        "approval_sha256",
         "database_identity", "worker_identity",
     }
     if not isinstance(ticket, dict) or set(ticket) != required or ticket["schema"] != SCHEMA:
@@ -87,14 +70,13 @@ def validate_ticket(ticket: dict, database: Path, worker_root: Path, *, now: int
     if (not boot_id or ticket["boot_id"] != boot_id
             or any(type(ticket[key]) is not int for key in ("issued_at", "expires_at"))
             or not ticket["issued_at"] <= now < ticket["expires_at"]
-            or ticket["expires_at"] - ticket["issued_at"] > MAX_LIFETIME):
+            or ticket["expires_at"] - ticket["issued_at"] > MAX_APPROVAL_AGE):
         raise QuiescenceEvidenceError("production recovery ticket is stale or belongs to another boot")
     for key, pattern in {
         "source_instance": _INSTANCE, "destination_instance": _INSTANCE,
         "source_volume": _VOLUME, "destination_volume": _VOLUME,
         "source": _NAMESPACE, "destination": _NAMESPACE,
-        **dict.fromkeys(("checkpoint_sha256", "epoch", "drain_evidence_sha256",
-                        "restart_fence_sha256", "custody_evidence_sha256"), _DIGEST),
+        **dict.fromkeys(("checkpoint_sha256", "epoch", "approval_sha256"), _DIGEST),
     }.items():
         value = ticket[key]
         if not isinstance(value, str) or not pattern.fullmatch(value):

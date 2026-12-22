@@ -248,3 +248,11 @@ jobs:
           test "$result" -eq 0
           grep -Eq '^Ran 3 tests in ' <<< "$output"
           ! grep -Eq 'skipped=[1-9]| ... skipped ' <<< "$output"
+
+      - name: Run cold recovery HTTPS tests in a transient systemd service
+        shell: bash
+        run: |
+          sudo systemd-run --quiet --wait --pipe --collect --service-type=exec \
+            --property=RuntimeMaxSec=45s --property=TimeoutStopSec=5s --property=KillMode=control-group \
+            --working-directory="$GITHUB_WORKSPACE" \
+            /usr/bin/python3 -B -m unittest -v deployment.tests.test_recovery_readiness

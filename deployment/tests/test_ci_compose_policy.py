@@ -81,6 +81,20 @@ class ComposePolicyTests(unittest.TestCase):
         result = self.check_config(valid_config())
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_recovery_authority_requires_the_existing_read_only_host_directory(self) -> None:
+        config = valid_config()
+        self.assertNotEqual(self.check_config(config, "--require-recovery-authority").returncode, 0)
+        mount = {"type": "bind", "source": "/etc/inspectra/recovery-authority",
+                 "target": "/run/inspectra-recovery-authority", "read_only": True,
+                 "bind": {"create_host_path": False}}
+        volumes = config["services"]["backend"]["volumes"]
+        volumes.append(mount)
+        self.assertEqual(self.check_config(config, "--require-recovery-authority").returncode, 0)
+        for change in ({"source": "/tmp/untrusted"}, {"read_only": False}, {"bind": {"create_host_path": True}}):
+            with self.subTest(change=change):
+                volumes[-1] = mount | change
+                self.assertNotEqual(self.check_config(config, "--require-recovery-authority").returncode, 0)
+
     def test_rejects_published_backend_port(self) -> None:
         config = valid_config()
         config["services"]["backend"]["ports"] = [{"published": "8000"}]

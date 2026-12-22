@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -45,6 +46,7 @@ def test_observer_deduplicates_identical_missing_evidence_warning(caplog):
 
 
 def test_observer_reports_changed_error_and_recovery(caplog):
+    caplog.set_level(logging.INFO, logger="backend.services.training_management_composition")
     manager = _ObserverManager()
     dispatcher = LocalTrainingDispatcher(manager, namespace="test", poll_seconds=1)
     manager.error = _ObserverError("WORKER_EVIDENCE_UNAVAILABLE", "missing state")

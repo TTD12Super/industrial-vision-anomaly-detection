@@ -1083,11 +1083,12 @@ class WorkerSupervisor:
                 "cpu_threads": self.config.cpu_threads,
             }
             _write_json_exclusive(bootstrap_path, bootstrap)
-            state = {"schema_version": STATE_SCHEMA, "worker_execution_id": worker_id, "request_fingerprint": fingerprint, "namespace_id": self._namespace_id, "state": "STARTING", "started_at_utc": _utc(), "updated_at_utc": _utc(), "supervisor_identity": _current_process_identity(), "process_identity": None, "latest_stage": None, "child_exit_code": None, "candidate": None, "error": None, "resource_summary": {"samples": 0, "max_working_set_bytes_observed": None, "monitoring_enforced_memory_ceiling": self.config.maximum_observed_working_set_bytes is not None, "os_memory_limit_enforced": self.config.os_process_memory_limit_bytes is not None}}
+            state = {"schema_version": STATE_SCHEMA, "worker_execution_id": worker_id, "request_fingerprint": fingerprint, "namespace_id": self._namespace_id, "state": "STARTING", "launch_phase": "PREPARED", "started_at_utc": _utc(), "updated_at_utc": _utc(), "supervisor_identity": _current_process_identity(), "process_identity": None, "latest_stage": None, "child_exit_code": None, "candidate": None, "error": None, "resource_summary": {"samples": 0, "max_working_set_bytes_observed": None, "monitoring_enforced_memory_ceiling": self.config.maximum_observed_working_set_bytes is not None, "os_memory_limit_enforced": self.config.os_process_memory_limit_bytes is not None}}
             _atomic_json(state_path, state)
             if os.name == "nt":
                 job = _WindowsJob(self.config.os_process_memory_limit_bytes)
             argv = [str(python), "-m", "mvtec_system.training_worker", "--request", str(request_path), "--bootstrap", str(bootstrap_path), "--start", str(start_path)]
+            state["launch_phase"] = "SPAWN_REQUESTED"; state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
             process = self._spawn(
                 argv, repo=Path(__file__).resolve().parents[2],
                 env=_controlled_environment(Path(__file__).resolve().parents[2]),
@@ -1095,6 +1096,7 @@ class WorkerSupervisor:
                 maximum_diagnostic_bytes=self.config.maximum_diagnostic_bytes,
             )
             identity = _process_identity(process) | {"worker_execution_id": worker_id}
+            state["launch_phase"] = "SPAWNED"
             if os.name == "nt":
                 assert isinstance(job, _WindowsJob)
                 job.assign(process._handle)
@@ -1147,11 +1149,16 @@ class WorkerSupervisor:
             diagnostic_status = None if process is None else self._join_worker_diagnostics(process)
             if state is not None and state_path.exists():
                 try:
-                    state["state"] = "FAILED"
+                    state["state"] = ("UNRESOLVED" if process is None and state.get("launch_phase") == "SPAWN_REQUESTED" else "FAILED")
                     state["child_exit_code"] = None if process is None else process.poll()
                     if diagnostic_status is not None:
                         state["diagnostic_status"] = diagnostic_status
-                    state["error"] = {"code": getattr(exc, "code", "WORKER_LAUNCH_FAILED"), "message": getattr(exc, "message", "Worker process could not be safely launched.")[:512]}
+                    error_code = ("LAUNCH_OUTCOME_UNRESOLVED" if state["state"] == "UNRESOLVED"
+                                  else getattr(exc, "code", "WORKER_LAUNCH_FAILED"))
+                    error_message = ("Subprocess creation crossed the durable launch boundary; process outcome requires reconciliation."
+                                     if state["state"] == "UNRESOLVED"
+                                     else getattr(exc, "message", "Worker process could not be safely launched.")[:512])
+                    state["error"] = {"code": error_code, "message": error_message}
                     state["updated_at_utc"] = _utc(); _atomic_json(state_path, state)
                 except OSError: pass
             mutex.close()
@@ -1240,6 +1247,20 @@ class WorkerSupervisor:
             supervisor_alive = _identity_is_alive(state.get("supervisor_identity"))
             if child_alive is True or supervisor_alive is True:
                 raise WorkerError("WORKER_BUSY", "A recorded worker or supervisor process is still alive.")
+            if (state.get("launch_phase") == "PREPARED"
+                    and state.get("process_identity") is None
+                    and child_alive is None
+                    and supervisor_alive is False):
+                result_path = directory / "result.json"
+                candidate_root = worker_root / "candidates" / worker_execution_id
+                if result_path.exists() or candidate_root.exists():
+                    raise WorkerError("LAUNCH_EVIDENCE_CONFLICT", "Pre-launch evidence conflicts with result or candidate output.")
+                state.update({"state": "FAILED", "candidate": None,
+                              "error": {"code": "PROVEN_PRELAUNCH_REJECTION", "message": "Durable launch phase proves subprocess creation was not entered."},
+                              "recovery_basis": "immutable_execution_identity_and_pre_spawn_phase",
+                              "updated_at_utc": _utc()})
+                _atomic_json(state_path, state)
+                return self._receipt_from_state(directory, state)
             if child_alive is None or supervisor_alive is None:
                 if state.get("state") != "UNRESOLVED":
                     state.update({"state": "UNRESOLVED", "error": {"code": "PROCESS_OWNERSHIP_UNRESOLVED", "message": "Worker or supervisor process identity could not be conclusively checked."}, "updated_at_utc": _utc()})

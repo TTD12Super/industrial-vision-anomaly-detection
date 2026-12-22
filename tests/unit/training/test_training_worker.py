@@ -708,6 +708,52 @@ def test_orphaned_execution_with_live_owner_remains_unresolved(tmp_path, monkeyp
     assert json.loads(state_path.read_text("utf-8"))["error"]["code"] == "ORPHAN_RECONCILIATION_REQUIRED"
 
 
+def test_prepared_launch_phase_proves_subprocess_was_not_created(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="STARTING")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state.update({"launch_phase": "PREPARED", "process_identity": None})
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(module, "_identity_is_alive", lambda identity: None if identity is None else False)
+
+    receipt = supervisor.reconcile(request.worker_execution_id)
+
+    assert receipt.state == "FAILED"
+    assert receipt.error["code"] == "PROVEN_PRELAUNCH_REJECTION"
+    assert receipt.child_exit_code is None
+    assert json.loads(state_path.read_text("utf-8"))["recovery_basis"] == "immutable_execution_identity_and_pre_spawn_phase"
+
+
+def test_spawn_requested_crash_window_remains_unresolved(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="UNRESOLVED")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state.update({"launch_phase": "SPAWN_REQUESTED", "process_identity": None,
+                  "error": {"code": "LAUNCH_OUTCOME_UNRESOLVED", "message": "Ambiguous spawn boundary."}})
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    receipt = supervisor.reconcile(request.worker_execution_id)
+
+    assert receipt.state == "UNRESOLVED"
+    assert receipt.error["code"] == "LAUNCH_OUTCOME_UNRESOLVED"
+    assert receipt.child_exit_code is None
+
+
+def test_prepared_launch_with_conflicting_candidate_evidence_is_not_rejected_as_prelaunch(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="STARTING")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state.update({"launch_phase": "PREPARED", "process_identity": None})
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(module, "_identity_is_alive", lambda identity: None if identity is None else False)
+    (Path(supervisor.config.worker_root) / "candidates" / request.worker_execution_id).mkdir(parents=True)
+
+    with pytest.raises(WorkerError) as error:
+        supervisor.reconcile(request.worker_execution_id)
+
+    assert error.value.code == "LAUNCH_EVIDENCE_CONFLICT"
+
+
 def test_explicit_interruption_refuses_result_or_completed_candidate_receipt(tmp_path, monkeypatch):
     _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
     (execution / "result.json").write_text("{}", encoding="utf-8")

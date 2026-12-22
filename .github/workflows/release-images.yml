@@ -2,6 +2,11 @@ name: Inspectra immutable image release
 
 on:
   workflow_dispatch:
+    inputs:
+      recover_release_j:
+        description: Complete the qualified Release J partial publication
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,7 +18,7 @@ concurrency:
 jobs:
   frontend-tests:
     name: Frontend tests (read-only)
-    if: github.ref == 'refs/heads/release/inspectra-task3-1'
+    if: ${{ github.ref == 'refs/heads/release/inspectra-task3-1' && inputs.recover_release_j != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -36,7 +41,7 @@ jobs:
 
   qualify-and-publish:
     name: Qualify then publish immutable image digests
-    if: github.ref == 'refs/heads/release/inspectra-task3-1'
+    if: ${{ github.ref == 'refs/heads/release/inspectra-task3-1' && inputs.recover_release_j != true }}
     needs: frontend-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 110
@@ -155,32 +160,13 @@ jobs:
         id: caddy_validation
         if: ${{ always() && steps.build_backend_images.outcome == 'success' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          caddy="ghcr.io/ttd12super/inspectra-caddy:sha-${GITHUB_SHA}"
-          docker run --rm --network none --read-only --user 10001:10001 \
-            --cap-drop ALL --security-opt no-new-privileges:true \
-            --tmpfs /tmp:rw,size=64m,mode=1777,uid=10001,gid=10001 \
-            --env XDG_DATA_HOME=/tmp/caddy-data --env XDG_CONFIG_HOME=/tmp/caddy-config \
-            --entrypoint caddy "$caddy" validate --config /etc/caddy/Caddyfile --adapter caddyfile
+        run: bash deployment/ci/verify_caddy_image.sh validation "ghcr.io/ttd12super/inspectra-caddy:sha-${GITHUB_SHA}"
 
       - name: Verify Caddy image security metadata and contents
         id: caddy_image_security
         if: ${{ always() && steps.build_backend_images.outcome == 'success' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          caddy="ghcr.io/ttd12super/inspectra-caddy:sha-${GITHUB_SHA}"
-          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$caddy")" = linux/amd64
-          test "$(docker image inspect --format '{{.Config.User}}' "$caddy")" = 10001:10001
-          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$caddy")" = "$GITHUB_SHA"
-          test "$(docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' "$caddy" | grep -c caddy)" -ge 1
-          docker run --rm --network none --read-only --user 10001:10001 \
-            --cap-drop ALL --security-opt no-new-privileges:true --entrypoint sh "$caddy" -ec \
-            'test -s /srv/index.html; test -d /srv/src; ! find /srv -type f \( -name "*.pem" -o -name "*.key" -o -name "*.sqlite" -o -name "*.db" -o -name "*.pt" -o -name "*.pth" \) -print -quit | grep -q .'
-          if docker history --no-trunc "$caddy" | grep -Eiq '(INSPECTRA_ADMIN_TOKEN|CF-Access-Client-Secret|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)'; then
-            echo 'Credential-like material found in Caddy image history.' >&2; exit 1
-          fi
+        run: bash deployment/ci/verify_caddy_image.sh metadata "ghcr.io/ttd12super/inspectra-caddy:sha-${GITHUB_SHA}" "$GITHUB_SHA"
 
       - name: Push qualified immutable tags and record registry digests
         id: publish
@@ -235,4 +221,60 @@ jobs:
           docker logout ghcr.io || true
           if [[ -f "$RUNNER_TEMP/inspectra-builder-name" ]]; then
             docker buildx rm --force "$(cat "$RUNNER_TEMP/inspectra-builder-name")" || true
+          fi
+
+  recover-release-j:
+    name: Recover immutable Release J image pair
+    if: ${{ github.ref == 'refs/heads/release/inspectra-task3-1' && inputs.recover_release_j == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: ghcr-release
+      url: https://github.com/TTD12Super/industrial-vision-anomaly-detection/packages
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify prior qualification and qualify only missing Caddy
+        id: caddy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash deployment/ci/recover_release_j.sh prepare
+
+      - name: Upload checked Caddy identity
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: inspectra-release-j-caddy-checked-${{ steps.caddy.outputs.config_hex }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-j-caddy-evidence.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Authenticate the protected recovery job to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Reconcile immutable Caddy publication and record verified Release J pair
+        run: bash deployment/ci/recover_release_j.sh publish
+
+      - name: Upload qualified Release J pair
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: inspectra-release-pair-ad14b06d37cc694fac3c875e47d3459665edc6b0
+          path: ${{ runner.temp }}/inspectra-release-pair.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Remove recovery builder and GHCR login
+        if: ${{ always() }}
+        run: |
+          docker logout ghcr.io || true
+          if [[ -f "$RUNNER_TEMP/inspectra-recovery-builder" ]]; then
+            docker buildx rm --force "$(cat "$RUNNER_TEMP/inspectra-recovery-builder")" || true
           fi

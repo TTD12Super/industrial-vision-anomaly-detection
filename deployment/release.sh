@@ -112,6 +112,8 @@ PY
 }
 release_control() { bounded 30 5 python3 deployment/release_state.py "$@"; }
 if [[ "$action" != recover-forward ]]; then
+  # Keep the release lock across the ownership check and ordinary journal creation.
+  bounded 10 2 python3 "$safe_stop_helper" require-ordinary-admission || exit 75
   release_control clear "$release_state" || exit 70
 fi
 

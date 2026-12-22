@@ -35,6 +35,7 @@ TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 ACTIVE_STATES = {"STARTING", "RUNNING", "CANCEL_REQUESTED", "UNRESOLVED"}
 KNOWN_STATES = ACTIVE_STATES | {"QUEUED", "SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "INTERRUPTED"}
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$")
+ORDINARY_MAINTENANCE_ID = "release-maintenance"
 LIFECYCLE_PROBE = (
     "import os\n"
     "from backend.middleware.lifecycle_admission import LifecycleAdmissionMiddleware\n"
@@ -386,14 +387,37 @@ def fail_start() -> int:
     return 0
 
 
+def _require_ordinary_gate(state: dict[str, object], *, allow_open: bool = False) -> None:
+    if state["status"] == "OPEN":
+        fields = ("purpose", "request_id", "requested_at_utc", "expires_at_utc")
+        if allow_open and all(key in state and state[key] is None for key in fields):
+            return
+        raise SafeStopError("ordinary release requires a valid open gate or its own maintenance gate")
+    if state.get("purpose") != "release_maintenance" or state.get("request_id") != ORDINARY_MAINTENANCE_ID:
+        raise SafeStopError("another lifecycle request owns admission; ordinary release refused")
+    try:
+        requested_at = datetime.fromisoformat(str(state["requested_at_utc"]))
+        expires_at = datetime.fromisoformat(str(state["expires_at_utc"]))
+        if requested_at.utcoffset() is None or expires_at.utcoffset() is None or expires_at <= requested_at:
+            raise ValueError("invalid maintenance times")
+    except (KeyError, ValueError) as exc:
+        raise SafeStopError("ordinary release maintenance timestamps are invalid") from exc
+
+
+def require_ordinary_admission() -> int:
+    """Check admission ownership while the deployment caller holds the release lock."""
+    _require_ordinary_gate(_gate_class()(GATE_ROOT).state(), allow_open=True)
+    return 0
+
+
 def maintenance_begin() -> int:
     """Close admission and drain work before release.sh replaces containers."""
     _verify_running_backend_gate()
     gate = _gate_class()(GATE_ROOT)
+    _require_ordinary_gate(gate.state(), allow_open=True)
     now = datetime.now(TZ)
-    state = gate.begin_close("release-maintenance", now, now + timedelta(hours=2), purpose="release_maintenance")
-    if state.get("purpose") != "release_maintenance":
-        raise SafeStopError("a scheduled stop request already owns the lifecycle gate")
+    state = gate.begin_close(ORDINARY_MAINTENANCE_ID, now, now + timedelta(hours=2), purpose="release_maintenance")
+    _require_ordinary_gate(state)
     if not _wait_active_idle(gate, timeout=300):
         raise SafeStopError("active work or unresolved training state prevents release maintenance")
     _assert_training_maintenance_safe(_training_state())
@@ -403,12 +427,9 @@ def maintenance_begin() -> int:
 def open_admission() -> int:
     _verify_checkpoint_lifecycle_image()
     gate = _gate_class()(GATE_ROOT)
-    state = gate.state()
-    if (state.get("purpose") != "release_maintenance"
-            or str(state.get("request_id")).startswith("release-j-")):
-        raise SafeStopError("release admission can only reopen a release-maintenance gate")
+    _require_ordinary_gate(gate.state())
     gate.set_open_when_idle(expected_purpose="release_maintenance", check_idle=_require_durable_idle,
-                            timeout=2)
+                            timeout=2, expected_request_id=ORDINARY_MAINTENANCE_ID)
     return 0
 
 
@@ -561,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     commands = {"initialize-open": initialize, "recover-start": recover_start, "fail-start": fail_start,
                 "maintenance-begin": maintenance_begin, "open-admission": open_admission,
+                "require-ordinary-admission": require_ordinary_admission,
                 "attempt": attempt, "verify-stop-safe": verify_stop_safe}
     try:
         if args and args[0] == "request" and len(args) <= 2:
@@ -583,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"Inspectra safe-stop failed closed ({type(exc).__name__}).", file=sys.stderr)
         return 1
-    print("Usage: inspectra_safe_stop.py initialize-open|request [REQUEST_ID]|attempt|recover-start|fail-start|maintenance-begin|open-admission|verify-stop-safe|verify-image IMAGE ENV_FILE|verify-maintenance-image IMAGE ENV_FILE", file=sys.stderr)
+    print("Usage: inspectra_safe_stop.py initialize-open|request [REQUEST_ID]|attempt|recover-start|fail-start|require-ordinary-admission|maintenance-begin|open-admission|verify-stop-safe|verify-image IMAGE ENV_FILE|verify-maintenance-image IMAGE ENV_FILE", file=sys.stderr)
     return 64
 
 

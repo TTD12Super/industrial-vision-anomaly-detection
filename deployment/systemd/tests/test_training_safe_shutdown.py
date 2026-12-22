@@ -559,6 +559,43 @@ class HostShutdownPolicyTests(unittest.TestCase):
         self.assertEqual(args[args.index("--network") + 1], "none")
         self.assertIn(checkpoint, args)
 
+    def test_ordinary_admission_check_fails_closed_on_unverifiable_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lifecycle = Path(tmp)
+            gate = gate_module.LifecycleGate(lifecycle)
+            with patch.object(safe, "GATE_ROOT", lifecycle), \
+                    patch.object(safe, "_gate_class", return_value=gate_module.LifecycleGate), \
+                    patch.object(safe, "_verify_running_backend_gate"), \
+                    patch.object(safe, "_wait_active_idle") as drain:
+                with self.assertRaisesRegex(gate_module.LifecycleGateError, "missing or invalid"):
+                    safe.require_ordinary_admission()
+                gate.set_open(allow_missing=True)
+                self.assertEqual(safe.require_ordinary_admission(), 0)
+                original_read = Path.read_text
+
+                def unreadable(path, *args, **kwargs):
+                    if path == gate.state_path:
+                        raise PermissionError("synthetic unreadable lifecycle state")
+                    return original_read(path, *args, **kwargs)
+
+                with patch.object(Path, "read_text", unreadable):
+                    with self.assertRaisesRegex(gate_module.LifecycleGateError, "missing or invalid"):
+                        safe.require_ordinary_admission()
+                baseline = gate.state()
+                for invalid in (baseline | {"request_id": "unexpected-open-owner"},
+                                baseline | {"status": "CLOSING", "purpose": "release_maintenance",
+                                            "request_id": "release-maintenance", "requested_at_utc": "invalid",
+                                            "expires_at_utc": "invalid"}):
+                    with self.subTest(invalid=invalid):
+                        gate._write_state(invalid)
+                        expected = gate.state_path.read_bytes()
+                        with self.assertRaises(safe.SafeStopError):
+                            safe.require_ordinary_admission()
+                        with self.assertRaises(safe.SafeStopError):
+                            safe.maintenance_begin()
+                        self.assertEqual(gate.state_path.read_bytes(), expected)
+                drain.assert_not_called()
+
     @unittest.skipUnless(hasattr(os, "O_DIRECTORY"), "requires POSIX directory fsync")
     def test_forward_admission_stays_closed_until_commit_and_resumes_after_reopen(self):
         epoch = "a" * 64
@@ -601,6 +638,10 @@ class HostShutdownPolicyTests(unittest.TestCase):
                 with self.assertRaises(safe.SafeStopError):
                     safe.open_admission()
                 journal.unlink()
+                with patch.object(safe, "_wait_active_idle") as drain:
+                    with self.assertRaisesRegex(safe.SafeStopError, "another lifecycle request owns admission"):
+                        safe.maintenance_begin()
+                    drain.assert_not_called()
                 with self.assertRaisesRegex(safe.SafeStopError, "checkpoint"):
                     safe.open_forward_admission("b" * 64)
                 with self.assertRaisesRegex(safe.SafeStopError, "revalidated"):

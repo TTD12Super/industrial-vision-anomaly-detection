@@ -541,8 +541,9 @@ def test_untrusted_synthetic_quiescence_evidence_does_not_unblock_unresolved_job
 
 
 @pytest.mark.parametrize("candidate_conflict", [False, True])
-def test_job_manager_uses_real_supervisor_namespace_rejection_evidence(tmp_path, monkeypatch, candidate_conflict):
+def test_job_manager_uses_real_supervisor_namespace_rejection_evidence(tmp_path_factory, monkeypatch, candidate_conflict):
     from mvtec_system.training_worker import WorkerError, WorkerSupervisor, WorkerSupervisorConfig
+    tmp_path = tmp_path_factory.mktemp("jr")
     manager, repo, _stub = _manager(tmp_path)
     worker_root = tmp_path / "workers"
     managed = tmp_path / "managed"
@@ -580,7 +581,7 @@ def test_job_manager_uses_real_supervisor_namespace_rejection_evidence(tmp_path,
         assert result.state == JobState.UNRESOLVED
         assert snapshot["attempts"][0]["state"] == JobState.UNRESOLVED
     else:
-        assert result.state == JobState.FAILED
+        assert result.state == JobState.FAILED, result.error
         assert result.error["code"] == "UNRESOLVED_PREVIOUS_EXECUTION"
         assert snapshot["attempts"][0]["state"] == JobState.FAILED
     assert len(snapshot["attempts"]) == 1
@@ -817,8 +818,9 @@ def test_launch_exception_after_worker_record_does_not_create_second_launch(tmp_
     manager, repo, supervisor = _manager(tmp_path)
     manager.submit(_context(), _request())
     original = supervisor.launch
-    def launched_then_raised(import_id, validation_id, training, *, worker_execution_id):
-        original(import_id, validation_id, training, worker_execution_id=worker_execution_id)
+    def launched_then_raised(import_id, validation_id, training, *, worker_execution_id, job_request_fingerprint):
+        original(import_id, validation_id, training, worker_execution_id=worker_execution_id,
+                 job_request_fingerprint=job_request_fingerprint)
         raise RuntimeError("simulated lost launch response")
     supervisor.launch = launched_then_raised
     record = manager.dispatch_next(_context())
@@ -849,8 +851,8 @@ def test_submit_database_busy_leaves_no_job_and_succeeds_after_lock_release(tmp_
     begin_attempted = threading.Event()
     original_connect = repo._connect
 
-    def connect_with_begin_observer():
-        connection = original_connect()
+    def connect_with_begin_observer(*, read_only=False):
+        connection = original_connect(read_only=read_only)
         connection.set_trace_callback(
             lambda statement: begin_attempted.set()
             if statement.strip().upper() == "BEGIN IMMEDIATE" else None

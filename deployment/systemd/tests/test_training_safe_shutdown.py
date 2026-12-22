@@ -531,6 +531,12 @@ class HostShutdownPolicyTests(unittest.TestCase):
         self.assertIn("scripts.verify_maintenance_quiescence", transition[-1])
         self.assertIn("TrainingJobManager.verify_maintenance_quiescence", transition[-1])
 
+    def test_unresolved_training_cannot_be_cleared_by_empty_verification(self):
+        result = SimpleNamespace(returncode=0, stdout='{"ok":true,"verified_unresolved":0}')
+        with patch.object(safe, "_run", return_value=result):
+            with self.assertRaises(safe.SafeStopError):
+                safe._assert_training_maintenance_safe(("UNRESOLVED",))
+
     def test_unresolved_training_requires_container_certificate_revalidation(self):
         result = SimpleNamespace(returncode=0, stdout='{"ok":true,"verified_unresolved":1}', stderr="")
         with patch.object(safe, "_run", return_value=result) as run:

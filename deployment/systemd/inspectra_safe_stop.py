@@ -259,7 +259,8 @@ def _assert_training_maintenance_safe(states: tuple[str, ...]) -> None:
     except (json.JSONDecodeError, UnicodeError) as exc:
         raise SafeStopError("unresolved training state has no verifiable maintenance disposition") from exc
     if (result.returncode or not isinstance(payload, dict) or payload.get("ok") is not True
-            or type(payload.get("verified_unresolved")) is not int):
+            or type(payload.get("verified_unresolved")) is not int
+            or payload["verified_unresolved"] < 1):
         raise SafeStopError("unresolved training state failed maintenance certificate revalidation")
 
 

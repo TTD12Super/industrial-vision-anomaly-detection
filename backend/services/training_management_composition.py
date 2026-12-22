@@ -90,14 +90,14 @@ class LocalTrainingDispatcher:
                         # may certify quiescence. Failure retains the active
                         # lease, so host shutdown cannot infer idleness.
                         records = self.manager.list(self.context, limit=100, offset=0)
-                        unresolved = [item for item in records if item.state == "UNRESOLVED"]
+                        for item in records:
+                            if item.state in {"STARTING", "RUNNING", "CANCEL_REQUESTED"}:
+                                self._observe_job(item)
                         self.manager.certify_maintenance_quiescence(
                             self.context, storage_uuid=__import__("os").environ.get(
                                 "INSPECTRA_STORAGE_UUID", ""))
-                        if unresolved or not any(item.state in {
-                                "STARTING", "RUNNING", "CANCEL_REQUESTED"} for item in records):
-                            self._lease.__exit__(None, None, None)
-                            self._lease = None
+                        self._lease.__exit__(None, None, None)
+                        self._lease = None
                         self._stop.wait(self.poll_seconds)
                         continue
                 if self._lease is None and self.lifecycle_gate is not None:

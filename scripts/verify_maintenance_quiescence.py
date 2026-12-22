@@ -11,7 +11,6 @@ from mvtec_system.training_jobs import (
     TrainingJobManager,
     TrainingJobPolicy,
     TrainingJobRepository,
-    local_operator_context,
 )
 from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig
 
@@ -32,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
         protected_roots=(), python_executable=__import__("pathlib").Path(
             settings.python_executable or sys.executable),
     ))
-    repository = TrainingJobRepository(root / "jobs.sqlite")
+    repository = TrainingJobRepository(root / "jobs.sqlite", historical_only=True)
     gate = LifecycleGate(root / "lifecycle")
     manager = TrainingJobManager(
         repository, supervisor, policy=TrainingJobPolicy(),

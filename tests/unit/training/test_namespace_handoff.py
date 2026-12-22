@@ -206,7 +206,7 @@ def _install_child_test_encoder():
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux inherited flock and procfs")
-def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp_path):
+def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp_path, monkeypatch):
     from PIL import Image
     from mvtec_system.data.dataset_import import DatasetImportLimits, DatasetImportRequest, import_dataset
     from mvtec_system.data.managed_validation import ManagedDatasetValidationRequest, validate_managed_dataset
@@ -216,6 +216,11 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
     database, workers, evidence, verifier = recovery
     handoff = IsolatedNamespaceHandoff(database, workers, verifier)
     handoff.handoff()
+    with monkeypatch.context() as env:
+        env.setenv("INSPECTRA_DEPLOYMENT_MODE", "protected_cloud")
+        with pytest.raises(QuiescenceEvidenceError, match="unavailable"):
+            with handoff.qualify_destination_for_test():
+                pytest.fail("protected cloud acquired isolated test authority")
     source = tmp_path / "source" / "fixture-category" / "train" / "good"
     source.mkdir(parents=True)
     for index in range(8):

@@ -408,7 +408,7 @@ class _Transaction:
             guard = self.repository.maintenance_lock.hold(exclusive=False)
             guard.__enter__()
             self._guard = guard
-            self.db = self.repository._connect(read_only=self.historical_read)
+            self.db = self.repository._connect(read_only=True) if self.historical_read else self.repository._connect()
             if self.historical_read:
                 self.db.execute("PRAGMA query_only=ON")
             self.db.execute("BEGIN" if self.historical_read else "BEGIN IMMEDIATE")
@@ -485,6 +485,8 @@ class TrainingJobManager:
     def _maintenance_attempt_evidence(self, row: sqlite3.Row, storage_uuid: str):
         worker_id = row["worker_execution_id"]
         worker_root = Path(self.supervisor.config.worker_root)
+        storage_identity = capture_storage_identity(
+            worker_root, worker_id, row["request_fingerprint"], storage_uuid)
         execution_dir = worker_root / "executions" / worker_id
         state = _read_json(execution_dir / "execution_state.json")
         if (state.get("worker_execution_id") != worker_id
@@ -503,18 +505,24 @@ class TrainingJobManager:
         if any(owner.get(key) != supervisor_identity.get(key) for key in identity_fields):
             raise QuiescenceEvidenceError("database and worker-state supervisor identities conflict")
         state_identity = state_fingerprint(self._maintenance_state_value(row))
-        storage_identity = capture_storage_identity(
-            worker_root, worker_id, row["request_fingerprint"], storage_uuid)
         return worker_root, state, worker_identity, supervisor_identity, storage_identity, state_identity
 
     def _maintenance_rows(self, db: sqlite3.Connection) -> list[sqlite3.Row]:
         active = db.execute(
-            "SELECT COUNT(*) FROM jobs WHERE namespace=? AND state IN (?,?,?)",
-            (self.namespace, JobState.STARTING.value, JobState.RUNNING.value,
+            "SELECT COUNT(*) FROM jobs WHERE state IN (?,?,?)",
+            (JobState.STARTING.value, JobState.RUNNING.value,
              JobState.CANCEL_REQUESTED.value),
         ).fetchone()[0]
         if active:
             raise QuiescenceEvidenceError("a non-unresolved training workload remains active")
+        if db.execute(
+            "SELECT 1 FROM attempts a LEFT JOIN jobs j ON j.job_id=a.job_id "
+            "WHERE a.state IN ('LAUNCHING','RUNNING','CANCEL_REQUESTED') OR "
+            "(a.state='UNRESOLVED' AND (j.job_id IS NULL OR j.namespace<>? OR j.state<>'UNRESOLVED')) "
+            "UNION ALL SELECT 1 FROM jobs WHERE state='UNRESOLVED' AND namespace<>? LIMIT 1",
+            (self.namespace, self.namespace),
+        ).fetchone():
+            raise QuiescenceEvidenceError("training evidence is active or outside the verified namespace")
         orphaned_jobs = db.execute(
             "SELECT COUNT(*) FROM jobs j WHERE j.namespace=? AND j.state=? AND NOT EXISTS ("
             "SELECT 1 FROM attempts a WHERE a.job_id=j.job_id AND a.state=?)",
@@ -562,7 +570,7 @@ class TrainingJobManager:
                         worker_root, _state, worker_identity, supervisor_identity, storage, state_id = \
                             self._maintenance_attempt_evidence(row, storage_uuid)
                         existing = db.execute(
-                            "SELECT certificate_json FROM maintenance_quiescence WHERE attempt_id=?",
+                            "SELECT certificate_json,certificate_sha256 FROM maintenance_quiescence WHERE attempt_id=?",
                             (row["attempt_id"],)).fetchone()
                         if existing is not None:
                             certificate = certificate_from_json(str(existing["certificate_json"]))
@@ -573,7 +581,8 @@ class TrainingJobManager:
                                 state_fingerprint=state_id, worker_identity=worker_identity,
                                 supervisor_identities=(supervisor_identity,),
                             )
-                            if (not verify_certificate(
+                            if (existing["certificate_sha256"] != certificate.certificate_sha256
+                                    or not verify_certificate(
                                         certificate, job_id=row["job_id"], attempt_id=row["attempt_id"],
                                         worker_execution_id=row["worker_execution_id"], namespace=row["namespace"],
                                         request_fingerprint=row["request_fingerprint"], storage_identity=storage,
@@ -617,9 +626,9 @@ class TrainingJobManager:
                 self._require_maintenance_gate_closed()
             lock = self._maintenance_namespace_lock(0.1)
             try:
-                db = self.repository._connect()
+                db = self.repository._connect(read_only=True)
                 try:
-                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("BEGIN")
                     self.repository._check_schema(db)
                     rows = self._maintenance_rows(db)
                     for row in rows:

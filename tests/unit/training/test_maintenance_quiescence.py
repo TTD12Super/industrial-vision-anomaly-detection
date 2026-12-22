@@ -211,22 +211,21 @@ def test_census_rejects_process_in_worker_namespace_after_cgroup_change(monkeypa
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires native Linux procfs")
-def test_real_linux_census_rejects_live_worker_and_surviving_descendant(tmp_path):
+def test_real_linux_census_rejects_descendant_in_different_session(tmp_path):
     from mvtec_system.training_worker import _posix_process_identity
 
     supervisor = _posix_process_identity(os.getpid())
     assert supervisor is not None
     child_code = (
         "import subprocess,sys; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'],"
-        "start_new_session=True); print(p.pid,flush=True)"
+        "start_new_session=True); print(p.pid,flush=True); sys.stdin.readline(); p.terminate(); p.wait(timeout=5)"
     )
-    child = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE,
+    child = subprocess.Popen([sys.executable, "-c", child_code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, text=True, close_fds=True)
-    descendant_pid = int(child.stdout.readline())
-    child.wait(timeout=5)
-    descendant_identity = _posix_process_identity(descendant_pid)
-    assert descendant_identity is not None
     try:
+        descendant_pid = int(child.stdout.readline())
+        descendant_identity = _posix_process_identity(descendant_pid)
+        assert descendant_identity is not None
         with pytest.raises(QuiescenceEvidenceError):
             create_certificate(
                 job_id="d" * 32, attempt_id="e" * 32, worker_execution_id="a" * 32,
@@ -235,8 +234,20 @@ def test_real_linux_census_rejects_live_worker_and_surviving_descendant(tmp_path
                 supervisor_identities=(supervisor,),
             )
     finally:
-        subprocess.run(["/bin/kill", "-TERM", str(descendant_pid)], timeout=3, check=False,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child.communicate(input="cleanup\n", timeout=8)
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "UNRESOLVED"])
+def test_maintenance_refuses_work_in_unverified_namespace(tmp_path, state):
+    from mvtec_system.training_jobs import TrainingJobManager, TrainingJobRepository
+
+    repository = TrainingJobRepository(tmp_path / "jobs.sqlite")
+    manager = TrainingJobManager(repository, object(), namespace="local")
+    with repository.transaction_scope() as db:
+        db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   ("job", "other", "owner", "key", "fingerprint", "{}", state, 1, "now", "now", None))
+        with pytest.raises(QuiescenceEvidenceError, match="training"):
+            manager._maintenance_rows(db)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires native Linux procfs")

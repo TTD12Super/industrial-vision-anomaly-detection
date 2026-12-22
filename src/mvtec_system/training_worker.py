@@ -29,6 +29,7 @@ from .classification.classifier import LinearClassifierConfig
 from .core.dinov2 import DINOv2Config
 from .data.managed_validation import DatasetValidationConfig
 from .training import TrainingConfig
+from .namespace_handoff import legacy_mutation, managed_worker_ledger
 from .training_orchestrator import (
     OrchestrationConfig,
     TrainingOrchestrationError,
@@ -1030,6 +1031,7 @@ class WorkerSupervisor:
         if unresolved:
             raise WorkerError("UNRESOLVED_PREVIOUS_EXECUTION", "An earlier worker execution is unresolved; no new worker was launched.")
 
+    @legacy_mutation(lambda self, *args, **kwargs: managed_worker_ledger(self.config.worker_root))
     def launch(self, import_id: str, validation_id: str, training_config: TrainingConfig | None = None, *, worker_execution_id: str | None = None, job_request_fingerprint: str | None = None) -> "TrainingWorkerHandle":
         training = training_config or TrainingConfig(batch_size=2)
         worker_root, managed, cache, python, protected = self._validate_roots()
@@ -1301,6 +1303,7 @@ class WorkerSupervisor:
         finally:
             mutex.close()
 
+    @legacy_mutation(lambda self, *args, **kwargs: managed_worker_ledger(self.config.worker_root))
     def reconcile(self, worker_execution_id: str) -> WorkerExecutionReceipt:
         """Safely reconcile one stopped execution while holding its namespace lock.
 
@@ -1680,6 +1683,7 @@ class TrainingWorkerHandle:
         state=self._state(); state.update(updates); state["updated_at_utc"]=_utc(); _atomic_json(self._state_path,state)
     def _set_error(self, code: str, message: str) -> None: self._update_state(error={"code":code,"message":message})
 
+    @legacy_mutation(lambda self, *args, **kwargs: managed_worker_ledger(self.supervisor.config.worker_root))
     def poll(self) -> WorkerExecutionReceipt:
         with self._lock:
             if self._finished: return self._finished
@@ -1723,6 +1727,7 @@ class TrainingWorkerHandle:
             if deadline is not None and time.monotonic()>=deadline: return result
             time.sleep(self.supervisor.config.monitor_interval_seconds)
 
+    @legacy_mutation(lambda self, *args, **kwargs: managed_worker_ledger(self.supervisor.config.worker_root))
     def request_stop(self, grace_seconds: float | None = None) -> WorkerExecutionReceipt:
         grace=self.supervisor.config.shutdown_grace_seconds if grace_seconds is None else grace_seconds
         if type(grace) not in (int,float) or grace<0: raise ValueError("grace_seconds must be nonnegative")
@@ -1837,6 +1842,7 @@ def inspect_worker(worker_root: Path, worker_id: str) -> dict[str, Any]:
     return response
 
 
+@legacy_mutation(lambda worker_root, *args, **kwargs: managed_worker_ledger(worker_root))
 def request_worker_stop(worker_root: Path, worker_id: str) -> dict[str, Any]:
     directory=_execution_directory(worker_root,worker_id)
     state=_read_json(directory/"execution_state.json")

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .artifact_bundles import verify_bundle_pair, verify_generic_bundle
+from .namespace_handoff import legacy_mutation
 
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -138,6 +139,7 @@ class ModelRegistry:
             raise ModelRegistryError("candidate receipt provenance is incomplete")
         return receipt, exact, patch
 
+    @legacy_mutation(lambda self, *args, **kwargs: self.database.parent / "jobs.sqlite")
     def register(self, model_id: str, version_id: str, candidate_relative_path: str | Path, *,
                  job_id: str | None = None, attempt_id: str | None = None) -> dict[str, Any]:
         model_id = self._validate_identifier(model_id, "model_id")
@@ -229,6 +231,7 @@ class ModelRegistry:
                 "integrity_state": "verified" if valid else "invalid_or_changed",
                 "deployment_authorized": False}
 
+    @legacy_mutation(lambda self, *args, **kwargs: self.database.parent / "jobs.sqlite")
     def associate_evaluation(self, model_id: str, version_id: str, evaluation_id: str,
                              receipt: dict[str, Any]) -> dict[str, Any]:
         self._validate_identifier(evaluation_id, "evaluation_id")

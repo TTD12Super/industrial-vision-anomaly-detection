@@ -39,13 +39,13 @@ from .training_worker import (
 from .maintenance_quiescence import (
     QuiescenceCertificate,
     QuiescenceEvidenceError,
-    MaintenanceWriterLock,
     capture_storage_identity,
     certificate_from_json,
     create_certificate,
     state_fingerprint,
     verify_certificate,
 )
+from .namespace_handoff import HANDOFF_SCHEMA, ISOLATED_SCHEMA, application_writer_lock
 
 
 JOB_SCHEMA_VERSION = 1
@@ -184,6 +184,9 @@ def _writer_coordinated(method):
     def wrapped(self, *args, **kwargs):
         with self.repository.maintenance_lock.hold(
                 exclusive=False, timeout_seconds=self.policy.busy_timeout_seconds):
+            if method.__name__ not in {"get", "list"}:
+                with self.repository.transaction_scope():
+                    pass
             return method(self, *args, **kwargs)
     return wrapped
 
@@ -191,22 +194,39 @@ def _writer_coordinated(method):
 class TrainingJobRepository:
     """Transactional SQLite store. Database and WAL must be local trusted storage."""
 
-    def __init__(self, database: Path, *, busy_timeout_seconds: float = 5.0) -> None:
+    def __init__(self, database: Path, *, busy_timeout_seconds: float = 5.0,
+                 historical_only: bool = False) -> None:
         self.database = Path(database).expanduser().absolute()
-        self.database.parent.mkdir(parents=True, exist_ok=True)
         self.busy_timeout_seconds = busy_timeout_seconds
-        self.maintenance_lock = MaintenanceWriterLock(self.database.parent / ".inspectra-maintenance-writers.lock")
-        with self.maintenance_lock.hold(exclusive=True, timeout_seconds=max(30.0, busy_timeout_seconds)):
-            self._initialize()
+        self.historical_only = historical_only
+        self.maintenance_lock = application_writer_lock(self.database)
+        if historical_only:
+            with self.transaction_scope(historical_read=True):
+                pass
+        else:
+            self.database.parent.mkdir(parents=True, exist_ok=True)
+            with self.maintenance_lock.hold(exclusive=True, timeout_seconds=max(30.0, busy_timeout_seconds)):
+                self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database, timeout=self.busy_timeout_seconds,
+    def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
+        if self.historical_only and not read_only:
+            raise JobError("EXECUTION_AUTHORITY_REQUIRED", "Historical training storage is read only.")
+        target = self.database.as_uri() + "?mode=ro" if read_only else self.database
+        connection = sqlite3.connect(target, uri=read_only, timeout=self.busy_timeout_seconds,
                                      isolation_level=None, check_same_thread=False)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_seconds * 1000)}")
         connection.execute("PRAGMA synchronous=FULL")
         return connection
+
+    @staticmethod
+    def _check_schema(db: sqlite3.Connection, *, historical_read: bool = False) -> None:
+        row = db.execute("SELECT value FROM job_meta WHERE key='schema'").fetchone()
+        if row is not None and (row[0] == JOB_DB_SCHEMA
+                                or historical_read and row[0] in {HANDOFF_SCHEMA, ISOLATED_SCHEMA}):
+            return
+        raise JobError("UNSUPPORTED_DATABASE_SCHEMA", "Training job database schema is unsupported for this operation.")
 
     def _initialize(self) -> None:
         connection = self._connect()
@@ -268,15 +288,15 @@ class TrainingJobRepository:
         finally:
             connection.close()
 
-    def transaction_scope(self):
-        return _Transaction(self)
+    def transaction_scope(self, *, historical_read: bool = False):
+        return _Transaction(self, historical_read=historical_read)
 
     def get_job_row(self, job_id: str) -> sqlite3.Row | None:
-        with self.transaction_scope() as db:
+        with self.transaction_scope(historical_read=True) as db:
             return db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
 
     def attempts_for(self, job_id: str) -> tuple[dict[str, Any], ...]:
-        with self.transaction_scope() as db:
+        with self.transaction_scope(historical_read=True) as db:
             rows = db.execute("SELECT * FROM attempts WHERE job_id=? ORDER BY ordinal", (job_id,)).fetchall()
         return tuple(_attempt_dict(row) for row in rows)
 
@@ -368,8 +388,9 @@ class TrainingJobRepository:
 
 
 class _Transaction:
-    def __init__(self, repository: TrainingJobRepository) -> None:
+    def __init__(self, repository: TrainingJobRepository, *, historical_read: bool = False) -> None:
         self.repository = repository
+        self.historical_read = historical_read
         self.db: sqlite3.Connection | None = None
         self._guard = None
 
@@ -378,8 +399,11 @@ class _Transaction:
             guard = self.repository.maintenance_lock.hold(exclusive=False)
             guard.__enter__()
             self._guard = guard
-            self.db = self.repository._connect()
-            self.db.execute("BEGIN IMMEDIATE")
+            self.db = self.repository._connect(read_only=self.historical_read)
+            if self.historical_read:
+                self.db.execute("PRAGMA query_only=ON")
+            self.db.execute("BEGIN" if self.historical_read else "BEGIN IMMEDIATE")
+            self.repository._check_schema(self.db, historical_read=self.historical_read)
             return self.db
         except sqlite3.OperationalError as exc:
             if self.db is not None:
@@ -521,6 +545,7 @@ class TrainingJobManager:
                 db = self.repository._connect()
                 try:
                     db.execute("BEGIN IMMEDIATE")
+                    self.repository._check_schema(db)
                     rows = self._maintenance_rows(db)
                     for row in rows:
                         if row["job_state"] != JobState.UNRESOLVED.value or row["attempt_state"] != AttemptState.UNRESOLVED.value:
@@ -586,6 +611,7 @@ class TrainingJobManager:
                 db = self.repository._connect()
                 try:
                     db.execute("BEGIN IMMEDIATE")
+                    self.repository._check_schema(db)
                     rows = self._maintenance_rows(db)
                     for row in rows:
                         if row["job_state"] != JobState.UNRESOLVED.value or row["attempt_state"] != AttemptState.UNRESOLVED.value:
@@ -701,7 +727,7 @@ class TrainingJobManager:
         self._authorize(context, "list")
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise JobError("INVALID_PAGINATION", "List limit must be 1–100 and offset must be nonnegative.")
-        with self.repository.transaction_scope() as db:
+        with self.repository.transaction_scope(historical_read=True) as db:
             if "admin" in context.operations:
                 rows = db.execute("SELECT * FROM jobs WHERE namespace=? ORDER BY sequence,job_id LIMIT ? OFFSET ?", (self.namespace, limit, offset)).fetchall()
             else:

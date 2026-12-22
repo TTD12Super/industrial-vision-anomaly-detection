@@ -107,3 +107,17 @@ fence and an authority-aware integration before any real cutover. A fresh
 worker directory alone does not provide that fence. The isolated authority
 lease is a testable admission boundary, not a production training entrypoint.
 Restoration must preserve both the ledger and its exclusive writer fence.
+
+The application now rechecks the ledger schema under the writer lock before
+manager mutations. Read-only history access remains available after migration.
+Managed-root worker launch, reconciliation and stop, plus registry writes
+and activation changes, refuse a migrated ledger at their mutation boundary.
+Restoring the already deployed model remains a separate read path.
+
+These checks intentionally deny execution against the migrated schema. The
+isolated handoff lease has no application adapter that can delegate authority
+to a child process or validate candidate provenance in a destination namespace.
+Standalone tools pointed outside the managed ledger layout and older binaries
+also require infrastructure writer exclusion. Keep production activation
+disabled until these paths are covered by the source fence and verified
+restoration strategy.

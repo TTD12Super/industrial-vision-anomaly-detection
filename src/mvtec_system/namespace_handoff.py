@@ -6,17 +6,74 @@ independently establish the source fence and keep it in force across restart.
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from functools import wraps
 import json
 from pathlib import Path
 import re
 import sqlite3
 import stat
+import threading
+import weakref
 
 from .maintenance_quiescence import MaintenanceWriterLock, QuiescenceEvidenceError
 
 
 ISOLATED_SCHEMA = "inspectra-training-jobs-isolated-recovery-v1"
 HANDOFF_SCHEMA = "inspectra-training-jobs-authority-v1"
+_LEGACY_SCHEMA = "inspectra-training-jobs-v1"
+_LOCKS = weakref.WeakValueDictionary()
+_LOCKS_GUARD = threading.Lock()
+
+
+def application_writer_lock(database: Path) -> MaintenanceWriterLock:
+    path = Path(database).absolute().parent.resolve() / ".inspectra-maintenance-writers.lock"
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(path)
+        if lock is None:
+            lock = MaintenanceWriterLock(path)
+            _LOCKS[path] = lock
+        return lock
+
+
+@contextmanager
+def legacy_mutation_guard(database: Path):
+    """Fence existing application clients on the standard management ledger."""
+    with application_writer_lock(database).hold(timeout_seconds=1):
+        try:
+            IsolatedNamespaceHandoff._node(database, directory=False)
+        except FileNotFoundError:
+            yield
+            return
+        db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)
+        try:
+            schema = db.execute("SELECT value FROM job_meta WHERE key='schema'").fetchone()
+        finally:
+            db.close()
+        if schema != (_LEGACY_SCHEMA,):
+            raise QuiescenceEvidenceError("execution authority is unavailable to this application entrypoint")
+        yield
+
+
+def legacy_mutation(database_for):
+    def decorate(method):
+        @wraps(method)
+        def guarded(*args, **kwargs):
+            database = database_for(*args, **kwargs)
+            if database is None:
+                return method(*args, **kwargs)
+            with legacy_mutation_guard(database):
+                return method(*args, **kwargs)
+        return guarded
+    return decorate
+
+
+def managed_worker_ledger(worker_root: Path) -> Path | None:
+    root = Path(worker_root).absolute().resolve(strict=False)
+    if root.name == "workers":
+        return root.parent / "jobs.sqlite"
+    if root.parent.name == "workers":
+        return root.parent.parent / "jobs.sqlite"
+    return None
 
 
 @dataclass(frozen=True)

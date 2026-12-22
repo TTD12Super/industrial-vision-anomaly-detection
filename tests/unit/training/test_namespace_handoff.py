@@ -113,3 +113,47 @@ def test_active_attempt_blocks_handoff_even_when_job_is_unresolved(recovery):
         db.execute("UPDATE attempts SET state='RUNNING'")
     with pytest.raises(QuiescenceEvidenceError, match="active or conflicting"):
         IsolatedNamespaceHandoff(database, workers, verifier).handoff()
+
+
+def test_open_application_clients_lose_mutation_access_but_history_remains_readable(recovery):
+    from mvtec_system.model_registry import ModelRegistry
+    from mvtec_system.training_jobs import TrainingJobManager, TrainingJobRequest, local_operator_context
+    from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig
+    from scripts.run_training_worker import main as worker_main
+
+    database, workers, _, verifier = recovery
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE job_meta SET value='inspectra-training-jobs-v1' WHERE key='schema'")
+    repo = TrainingJobRepository(database)
+    config = WorkerSupervisorConfig(workers / "legacy", workers, workers, ())
+    supervisor = WorkerSupervisor(config)
+    manager = TrainingJobManager(repo, supervisor, namespace="legacy")
+    context = local_operator_context("owner", "legacy")
+    registry = ModelRegistry(database.parent / "registry.sqlite", workers / "legacy")
+    manager._validate_request = lambda _request: ({}, "synthetic")
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE job_meta SET value=? WHERE key='schema'", (ISOLATED_SCHEMA,))
+    IsolatedNamespaceHandoff(database, workers, verifier).handoff()
+
+    for operation in (
+        lambda: manager.submit(context, TrainingJobRequest("a" * 32, "b" * 32, "new")),
+        lambda: manager.retry(context, "job"),
+        lambda: manager.dispatch_next(context),
+        lambda: manager.refresh(context, "job"),
+        lambda: manager.reconcile_job(context, "job"),
+    ):
+        with pytest.raises(JobError, match="schema is unsupported"):
+            operation()
+    assert manager.get(context, "job").state == "UNRESOLVED"
+    assert manager.list(context)[0].attempts[0]["state"] == "UNRESOLVED"
+    history = TrainingJobRepository(database, historical_only=True)
+    assert history.get_job_row("job")["error_json"] == '{"code":"HISTORICAL_UNKNOWN"}'
+    with pytest.raises(QuiescenceEvidenceError, match="authority"):
+        supervisor.launch("a" * 32, "b" * 32)
+    with pytest.raises(QuiescenceEvidenceError, match="authority"):
+        registry.register("model", "version", "candidate")
+    assert worker_main([
+        "run", "--worker-root", str(workers / "legacy"), "--managed-root", str(workers),
+        "--torch-hub-cache", str(workers), "--protected-root", str(workers),
+        "--import-id", "a" * 32, "--validation-id", "b" * 32,
+    ]) == 2

@@ -67,6 +67,13 @@ class LocalTrainingDispatcher:
         try:
             self.manager.recover(self.context)
             self.manager.reconcile_all(self.context)
+            if self.lifecycle_gate is not None:
+                gate_state = self.lifecycle_gate.state()
+                if (gate_state.get("status") == "CLOSING"
+                        and gate_state.get("purpose") == "release_maintenance"):
+                    self.manager.certify_maintenance_quiescence(
+                        self.context, storage_uuid=__import__("os").environ.get(
+                            "INSPECTRA_STORAGE_UUID", ""))
         finally:
             if lease is not None:
                 lease.__exit__(None, None, None)
@@ -76,6 +83,23 @@ class LocalTrainingDispatcher:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
+                if self._lease is not None and self.lifecycle_gate is not None:
+                    gate_state = self.lifecycle_gate.state()
+                    if gate_state.get("status") == "CLOSING":
+                        # A closed gate is the only point at which the observer
+                        # may certify quiescence. Failure retains the active
+                        # lease, so host shutdown cannot infer idleness.
+                        records = self.manager.list(self.context, limit=100, offset=0)
+                        unresolved = [item for item in records if item.state == "UNRESOLVED"]
+                        self.manager.certify_maintenance_quiescence(
+                            self.context, storage_uuid=__import__("os").environ.get(
+                                "INSPECTRA_STORAGE_UUID", ""))
+                        if unresolved or not any(item.state in {
+                                "STARTING", "RUNNING", "CANCEL_REQUESTED"} for item in records):
+                            self._lease.__exit__(None, None, None)
+                            self._lease = None
+                        self._stop.wait(self.poll_seconds)
+                        continue
                 if self._lease is None and self.lifecycle_gate is not None:
                     self._lease = self.lifecycle_gate.admit()
                     self._lease.__enter__()
@@ -274,10 +298,12 @@ def compose_training_management(settings: Any) -> tuple[TrainingManagementServic
         cpu_threads=2,
     )
     supervisor = WorkerSupervisor(supervisor_config)
+    lifecycle_gate = (LifecycleGate(root / "lifecycle")
+                      if getattr(settings, "deployment_mode", "local") == "protected_cloud" else None)
     jobs = TrainingJobManager(
         TrainingJobRepository(root / "jobs.sqlite"), supervisor,
         policy=TrainingJobPolicy(maximum_queued_jobs=10, maximum_active_workers=1, maximum_attempts=3),
-        namespace=settings.training_namespace,
+        namespace=settings.training_namespace, lifecycle_gate=lifecycle_gate,
     )
     progress = TrainingProgressService(jobs)
     registry = ModelRegistry(root / "registry.sqlite", worker_root)
@@ -300,8 +326,6 @@ def compose_training_management(settings: Any) -> tuple[TrainingManagementServic
 
     evaluator = CandidateEvaluator(encoder_factory, protected_roots=protected,
                                    evaluation_root=root / "evaluations")
-    lifecycle_gate = (LifecycleGate(root / "lifecycle")
-                      if getattr(settings, "deployment_mode", "local") == "protected_cloud" else None)
     evaluation = BoundedEvaluationExecutor(evaluator, maximum_pending=1, lifecycle_gate=lifecycle_gate)
     allowlist = {
         (model_id, version_id): (exact_sha, patch_sha)

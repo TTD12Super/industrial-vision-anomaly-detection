@@ -1,15 +1,20 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import os
+import subprocess
+import sys
 
 import pytest
 
 from mvtec_system.maintenance_quiescence import (
+    MaintenanceWriterLock,
     ProcessObservation,
     QuiescenceEvidenceError,
     capture_storage_identity,
-    create_certificate,
+    _seal_certificate,
     verify_certificate,
+    create_certificate,
 )
 
 
@@ -19,10 +24,10 @@ def _evidence(tmp_path, *, processes=(), complete=True):
     (root / "candidates").mkdir()
     storage = capture_storage_identity(root, "a" * 32, "b" * 64, "test-ebs-uuid")
     observation = ProcessObservation("boot-1", "2026-12-22T00:00:00Z", "c" * 64, complete, tuple(processes))
-    certificate = create_certificate(
+    certificate = _seal_certificate(
         job_id="d" * 32, attempt_id="e" * 32, worker_execution_id="a" * 32,
         namespace="prod", request_fingerprint="b" * 64, storage_identity=storage,
-        state_fingerprint="f" * 64, observation=observation,
+        state_fingerprint="f" * 64, observation=observation, test_only=True,
     )
     return root, storage, observation, certificate
 
@@ -53,9 +58,9 @@ def test_live_unknown_or_descendant_process_blocks_certificate(tmp_path, process
     storage = capture_storage_identity(root, "a" * 32, "b" * 64, "test-ebs-uuid")
     observation = ProcessObservation("boot-1", "2026-12-22T00:00:00Z", "c" * 64, complete, processes)
     with pytest.raises(QuiescenceEvidenceError):
-        create_certificate(job_id="d" * 32, attempt_id="e" * 32, worker_execution_id="a" * 32,
+        _seal_certificate(job_id="d" * 32, attempt_id="e" * 32, worker_execution_id="a" * 32,
                            namespace="prod", request_fingerprint="b" * 64, storage_identity=storage,
-                           state_fingerprint="f" * 64, observation=observation)
+                           state_fingerprint="f" * 64, observation=observation, test_only=True)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -73,10 +78,11 @@ def test_malformed_or_tampered_certificate_fails_closed(tmp_path):
     assert not _verify(None, storage)
     assert not _verify(replace(cert, certificate_sha256="0" * 64), storage)
     with pytest.raises(QuiescenceEvidenceError):
-        create_certificate(job_id="bad", attempt_id="e" * 32, worker_execution_id="a" * 32,
+        _seal_certificate(job_id="bad", attempt_id="e" * 32, worker_execution_id="a" * 32,
                            namespace="prod", request_fingerprint="b" * 64, storage_identity=storage,
                            state_fingerprint="f" * 64,
-                           observation=ProcessObservation("boot-1", "now", "c" * 64, True, ()))
+                           observation=ProcessObservation("boot-1", "now", "c" * 64, True, ()),
+                           test_only=True)
 
 
 def test_restart_or_changed_process_snapshot_invalidates_certificate(tmp_path):
@@ -151,3 +157,178 @@ def test_redirected_storage_parent_fails_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "resolve", redirected_resolve)
     with pytest.raises(QuiescenceEvidenceError):
         capture_storage_identity(root, "a" * 32, "b" * 64, "test-ebs-uuid")
+
+
+def test_observer_writer_lock_excludes_other_process_with_bounded_timeout(tmp_path):
+    path = tmp_path / "writer.lock"
+    source = Path(__file__).resolve().parents[3] / "src/mvtec_system/maintenance_quiescence.py"
+    code = (
+        "import importlib.util,sys; from pathlib import Path; source=Path(r'" + str(source) + "'); "
+        "spec=importlib.util.spec_from_file_location('quiescence_test_module',source); "
+        "module=importlib.util.module_from_spec(spec); sys.modules[spec.name]=module; spec.loader.exec_module(module); "
+        "lock=module.MaintenanceWriterLock(Path(r'" + str(path) + "')); "
+        "\ntry:\n with lock.hold(timeout_seconds=0.25): print('acquired')\n"
+        "except module.QuiescenceEvidenceError: print('blocked')"
+    )
+    lock = MaintenanceWriterLock(path)
+    with lock.hold(exclusive=True):
+        started = __import__("time").monotonic()
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                timeout=3, check=False)
+        elapsed = __import__("time").monotonic() - started
+        assert result.returncode == 0 and result.stdout.strip() == "blocked"
+        assert 0.2 <= elapsed < 1.5
+    released = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                              timeout=3, check=False)
+    assert released.returncode == 0 and released.stdout.strip() == "acquired"
+
+
+def test_census_rejects_process_in_worker_namespace_after_cgroup_change(monkeypatch):
+    from mvtec_system import maintenance_quiescence as module
+    boot_id = "boot-test"
+    cgroups = ("0::/inspectra/backend",)
+    current = {"pid": os.getpid(), "ppid": 1, "process_group": os.getpid(),
+               "session": os.getpid(), "start_ticks": 10, "cgroups": cgroups,
+               "pid_namespace": 42}
+    supervisor = current | {"boot_id": boot_id, "executable": "/usr/bin/python"}
+    moved_descendant = dict(current)
+    moved_descendant.update(
+        pid=os.getpid() + 100_000,
+        ppid=os.getpid(), process_group=os.getpid() + 1, session=os.getpid() + 1,
+        start_ticks=11, cgroups=("0::/inspectra/backend/child",),
+    )
+    monkeypatch.setattr(
+        module, "_read_process_table",
+        lambda: ({os.getpid(): current, moved_descendant["pid"]: moved_descendant}, boot_id),
+    )
+    worker = dict(supervisor)
+    worker.update(pid=os.getpid() + 200_000, start_ticks=12)
+
+    observation = module.collect_process_observation(
+        worker_identity=worker, supervisor_identities=(supervisor,))
+    assert observation.scope_complete
+    assert observation.relevant_processes == (moved_descendant,)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires native Linux procfs")
+def test_real_linux_census_rejects_live_worker_and_surviving_descendant(tmp_path):
+    from mvtec_system.training_worker import _posix_process_identity
+
+    supervisor = _posix_process_identity(os.getpid())
+    assert supervisor is not None
+    child_code = (
+        "import subprocess,sys; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'],"
+        "start_new_session=True); print(p.pid,flush=True)"
+    )
+    child = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, close_fds=True)
+    descendant_pid = int(child.stdout.readline())
+    child.wait(timeout=5)
+    descendant_identity = _posix_process_identity(descendant_pid)
+    assert descendant_identity is not None
+    try:
+        with pytest.raises(QuiescenceEvidenceError):
+            create_certificate(
+                job_id="d" * 32, attempt_id="e" * 32, worker_execution_id="a" * 32,
+                namespace="prod", request_fingerprint="b" * 64, storage_identity="c" * 64,
+                state_fingerprint="f" * 64, worker_identity=descendant_identity,
+                supervisor_identities=(supervisor,),
+            )
+    finally:
+        subprocess.run(["/bin/kill", "-TERM", str(descendant_pid)], timeout=3, check=False,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires native Linux procfs")
+def test_real_linux_census_allows_confirmed_terminated_worker():
+    from mvtec_system.training_worker import _posix_process_identity
+
+    supervisor = _posix_process_identity(os.getpid())
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(.2)"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    worker = _posix_process_identity(child.pid)
+    assert supervisor is not None and worker is not None
+    child.wait(timeout=5)
+    certificate = create_certificate(
+        job_id="d" * 32, attempt_id="e" * 32, worker_execution_id="a" * 32,
+        namespace="prod", request_fingerprint="b" * 64, storage_identity="c" * 64,
+        state_fingerprint="f" * 64, worker_identity=worker,
+        supervisor_identities=(supervisor,),
+    )
+    assert certificate.process_observation.scope_complete
+    assert not certificate.process_observation.relevant_processes
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires native Linux procfs")
+def test_real_linux_census_rejects_incomplete_proc_visibility(monkeypatch):
+    from mvtec_system import maintenance_quiescence as module
+    from mvtec_system.training_worker import _posix_process_identity
+
+    supervisor = _posix_process_identity(os.getpid())
+    assert supervisor is not None
+    monkeypatch.setattr(module, "_proc_record", lambda _pid: (_ for _ in ()).throw(PermissionError("hidden")))
+    worker = dict(supervisor)
+    worker.update(pid=2_000_000_000, process_group=2_000_000_000, session=2_000_000_000, start_ticks=1)
+    with pytest.raises(QuiescenceEvidenceError):
+        module.collect_process_observation(worker_identity=worker, supervisor_identities=(supervisor,))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires native Linux process and flock behavior")
+def test_maintenance_certificate_allows_maintenance_but_keeps_job_unresolved(tmp_path):
+    from mvtec_system.training_jobs import (
+        JobError, JobState, TrainingJobManager, TrainingJobPolicy,
+        TrainingJobRepository, local_operator_context,
+    )
+    from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig, _current_process_identity
+
+    class ClosedGate:
+        @staticmethod
+        def state():
+            return {"status": "CLOSING", "purpose": "release_maintenance"}
+
+    worker_root, managed, cache = (tmp_path / "workers", tmp_path / "managed", tmp_path / "cache")
+    for path in (worker_root / "executions", worker_root / "candidates", managed, cache):
+        path.mkdir(parents=True, exist_ok=True)
+    supervisor = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=worker_root, managed_root=managed, torch_hub_cache=cache,
+        protected_roots=(), minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    repo = TrainingJobRepository(tmp_path / "jobs.sqlite")
+    manager = TrainingJobManager(repo, supervisor, policy=TrainingJobPolicy(),
+                                 namespace="test-ns", lifecycle_gate=ClosedGate())
+    context = local_operator_context("test-operator", "test-ns")
+    job_id, attempt_id, worker_id, fingerprint = "d" * 32, "e" * 32, "a" * 32, "b" * 64
+    owner = _current_process_identity()
+    worker = dict(owner)
+    worker.update(pid=2_000_000_000, start_ticks=1,
+                  process_group=2_000_000_000, session=2_000_000_000)
+    now = "2026-12-22T00:00:00+00:00"
+    request_json = json.dumps({"import_id": "1" * 32, "validation_id": "2" * 32,
+                               "training_config": {"batch_size": 2}})
+    with repo.transaction_scope() as db:
+        db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (job_id, "test-ns", "test-operator", "job-key", fingerprint, request_json,
+                    "UNRESOLVED", 1, now, now, json.dumps({"code": "ORPHAN_RECONCILIATION_REQUIRED"})))
+        db.execute(
+            "INSERT INTO attempts(attempt_id,job_id,ordinal,state,worker_execution_id,request_fingerprint,"
+            "launch_owner_json,created_at_utc,updated_at_utc,error_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (attempt_id, job_id, 1, "UNRESOLVED", worker_id, fingerprint, json.dumps(owner), now, now,
+             json.dumps({"code": "ORPHAN_RECONCILIATION_REQUIRED"})),
+        )
+    execution = worker_root / "executions" / worker_id
+    execution.mkdir()
+    (execution / "request.json").write_text(json.dumps({
+        "worker_execution_id": worker_id, "request_fingerprint": fingerprint}), encoding="utf-8")
+    (execution / "execution_state.json").write_text(json.dumps({
+        "worker_execution_id": worker_id, "request_fingerprint": fingerprint,
+        "namespace_id": supervisor._namespace_id, "supervisor_identity": owner,
+        "process_identity": worker,
+    }), encoding="utf-8")
+
+    assert manager.certify_maintenance_quiescence(context, storage_uuid="test-ebs-uuid") == 1
+    assert manager.verify_maintenance_quiescence(storage_uuid="test-ebs-uuid") == 1
+    assert repo.get_job_row(job_id)["state"] == JobState.UNRESOLVED
+    with pytest.raises(JobError):
+        manager.retry(context, job_id)
+    with pytest.raises(JobError):
+        manager.dispatch_next(context)

@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 import hashlib
+from functools import wraps
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,9 @@ from typing import Any
 
 from .training import TrainingConfig
 from .training_worker import (
+    _NamespaceLock,
+    _mutex_name,
+    _read_json,
     TrainingWorkerHandle,
     WorkerError,
     WorkerExecutionReceipt,
@@ -35,6 +39,10 @@ from .training_worker import (
 from .maintenance_quiescence import (
     QuiescenceCertificate,
     QuiescenceEvidenceError,
+    MaintenanceWriterLock,
+    capture_storage_identity,
+    certificate_from_json,
+    create_certificate,
     state_fingerprint,
     verify_certificate,
 )
@@ -170,6 +178,16 @@ def _json_object(value: str) -> dict[str, Any]:
     return result
 
 
+def _writer_coordinated(method):
+    """Hold observer/writer coordination across state and worker operations."""
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self.repository.maintenance_lock.hold(
+                exclusive=False, timeout_seconds=self.policy.busy_timeout_seconds):
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
 class TrainingJobRepository:
     """Transactional SQLite store. Database and WAL must be local trusted storage."""
 
@@ -177,7 +195,9 @@ class TrainingJobRepository:
         self.database = Path(database).expanduser().absolute()
         self.database.parent.mkdir(parents=True, exist_ok=True)
         self.busy_timeout_seconds = busy_timeout_seconds
-        self._initialize()
+        self.maintenance_lock = MaintenanceWriterLock(self.database.parent / ".inspectra-maintenance-writers.lock")
+        with self.maintenance_lock.hold(exclusive=True, timeout_seconds=max(30.0, busy_timeout_seconds)):
+            self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database, timeout=self.busy_timeout_seconds,
@@ -268,6 +288,8 @@ class TrainingJobRepository:
         """
         if not isinstance(certificate, QuiescenceCertificate):
             raise QuiescenceEvidenceError("typed quiescence evidence is required")
+        if certificate._authority is None:
+            raise QuiescenceEvidenceError("persisted certificate lacks an internally collected process census")
         observation = certificate.process_observation
         if not verify_certificate(
             certificate, job_id=certificate.job_id, attempt_id=certificate.attempt_id,
@@ -349,16 +371,28 @@ class _Transaction:
     def __init__(self, repository: TrainingJobRepository) -> None:
         self.repository = repository
         self.db: sqlite3.Connection | None = None
+        self._guard = None
 
     def __enter__(self) -> sqlite3.Connection:
         try:
+            guard = self.repository.maintenance_lock.hold(exclusive=False)
+            guard.__enter__()
+            self._guard = guard
             self.db = self.repository._connect()
             self.db.execute("BEGIN IMMEDIATE")
             return self.db
         except sqlite3.OperationalError as exc:
             if self.db is not None:
                 self.db.close()
+            if self._guard is not None:
+                self._guard.__exit__(type(exc), exc, exc.__traceback__)
             raise JobError("DATABASE_BUSY", "Training job storage is busy; retry the explicit operation.") from exc
+        except BaseException as exc:
+            if self.db is not None:
+                self.db.close()
+            if self._guard is not None:
+                self._guard.__exit__(type(exc), exc, exc.__traceback__)
+            raise
 
     def __exit__(self, kind, value, traceback) -> bool:
         assert self.db is not None
@@ -366,6 +400,8 @@ class _Transaction:
             self.db.rollback() if kind else self.db.commit()
         finally:
             self.db.close()
+            if self._guard is not None:
+                self._guard.__exit__(kind, value, traceback)
         if kind and isinstance(value, sqlite3.OperationalError):
             raise JobError("DATABASE_BUSY", "Training job storage operation could not complete.") from value
         return False
@@ -386,13 +422,206 @@ class TrainingJobManager:
     """Persistent queue and lifecycle coordination around a WorkerSupervisor."""
 
     def __init__(self, repository: TrainingJobRepository, supervisor: WorkerSupervisor,
-                 *, policy: TrainingJobPolicy = TrainingJobPolicy(), namespace: str = "default") -> None:
+                 *, policy: TrainingJobPolicy = TrainingJobPolicy(), namespace: str = "default",
+                 lifecycle_gate: Any | None = None) -> None:
         self.repository = repository
         self.supervisor = supervisor
         self.policy = policy
         self.namespace = namespace
+        self.lifecycle_gate = lifecycle_gate
         self._handles: dict[str, TrainingWorkerHandle] = {}
         self._lock = threading.RLock()
+
+    @staticmethod
+    def _maintenance_state_value(row: sqlite3.Row) -> dict[str, Any]:
+        return {key: row[key] for key in (
+            "attempt_id", "job_id", "ordinal", "attempt_state", "worker_execution_id",
+            "request_fingerprint", "attempt_created_at_utc", "attempt_updated_at_utc",
+            "completed_at_utc", "result_json", "attempt_error_json", "candidate_integrity",
+            "event_sequence", "job_state", "namespace", "job_updated_at_utc", "job_error_json",
+        )}
+
+    def _require_maintenance_gate_closed(self) -> None:
+        if self.lifecycle_gate is None:
+            raise QuiescenceEvidenceError("host lifecycle gate is not configured")
+        state = self.lifecycle_gate.state()
+        if (state.get("status") != "CLOSING"
+                or state.get("purpose") not in {"scheduled_shutdown", "release_maintenance"}):
+            raise QuiescenceEvidenceError("maintenance evidence requires a closed host lifecycle gate")
+
+    def _maintenance_attempt_evidence(self, row: sqlite3.Row, storage_uuid: str):
+        worker_id = row["worker_execution_id"]
+        worker_root = Path(self.supervisor.config.worker_root)
+        execution_dir = worker_root / "executions" / worker_id
+        state = _read_json(execution_dir / "execution_state.json")
+        if (state.get("worker_execution_id") != worker_id
+                or state.get("request_fingerprint") != row["request_fingerprint"]
+                or state.get("namespace_id") != self.supervisor._namespace_id):
+            raise QuiescenceEvidenceError("worker state identity does not match the unresolved database attempt")
+        try:
+            owner = json.loads(row["launch_owner_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise QuiescenceEvidenceError("persisted supervisor launch identity is malformed") from exc
+        supervisor_identity = state.get("supervisor_identity")
+        worker_identity = state.get("process_identity")
+        if not isinstance(owner, dict) or not isinstance(supervisor_identity, dict) or not isinstance(worker_identity, dict):
+            raise QuiescenceEvidenceError("worker or supervisor process identity is missing")
+        identity_fields = ("pid", "start_ticks", "boot_id", "process_group", "session", "cgroups", "pid_namespace")
+        if any(owner.get(key) != supervisor_identity.get(key) for key in identity_fields):
+            raise QuiescenceEvidenceError("database and worker-state supervisor identities conflict")
+        state_identity = state_fingerprint(self._maintenance_state_value(row))
+        storage_identity = capture_storage_identity(
+            worker_root, worker_id, row["request_fingerprint"], storage_uuid)
+        return worker_root, state, worker_identity, supervisor_identity, storage_identity, state_identity
+
+    def _maintenance_rows(self, db: sqlite3.Connection) -> list[sqlite3.Row]:
+        active = db.execute(
+            "SELECT COUNT(*) FROM jobs WHERE namespace=? AND state IN (?,?,?)",
+            (self.namespace, JobState.STARTING.value, JobState.RUNNING.value,
+             JobState.CANCEL_REQUESTED.value),
+        ).fetchone()[0]
+        if active:
+            raise QuiescenceEvidenceError("a non-unresolved training workload remains active")
+        orphaned_jobs = db.execute(
+            "SELECT COUNT(*) FROM jobs j WHERE j.namespace=? AND j.state=? AND NOT EXISTS ("
+            "SELECT 1 FROM attempts a WHERE a.job_id=j.job_id AND a.state=?)",
+            (self.namespace, JobState.UNRESOLVED.value, AttemptState.UNRESOLVED.value),
+        ).fetchone()[0]
+        if orphaned_jobs:
+            raise QuiescenceEvidenceError("unresolved job has no matching unresolved attempt")
+        return db.execute(
+            "SELECT a.attempt_id,a.job_id,a.ordinal,a.state AS attempt_state,a.worker_execution_id,"
+            "a.request_fingerprint,a.launch_owner_json,a.created_at_utc AS attempt_created_at_utc,"
+            "a.updated_at_utc AS attempt_updated_at_utc,a.completed_at_utc,a.result_json,"
+            "a.error_json AS attempt_error_json,a.candidate_integrity,a.event_sequence,"
+            "j.state AS job_state,j.namespace,j.updated_at_utc AS job_updated_at_utc,j.error_json AS job_error_json "
+            "FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+            "WHERE j.namespace=? AND a.state=? ORDER BY j.sequence,j.job_id,a.ordinal",
+            (self.namespace, AttemptState.UNRESOLVED.value),
+        ).fetchall()
+
+    def _maintenance_namespace_lock(self, timeout_seconds: float):
+        name = _mutex_name(Path(self.supervisor.config.worker_root))
+        lock = _NamespaceLock.create(name)
+        if not lock.acquire(timeout_seconds):
+            lock.close()
+            raise QuiescenceEvidenceError("worker namespace lock is held or could not be acquired")
+        return lock
+
+    def certify_maintenance_quiescence(self, context: AuthorizationContext, *, storage_uuid: str) -> int:
+        """Create missing evidence only while admission is closed and observers/writers are excluded."""
+        self._authorize(context, "recover")
+        if not isinstance(storage_uuid, str) or not storage_uuid:
+            raise QuiescenceEvidenceError("persistent storage identity is required")
+        self._require_maintenance_gate_closed()
+        with self.repository.maintenance_lock.hold(exclusive=True, timeout_seconds=30.0):
+            self._require_maintenance_gate_closed()
+            lock = self._maintenance_namespace_lock(0.25)
+            try:
+                db = self.repository._connect()
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    rows = self._maintenance_rows(db)
+                    for row in rows:
+                        if row["job_state"] != JobState.UNRESOLVED.value or row["attempt_state"] != AttemptState.UNRESOLVED.value:
+                            raise QuiescenceEvidenceError("job and attempt unresolved dispositions do not agree")
+                        worker_root, _state, worker_identity, supervisor_identity, storage, state_id = \
+                            self._maintenance_attempt_evidence(row, storage_uuid)
+                        existing = db.execute(
+                            "SELECT certificate_json FROM maintenance_quiescence WHERE attempt_id=?",
+                            (row["attempt_id"],)).fetchone()
+                        if existing is not None:
+                            certificate = certificate_from_json(str(existing["certificate_json"]))
+                            observation_cert = create_certificate(
+                                job_id=row["job_id"], attempt_id=row["attempt_id"],
+                                worker_execution_id=row["worker_execution_id"], namespace=row["namespace"],
+                                request_fingerprint=row["request_fingerprint"], storage_identity=storage,
+                                state_fingerprint=state_id, worker_identity=worker_identity,
+                                supervisor_identities=(supervisor_identity,),
+                            )
+                            if (not verify_certificate(
+                                        certificate, job_id=row["job_id"], attempt_id=row["attempt_id"],
+                                        worker_execution_id=row["worker_execution_id"], namespace=row["namespace"],
+                                        request_fingerprint=row["request_fingerprint"], storage_identity=storage,
+                                        state_fingerprint=state_id,
+                                        current_boot_id=observation_cert.process_observation.boot_id,
+                                        current_process_snapshot_sha256=observation_cert.process_observation.snapshot_sha256)):
+                                raise QuiescenceEvidenceError("existing maintenance certificate is stale or conflicting")
+                            continue
+                        certificate = create_certificate(
+                            job_id=row["job_id"], attempt_id=row["attempt_id"],
+                            worker_execution_id=row["worker_execution_id"], namespace=row["namespace"],
+                            request_fingerprint=row["request_fingerprint"], storage_identity=storage,
+                            state_fingerprint=state_id, worker_identity=worker_identity,
+                            supervisor_identities=(supervisor_identity,),
+                        )
+                        payload = _canonical(certificate.payload() | {"certificate_sha256": certificate.certificate_sha256})
+                        db.execute(
+                            "INSERT INTO maintenance_quiescence(attempt_id,job_id,worker_execution_id,"
+                            "request_fingerprint,certificate_json,certificate_sha256,created_at_utc) "
+                            "VALUES(?,?,?,?,?,?,?)",
+                            (row["attempt_id"], row["job_id"], row["worker_execution_id"],
+                             row["request_fingerprint"], payload, certificate.certificate_sha256, _utc()),
+                        )
+                    db.commit()
+                    return len(rows)
+                except BaseException:
+                    db.rollback()
+                    raise
+                finally:
+                    db.close()
+            finally:
+                lock.close()
+
+    def verify_maintenance_quiescence(self, *, storage_uuid: str,
+                                      host_gate_fenced: bool = False) -> int:
+        """Revalidate every unresolved certificate at the caller's maintenance boundary."""
+        if not host_gate_fenced:
+            self._require_maintenance_gate_closed()
+        with self.repository.maintenance_lock.hold(exclusive=True, timeout_seconds=10.0):
+            if not host_gate_fenced:
+                self._require_maintenance_gate_closed()
+            lock = self._maintenance_namespace_lock(0.1)
+            try:
+                db = self.repository._connect()
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    rows = self._maintenance_rows(db)
+                    for row in rows:
+                        if row["job_state"] != JobState.UNRESOLVED.value or row["attempt_state"] != AttemptState.UNRESOLVED.value:
+                            raise QuiescenceEvidenceError("job and attempt unresolved dispositions do not agree")
+                        _root, _state, worker_identity, supervisor_identity, storage, state_id = \
+                            self._maintenance_attempt_evidence(row, storage_uuid)
+                        saved = db.execute(
+                            "SELECT certificate_json,certificate_sha256 FROM maintenance_quiescence WHERE attempt_id=?",
+                            (row["attempt_id"],)).fetchone()
+                        if saved is None:
+                            raise QuiescenceEvidenceError("unresolved execution has no durable quiescence certificate")
+                        certificate = certificate_from_json(str(saved["certificate_json"]))
+                        observation = create_certificate(
+                            job_id=row["job_id"], attempt_id=row["attempt_id"],
+                            worker_execution_id=row["worker_execution_id"], namespace=row["namespace"],
+                            request_fingerprint=row["request_fingerprint"], storage_identity=storage,
+                            state_fingerprint=state_id, worker_identity=worker_identity,
+                            supervisor_identities=(supervisor_identity,),
+                        ).process_observation
+                        if (saved["certificate_sha256"] != certificate.certificate_sha256
+                                or not verify_certificate(
+                                    certificate, job_id=row["job_id"], attempt_id=row["attempt_id"],
+                                    worker_execution_id=row["worker_execution_id"], namespace=row["namespace"],
+                                    request_fingerprint=row["request_fingerprint"], storage_identity=storage,
+                                    state_fingerprint=state_id, current_boot_id=observation.boot_id,
+                                    current_process_snapshot_sha256=observation.snapshot_sha256)):
+                            raise QuiescenceEvidenceError("maintenance certificate is stale or inconsistent")
+                    db.commit()
+                    return len(rows)
+                except BaseException:
+                    db.rollback()
+                    raise
+                finally:
+                    db.close()
+            finally:
+                lock.close()
 
     def _authorize(self, context: AuthorizationContext, operation: str, *, row: sqlite3.Row | None = None) -> None:
         if not isinstance(context, AuthorizationContext) or context._issuer is not _AUTHORITY:
@@ -425,6 +654,7 @@ class TrainingJobManager:
                 "deployment_authorized": False}
         return body, _sha(body)
 
+    @_writer_coordinated
     def submit(self, context: AuthorizationContext, request: TrainingJobRequest) -> TrainingJobRecord:
         self._authorize(context, "submit")
         if (not isinstance(request, TrainingJobRequest) or not _valid_id(request.import_id)
@@ -457,6 +687,7 @@ class TrainingJobManager:
             raise JobError("IDEMPOTENCY_CONFLICT", "Concurrent submission conflicted with a durable uniqueness constraint.") from exc
         return self._record(row)
 
+    @_writer_coordinated
     def get(self, context: AuthorizationContext, job_id: str) -> TrainingJobRecord:
         self._authorize(context, "inspect")
         row = self.repository.get_job_row(job_id)
@@ -465,6 +696,7 @@ class TrainingJobManager:
         self._authorize(context, "inspect", row=row)
         return self._record(row)
 
+    @_writer_coordinated
     def list(self, context: AuthorizationContext, *, limit: int = 50, offset: int = 0) -> tuple[TrainingJobRecord, ...]:
         self._authorize(context, "list")
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
@@ -483,10 +715,11 @@ class TrainingJobManager:
                                  None if row["error_json"] is None else _json_object(row["error_json"]),
                                  self.repository.attempts_for(row["job_id"]))
 
+    @_writer_coordinated
     def dispatch_next(self, context: AuthorizationContext) -> TrainingJobRecord | None:
         self._authorize(context, "dispatch")
         now, worker_id, attempt_id = _utc(), uuid.uuid4().hex, uuid.uuid4().hex
-        owner = _current_process_identity() if os.name == "nt" else {"pid": os.getpid(), "creation_filetime": None}
+        owner = _current_process_identity()
         with self.repository.transaction_scope() as db:
             active = db.execute("SELECT COUNT(*) FROM jobs WHERE namespace=? AND state IN (?,?,?,?)",
                                 (self.namespace, JobState.STARTING.value, JobState.RUNNING.value,
@@ -571,6 +804,7 @@ class TrainingJobManager:
             db.execute("UPDATE jobs SET state=?,updated_at_utc=?,error_json=? WHERE job_id=?",
                        (JobState.UNRESOLVED.value, now, _canonical({"code": code, "message": "Worker launch outcome is ambiguous; no duplicate launch was attempted."}), job_id))
 
+    @_writer_coordinated
     def refresh(self, context: AuthorizationContext, job_id: str) -> TrainingJobRecord:
         record = self.get(context, job_id)
         if not record.attempts:
@@ -686,6 +920,7 @@ class TrainingJobManager:
             db.execute("UPDATE attempts SET candidate_integrity=?,updated_at_utc=? WHERE attempt_id=? AND job_id=?",
                        (integrity, _utc(), attempt_id, job_id))
 
+    @_writer_coordinated
     def cancel(self, context: AuthorizationContext, job_id: str) -> TrainingJobRecord:
         self._authorize(context, "cancel")
         row = self.repository.get_job_row(job_id)
@@ -729,6 +964,7 @@ class TrainingJobManager:
                 self._mark_unresolved(job_id, attempt["attempt_id"], exc.code, "Cancellation ownership could not be confirmed; execution remains unresolved.")
         return self.get(context, job_id)
 
+    @_writer_coordinated
     def retry(self, context: AuthorizationContext, job_id: str) -> TrainingJobRecord:
         self._authorize(context, "retry")
         row = self.repository.get_job_row(job_id)
@@ -772,6 +1008,7 @@ class TrainingJobManager:
                 raise JobError("JOB_STATE_CONFLICT", "Job state changed during retry admission.")
         return self.get(context, job_id)
 
+    @_writer_coordinated
     def recover(self, context: AuthorizationContext) -> tuple[TrainingJobRecord, ...]:
         self._authorize(context, "recover")
         with self.repository.transaction_scope() as db:
@@ -923,6 +1160,7 @@ class TrainingJobManager:
                 (JobState.FAILED.value, now, fallback, job_id))
             return True
 
+    @_writer_coordinated
     def reconcile_job(self, context: AuthorizationContext, job_id: str) -> TrainingJobRecord:
         """Explicitly reconcile one durable attempt; never auto-retry it."""
         self._authorize(context, "recover")
@@ -943,6 +1181,7 @@ class TrainingJobManager:
         self._persist_receipt(job_id, attempt["attempt_id"], _WORKER_TO_JOB.get(receipt.state, JobState.UNRESOLVED.value), receipt)
         return self.get(context, job_id)
 
+    @_writer_coordinated
     def reconcile_all(self, context: AuthorizationContext) -> tuple[TrainingJobRecord, ...]:
         """Explicit CLI/operator reconciliation of active and unresolved jobs."""
         records = self.recover(context)

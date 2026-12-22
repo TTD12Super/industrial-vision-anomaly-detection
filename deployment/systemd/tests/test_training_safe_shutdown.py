@@ -517,6 +517,24 @@ class HostShutdownPolicyTests(unittest.TestCase):
             run.assert_not_called()
             self.assertEqual(gate.state()["status"], "OPEN")
 
+    def test_unresolved_training_requires_container_certificate_revalidation(self):
+        result = SimpleNamespace(returncode=0, stdout='{"ok":true,"verified_unresolved":1}', stderr="")
+        with patch.object(safe, "_run", return_value=result) as run:
+            safe._assert_training_maintenance_safe(("UNRESOLVED",))
+        command = run.call_args.args[0]
+        self.assertTrue(any("verify_maintenance_quiescence.py" in item for item in command))
+        self.assertIn("--host-gate-fenced", command)
+
+    def test_unresolved_or_active_training_without_certificate_remains_blocked(self):
+        failed = SimpleNamespace(returncode=1, stdout='{"ok":false}', stderr="")
+        with patch.object(safe, "_run", return_value=failed):
+            with self.assertRaises(safe.SafeStopError):
+                safe._assert_training_maintenance_safe(("UNRESOLVED",))
+        with patch.object(safe, "_run") as run:
+            with self.assertRaises(safe.SafeStopError):
+                safe._assert_training_maintenance_safe(("RUNNING",))
+        run.assert_not_called()
+
     def test_stop_timer_is_bounded_and_does_not_force_kill(self):
         timer = (ROOT / "deployment/systemd/inspectra-safe-stop.timer").read_text(encoding="utf-8")
         service = (ROOT / "deployment/systemd/inspectra-safe-stop.service").read_text(encoding="utf-8")

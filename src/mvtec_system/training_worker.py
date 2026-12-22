@@ -775,7 +775,7 @@ def _working_set(process_handle: Any) -> int | None:
 
 
 def _posix_process_identity(pid: int) -> dict[str, Any] | None:
-    """Linux process identity bound to boot and /proc start ticks (PID reuse safe)."""
+    """Linux process identity bound to boot, PID reuse, session and cgroup."""
     if os.name == "nt":
         return None
     try:
@@ -783,10 +783,20 @@ def _posix_process_identity(pid: int) -> dict[str, Any] | None:
         # comm is parenthesized and may itself contain spaces or parentheses.
         close = raw.rfind(")")
         fields_after_comm = raw[close + 2:].split()
+        ppid = int(fields_after_comm[1])
+        process_group = int(fields_after_comm[2])
+        session = int(fields_after_comm[3])
         start_ticks = int(fields_after_comm[19])  # proc stat field 22
         executable = os.readlink(f"/proc/{pid}/exe")
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
-        return {"pid": pid, "start_ticks": start_ticks, "boot_id": boot_id, "executable": executable}
+        cgroups = tuple(sorted(Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines()))
+        pid_namespace = os.stat(f"/proc/{pid}/ns/pid").st_ino
+        if not cgroups or not boot_id or pid_namespace <= 0:
+            return None
+        return {"pid": pid, "start_ticks": start_ticks, "boot_id": boot_id,
+                "ppid": ppid, "process_group": process_group, "session": session,
+                "cgroups": cgroups, "pid_namespace": pid_namespace,
+                "executable": executable}
     except (OSError, ValueError, IndexError):
         return None
 

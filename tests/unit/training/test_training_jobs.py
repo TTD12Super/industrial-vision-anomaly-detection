@@ -350,6 +350,155 @@ def test_job_manager_keeps_missing_prelaunch_evidence_unresolved_and_blocks_retr
 
     assert record.state == JobState.UNRESOLVED
     assert len(repo.snapshot()["attempts"]) == 1
+
+
+def _missing_execution_recovery_fixture(tmp_path, monkeypatch, *, error_code="ORIGINAL_LAUNCH_FAILURE"):
+    from mvtec_system import training_jobs as jobs_module
+    from mvtec_system.training_worker import WorkerError
+
+    manager, repo, supervisor = _manager(tmp_path)
+    job = manager.submit(_context(), _request())
+    started = manager.dispatch_next(_context())
+    attempt = started.attempts[0]
+    manager._mark_unresolved(job.job_id, attempt["attempt_id"], error_code, "preserved synthetic history")
+    with repo.transaction_scope() as db:
+        db.execute("UPDATE attempts SET launch_owner_json=? WHERE attempt_id=?",
+                   (json.dumps({"pid": 99999999, "creation_filetime": 1}), attempt["attempt_id"]))
+    worker_root = tmp_path / "workers"
+    (worker_root / "executions").mkdir(parents=True)
+    (worker_root / "candidates").mkdir()
+    supervisor.config.worker_root = worker_root
+    supervisor.reconcile = lambda _wid: (_ for _ in ()).throw(
+        WorkerError("EXECUTION_RECORD_MISSING", "execution record is missing"))
+    monkeypatch.setattr(jobs_module, "_identity_is_alive", lambda _owner: False)
+    return manager, repo, supervisor, job.job_id, attempt
+
+
+def test_recover_keeps_legacy_missing_execution_unresolved_and_preserves_history(tmp_path, monkeypatch):
+    manager, repo, supervisor, job_id, attempt = _missing_execution_recovery_fixture(tmp_path, monkeypatch)
+    supervisor.verified_prelaunch_rejection = lambda *_args: None
+
+    manager.recover(_context())
+    first = manager.get(_context(), job_id)
+    first_updated = first.updated_at_utc
+    manager.recover(_context())
+    second = manager.get(_context(), job_id)
+
+    assert first.state == second.state == JobState.UNRESOLVED
+    assert second.updated_at_utc == first_updated
+    assert first.error["code"] == second.error["code"] == "ORIGINAL_LAUNCH_FAILURE"
+    assert second.attempts[0]["worker_execution_id"] == attempt["worker_execution_id"]
+    assert second.attempts[0]["error"] == {"code": "ORIGINAL_LAUNCH_FAILURE", "message": "preserved synthetic history"}
+    assert len(repo.snapshot()["attempts"]) == 1
+    with pytest.raises(JobError):
+        manager.retry(_context(), job_id)
+    with pytest.raises(JobError):
+        manager.dispatch_next(_context())
+    assert len(repo.snapshot()["attempts"]) == 1
+
+
+def test_recover_terminalizes_only_verified_identity_bound_prelaunch_rejection(tmp_path, monkeypatch):
+    from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig
+
+    manager, repo, _fake, job_id, attempt = _missing_execution_recovery_fixture(
+        tmp_path, monkeypatch, error_code="UNRESOLVED_PREVIOUS_EXECUTION")
+    worker_root = manager.supervisor.config.worker_root
+    actual = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=worker_root, managed_root=tmp_path / "managed", torch_hub_cache=tmp_path / "cache",
+        protected_roots=(), minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    from mvtec_system.training_worker import WorkerError
+    actual.reconcile = lambda _wid: (_ for _ in ()).throw(
+        WorkerError("EXECUTION_RECORD_MISSING", "execution record is missing"))
+    (worker_root / "launch-intents").mkdir()
+    intent = {
+        "schema": "inspectra-worker-launch-intent-v1",
+        "worker_execution_id": attempt["worker_execution_id"],
+        "request_fingerprint": attempt["request_fingerprint"],
+        "job_request_fingerprint": attempt["request_fingerprint"],
+        "namespace_id": actual._namespace_id,
+        "phase": "NAMESPACE_REJECTED",
+        "rejection_code": "UNRESOLVED_PREVIOUS_EXECUTION",
+    }
+    (worker_root / "launch-intents" / f"{attempt['worker_execution_id']}.json").write_text(
+        json.dumps(intent), encoding="utf-8")
+    assert actual.verified_prelaunch_rejection(
+        attempt["worker_execution_id"], attempt["request_fingerprint"]) == "UNRESOLVED_PREVIOUS_EXECUTION"
+    assert manager._execution_directory_confirmed_absent(attempt["worker_execution_id"])
+    manager.supervisor = actual
+
+    manager.recover(_context())
+
+    record = manager.get(_context(), job_id)
+    stored_attempt = repo.snapshot()["attempts"][0]
+    assert record.state == stored_attempt["state"] == JobState.FAILED
+    assert record.error["code"] == record.attempts[0]["error"]["code"] == "UNRESOLVED_PREVIOUS_EXECUTION"
+    assert stored_attempt["worker_execution_id"] == attempt["worker_execution_id"]
+    assert record.attempts[0]["request_fingerprint"] == attempt["request_fingerprint"]
+
+
+@pytest.mark.parametrize("intent_kind", ["missing", "mismatched", "pending", "conflicting"])
+def test_recover_keeps_unverified_or_conflicting_launch_intent_unresolved(tmp_path, monkeypatch, intent_kind):
+    from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig
+
+    manager, repo, _fake, job_id, attempt = _missing_execution_recovery_fixture(
+        tmp_path, monkeypatch, error_code="UNRESOLVED_PREVIOUS_EXECUTION")
+    worker_root = manager.supervisor.config.worker_root
+    actual = WorkerSupervisor(WorkerSupervisorConfig(
+        worker_root=worker_root, managed_root=tmp_path / "managed", torch_hub_cache=tmp_path / "cache",
+        protected_roots=(), minimum_available_memory_bytes=1, minimum_free_disk_bytes=1,
+    ))
+    from mvtec_system.training_worker import WorkerError
+    actual.reconcile = lambda _wid: (_ for _ in ()).throw(
+        WorkerError("EXECUTION_RECORD_MISSING", "execution record is missing"))
+    if intent_kind != "missing":
+        (worker_root / "launch-intents").mkdir()
+        phase = "SPAWN_REQUESTED" if intent_kind == "pending" else "NAMESPACE_REJECTED"
+        intent = {
+            "schema": "inspectra-worker-launch-intent-v1",
+            "worker_execution_id": attempt["worker_execution_id"],
+            "request_fingerprint": attempt["request_fingerprint"],
+            "job_request_fingerprint": "0" * 64 if intent_kind == "mismatched" else attempt["request_fingerprint"],
+            "namespace_id": actual._namespace_id,
+            "phase": phase,
+            "rejection_code": "UNRESOLVED_PREVIOUS_EXECUTION",
+        }
+        (worker_root / "launch-intents" / f"{attempt['worker_execution_id']}.json").write_text(
+            json.dumps(intent), encoding="utf-8")
+    if intent_kind == "conflicting":
+        (worker_root / "executions" / attempt["worker_execution_id"]).mkdir()
+    manager.supervisor = actual
+
+    manager.recover(_context())
+
+    record = manager.get(_context(), job_id)
+    stored_attempt = repo.snapshot()["attempts"][0]
+    assert record.state == stored_attempt["state"] == JobState.UNRESOLVED
+    assert record.error["code"] == record.attempts[0]["error"]["code"] == "UNRESOLVED_PREVIOUS_EXECUTION"
+    assert stored_attempt["worker_execution_id"] == attempt["worker_execution_id"]
+
+
+@pytest.mark.parametrize("failure", [PermissionError("denied"), OSError("I/O error"), "redirected"])
+def test_recover_keeps_inaccessible_execution_storage_unresolved(tmp_path, monkeypatch, failure):
+    from mvtec_system import training_jobs as jobs_module
+    manager, repo, supervisor, job_id, attempt = _missing_execution_recovery_fixture(tmp_path, monkeypatch)
+    supervisor.verified_prelaunch_rejection = lambda *_args: "UNRESOLVED_PREVIOUS_EXECUTION"
+    target = supervisor.config.worker_root / "executions"
+    original_lstat = Path.lstat
+
+    def failing_lstat(path):
+        if path == target and failure != "redirected":
+            raise failure
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    if failure == "redirected":
+        monkeypatch.setattr(jobs_module.os.path, "isjunction", lambda path: Path(path) == target, raising=False)
+    manager.recover(_context())
+    record = manager.get(_context(), job_id)
+    assert record.state == repo.snapshot()["attempts"][0]["state"] == JobState.UNRESOLVED
+    assert record.error["code"] == "ORIGINAL_LAUNCH_FAILURE"
+    assert repo.snapshot()["attempts"][0]["worker_execution_id"] == attempt["worker_execution_id"]
     with pytest.raises(JobError):
         manager.dispatch_next(_context())
     assert len(repo.snapshot()["attempts"]) == 1

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import sqlite3
 import threading
 import uuid
@@ -699,19 +700,136 @@ class TrainingJobManager:
             try:
                 receipt = self.supervisor.reconcile(wid)
             except (WorkerError, OSError) as exc:
-                if isinstance(exc, OSError) or exc.code == "EXECUTION_RECORD_MISSING":
-                    owner = json.loads(self._attempt_owner(attempt["attempt_id"]))
-                    alive = _identity_is_alive(owner) if owner.get("creation_filetime") is not None else None
-                    if alive is False:
-                        execution_dir = Path(self.supervisor.config.worker_root) / "executions" / wid
-                        if not execution_dir.exists():
-                            self._mark_terminal_without_worker(record.job_id, attempt["attempt_id"], JobState.FAILED.value,
-                                                               "LAUNCH_NOT_STARTED", "Owner process is confirmed stopped and no worker execution directory was created.")
-                        else:
-                            self._mark_unresolved(record.job_id, attempt["attempt_id"], "LAUNCH_RECORD_MISSING", "Worker execution directory exists without verifiable records; explicit review is required.")
+                code = getattr(exc, "code", None)
+                if isinstance(exc, OSError) or code in {"EXECUTION_RECORD_MISSING", "UNSAFE_WORKER_STORAGE"}:
+                    # A missing execution directory is not launch evidence. Only
+                    # the worker's locked, request-bound namespace-rejection
+                    # intent can establish that subprocess creation was refused.
+                    rejection = None
+                    if (code == "EXECUTION_RECORD_MISSING"
+                            and self._execution_directory_confirmed_absent(wid)):
+                        try:
+                            rejection = self.supervisor.verified_prelaunch_rejection(
+                                wid, attempt["request_fingerprint"])
+                        except (AttributeError, WorkerError, OSError, ValueError, TypeError):
+                            rejection = None
+                    attempt_error = attempt.get("error")
+                    job_error = record.error
+                    prior_codes = {
+                        value.get("code") for value in (attempt_error, job_error)
+                        if isinstance(value, dict) and value.get("code") is not None
+                    }
+                    if (rejection == "UNRESOLVED_PREVIOUS_EXECUTION"
+                            and prior_codes.issubset({rejection})
+                            and self._mark_verified_prelaunch_rejection(
+                                record.job_id, attempt["attempt_id"], wid,
+                                attempt["request_fingerprint"], rejection)):
+                        continue
+                    self._retain_missing_execution_unresolved(record.job_id, attempt["attempt_id"])
                 continue
             self._persist_receipt(record.job_id, attempt["attempt_id"], _WORKER_TO_JOB.get(receipt.state, JobState.UNRESOLVED.value), receipt)
         return self.list(context, limit=100, offset=0)
+
+    def _execution_directory_confirmed_absent(self, worker_execution_id: str) -> bool:
+        """Return true only when the validated execution parent is accessible
+        and lstat confirms that this exact execution directory is absent.
+
+        Any missing parent, redirection, permission error, or other I/O failure
+        is ambiguous and therefore cannot support pre-launch terminalization.
+        """
+        try:
+            configured_root = Path(self.supervisor.config.worker_root).expanduser()
+            root_metadata = configured_root.lstat()
+            if (not stat.S_ISDIR(root_metadata.st_mode)
+                    or stat.S_ISLNK(root_metadata.st_mode)
+                    or (hasattr(os.path, "isjunction") and os.path.isjunction(configured_root))):
+                return False
+            root = configured_root.resolve(strict=True)
+            executions = root / "executions"
+            executions_metadata = executions.lstat()
+            if (not stat.S_ISDIR(executions_metadata.st_mode)
+                    or stat.S_ISLNK(executions_metadata.st_mode)
+                    or (hasattr(os.path, "isjunction") and os.path.isjunction(executions))
+                    or not executions.resolve(strict=True).is_relative_to(root)):
+                return False
+            execution = executions / worker_execution_id
+            try:
+                execution.lstat()
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            return False
+        except OSError:
+            return False
+
+    def _retain_missing_execution_unresolved(self, job_id: str, attempt_id: str) -> None:
+        """Keep ambiguous launch history unresolved without replacing errors."""
+        now = _utc()
+        fallback = _canonical({
+            "code": "WORKER_EVIDENCE_UNAVAILABLE",
+            "message": "Worker launch evidence is missing or ambiguous; the attempt remains unresolved.",
+        })
+        with self.repository.transaction_scope() as db:
+            row = db.execute(
+                "SELECT a.state AS attempt_state,a.error_json AS attempt_error,"
+                "j.state AS job_state,j.error_json AS job_error "
+                "FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+                "WHERE a.attempt_id=? AND a.job_id=?", (attempt_id, job_id)).fetchone()
+            if (row is None or row["job_state"] in _TERMINAL or row["attempt_state"] in _TERMINAL
+                    or (row["job_state"] == JobState.UNRESOLVED.value
+                        and row["attempt_state"] == AttemptState.UNRESOLVED.value)):
+                return
+            db.execute(
+                "UPDATE attempts SET state=?,updated_at_utc=?,"
+                "error_json=COALESCE(error_json,?) WHERE attempt_id=? AND job_id=?",
+                (AttemptState.UNRESOLVED.value, now, fallback, attempt_id, job_id))
+            db.execute(
+                "UPDATE jobs SET state=?,updated_at_utc=?,error_json=COALESCE(error_json,?) "
+                "WHERE job_id=?", (JobState.UNRESOLVED.value, now, fallback, job_id))
+
+    def _mark_verified_prelaunch_rejection(
+        self, job_id: str, attempt_id: str, worker_execution_id: str,
+        request_fingerprint: str, rejection_code: str,
+    ) -> bool:
+        """Atomically record only an identity-matched, verified pre-launch refusal."""
+        now = _utc()
+        fallback = _canonical({
+            "code": rejection_code,
+            "message": "Namespace reconciliation rejected launch before subprocess creation.",
+        })
+        with self.repository.transaction_scope() as db:
+            row = db.execute(
+                "SELECT a.state AS attempt_state,a.worker_execution_id,a.request_fingerprint,"
+                "a.error_json AS attempt_error,j.state AS job_state,j.error_json AS job_error "
+                "FROM attempts a JOIN jobs j ON j.job_id=a.job_id "
+                "WHERE a.attempt_id=? AND a.job_id=?", (attempt_id, job_id)).fetchone()
+            if (row is None or row["worker_execution_id"] != worker_execution_id
+                    or row["request_fingerprint"] != request_fingerprint):
+                return False
+            if row["attempt_state"] in _TERMINAL or row["job_state"] in _TERMINAL:
+                attempt_code = (_json_object(row["attempt_error"]).get("code")
+                                if row["attempt_error"] else None)
+                job_code = (_json_object(row["job_error"]).get("code")
+                            if row["job_error"] else None)
+                return (row["attempt_state"] == AttemptState.FAILED.value
+                        and row["job_state"] == JobState.FAILED.value
+                        and attempt_code == rejection_code and job_code == rejection_code)
+            allowed_job_states = {JobState.STARTING.value, JobState.UNRESOLVED.value}
+            allowed_attempt_states = {AttemptState.LAUNCHING.value, AttemptState.UNRESOLVED.value}
+            if row["job_state"] not in allowed_job_states or row["attempt_state"] not in allowed_attempt_states:
+                return False
+            for stored in (row["attempt_error"], row["job_error"]):
+                if stored is not None and _json_object(stored).get("code") != rejection_code:
+                    return False
+            db.execute(
+                "UPDATE attempts SET state=?,updated_at_utc=?,completed_at_utc=COALESCE(completed_at_utc,?),"
+                "error_json=COALESCE(error_json,?) WHERE attempt_id=? AND job_id=?",
+                (AttemptState.FAILED.value, now, now, fallback, attempt_id, job_id))
+            db.execute(
+                "UPDATE jobs SET state=?,updated_at_utc=?,error_json=COALESCE(error_json,?) WHERE job_id=?",
+                (JobState.FAILED.value, now, fallback, job_id))
+            return True
 
     def reconcile_job(self, context: AuthorizationContext, job_id: str) -> TrainingJobRecord:
         """Explicitly reconcile one durable attempt; never auto-retry it."""

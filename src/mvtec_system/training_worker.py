@@ -1020,7 +1020,7 @@ class WorkerSupervisor:
         if unresolved:
             raise WorkerError("UNRESOLVED_PREVIOUS_EXECUTION", "An earlier worker execution is unresolved; no new worker was launched.")
 
-    def launch(self, import_id: str, validation_id: str, training_config: TrainingConfig | None = None, *, worker_execution_id: str | None = None) -> "TrainingWorkerHandle":
+    def launch(self, import_id: str, validation_id: str, training_config: TrainingConfig | None = None, *, worker_execution_id: str | None = None, job_request_fingerprint: str | None = None) -> "TrainingWorkerHandle":
         training = training_config or TrainingConfig(batch_size=2)
         worker_root, managed, cache, python, protected = self._validate_roots()
         worker_root.mkdir(parents=True, exist_ok=True)
@@ -1062,6 +1062,7 @@ class WorkerSupervisor:
             intent_path = intent_root / f"{worker_id}.json"
             intent = {"schema": "inspectra-worker-launch-intent-v1", "worker_execution_id": worker_id,
                       "request_fingerprint": fingerprint, "namespace_id": self._namespace_id,
+                      "job_request_fingerprint": job_request_fingerprint,
                       "phase": "NAMESPACE_CHECK_PENDING", "created_at_utc": _utc()}
             _write_json_exclusive(intent_path, intent)
             try:
@@ -1230,7 +1231,7 @@ class WorkerSupervisor:
             raise WorkerError("EXECUTION_IDENTITY_MISMATCH", "Stored worker state does not belong to this namespace.")
         return self._receipt_from_state(directory, state)
 
-    def verified_prelaunch_rejection(self, worker_execution_id: str, request_fingerprint: str) -> str | None:
+    def verified_prelaunch_rejection(self, worker_execution_id: str, job_request_fingerprint: str) -> str | None:
         """Return a namespace rejection code only from locked, identity-bound evidence."""
         _safe_id(worker_execution_id, "worker execution ID")
         root = Path(self.config.worker_root).expanduser().resolve(strict=True)
@@ -1253,7 +1254,7 @@ class WorkerSupervisor:
             record = _read_json(path)
             if (record.get("schema") != "inspectra-worker-launch-intent-v1"
                     or record.get("worker_execution_id") != worker_execution_id
-                    or record.get("request_fingerprint") != request_fingerprint
+                    or record.get("job_request_fingerprint") != job_request_fingerprint
                     or record.get("namespace_id") != self._namespace_id):
                 raise WorkerError("LAUNCH_EVIDENCE_IDENTITY_MISMATCH", "Launch evidence does not match the immutable attempt identity.")
             if record.get("phase") != "NAMESPACE_REJECTED":
@@ -1261,6 +1262,14 @@ class WorkerSupervisor:
             executions = root / "executions" / worker_execution_id
             if executions.exists():
                 raise WorkerError("LAUNCH_EVIDENCE_CONFLICT", "Rejected launch also has execution evidence.")
+            candidate_parent = root / "candidates"
+            candidate_root = candidate_parent / worker_execution_id
+            if (candidate_parent.is_symlink() or candidate_root.is_symlink()
+                    or (hasattr(os.path, "isjunction") and
+                        (os.path.isjunction(candidate_parent) or os.path.isjunction(candidate_root)))):
+                raise WorkerError("UNSAFE_CANDIDATE_REFERENCE", "Candidate storage is redirected.")
+            if not candidate_parent.is_dir() or candidate_root.exists():
+                raise WorkerError("LAUNCH_EVIDENCE_CONFLICT", "Rejected launch has unavailable or conflicting candidate evidence.")
             code = record.get("rejection_code")
             return code if isinstance(code, str) and 0 < len(code) <= 96 else None
         finally:

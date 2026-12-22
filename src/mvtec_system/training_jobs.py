@@ -430,7 +430,8 @@ class TrainingJobManager:
             return self.get(context, row["job_id"])
         try:
             handle = self.supervisor.launch(request_body["import_id"], request_body["validation_id"], training,
-                                            worker_execution_id=worker_id)
+                                            worker_execution_id=worker_id,
+                                            job_request_fingerprint=row["request_fingerprint"])
             with self._lock:
                 self._handles[worker_id] = handle
             current = self.repository.get_job_row(row["job_id"])

@@ -232,6 +232,10 @@ prepare_pair() {
   fi
 }
 
+verify_maintenance_runtime() {
+  bounded 40 5 python3 "$safe_stop_helper" verify-maintenance-image "$1" "$env_file"
+}
+
 verify_running_pair() {
   local backend=$1 caddy=$2 service expected id actual
   for service in backend caddy; do
@@ -284,6 +288,10 @@ if [[ $new_backend == "$old_backend" && $new_caddy == "$old_caddy" ]]; then
   exit 0
 fi
 prepare_pair "$old_backend" "$old_caddy" || { echo "Rollback pair is not lifecycle compatible." >&2; exit 78; }
+# Both sides must be able to revalidate unresolved state. A legacy pair
+# cannot act as a recovery target for the first maintenance-aware release.
+verify_maintenance_runtime "$new_backend" || { echo "Requested pair cannot revalidate maintenance evidence." >&2; exit 78; }
+verify_maintenance_runtime "$old_backend" || { echo "Current pair cannot provide a compatible rollback. Bootstrap is blocked before admission closure." >&2; exit 78; }
 release_control window || { echo "Insufficient time remains for deployment and restoration." >&2; exit 75; }
 (( SECONDS < preflight_deadline )) || { echo "Preflight exceeded its execution budget." >&2; exit 75; }
 preflight_active=0
@@ -293,6 +301,10 @@ if ! bounded 390 5 python3 "$safe_stop_helper" maintenance-begin; then
   exit 75
 fi
 if apply_pair "$new_backend" "$new_caddy"; then
+  if ! verify_running_pair "$new_backend" "$new_caddy"; then
+    echo "Running pair changed during readiness. Preserve the transaction and reconcile running containers." >&2
+    exit 70
+  fi
   if ! release_control write "$release_state"; then
     echo "Checkpoint persistence is uncertain. Admission remains closed. Reconcile the transaction." >&2
     exit 70

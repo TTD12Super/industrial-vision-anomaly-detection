@@ -89,6 +89,16 @@ class ReleaseTransactionTests(unittest.TestCase):
         self.assertIn("Checkpoint persistence is uncertain", tail)
         self.assertIn("verify-image", script)
 
+    def test_both_maintenance_runtime_probes_precede_transaction(self):
+        script = (ROOT / "deployment/release.sh").read_text(encoding="utf-8")
+        tail = script[script.index("# A production release requires") :]
+        for pair in ("new_backend", "old_backend"):
+            with self.subTest(pair=pair):
+                probe = tail.index(f'verify_maintenance_runtime "${pair}"')
+                self.assertLess(probe, tail.index("release_control begin"))
+        self.assertIn('verify-maintenance-image "$1" "$env_file"', script)
+        self.assertIn("Running pair changed during readiness. Preserve the transaction", tail)
+
 
 class DeploymentInputTests(unittest.TestCase):
     def test_deployment_timeout_budget_and_oidc_duration(self):
@@ -141,10 +151,22 @@ class DeploymentInputTests(unittest.TestCase):
         self.assertNotIn("{{", command)
         self.assertIn('"$SSM_SourceRevision"', command)
 
-    def test_host_helper_matches_accepted_git_blob_contract(self):
-        # The host installs the Linux LF blob. Windows checkouts may use CRLF.
-        content = (ROOT / "deployment/systemd/inspectra_safe_stop.py").read_bytes().replace(b"\r\n", b"\n")
-        self.assertEqual(hashlib.sha256(content).hexdigest(), inspectra_deploy.HELPER_SHA256)
+    def test_production_helper_pin_refuses_the_unapproved_release_i_candidate(self):
+        self.assertEqual(inspectra_deploy.HELPER_SHA256,
+                         "4b2820cbfde36b426c634ee345891b8b89c2df514725d1da33653222ecf83d12")
+        with self.assertRaisesRegex(ValueError, "differs from accepted host hotfix"):
+            inspectra_deploy.verify_host_helper(ROOT / "deployment/systemd/inspectra_safe_stop.py")
+
+    def test_host_helper_verification_compares_exact_installed_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            helper = Path(directory) / "helper.py"
+            approved = b"# synthetic helper\n"
+            helper.write_bytes(approved)
+            with patch.object(inspectra_deploy, "HELPER_SHA256", hashlib.sha256(approved).hexdigest()):
+                inspectra_deploy.verify_host_helper(helper)
+                helper.write_bytes(approved.replace(b"\n", b"\r\n"))
+                with self.assertRaisesRegex(ValueError, "differs from accepted host hotfix"):
+                    inspectra_deploy.verify_host_helper(helper)
 
 
 if __name__ == "__main__":

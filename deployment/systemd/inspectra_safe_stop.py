@@ -78,7 +78,16 @@ def _check_storage() -> None:
         raise SafeStopError("persistent EBS mount preflight failed")
 
 
-def _verify_lifecycle_image(backend_ref: str, env_file: Path) -> None:
+def _verify_lifecycle_image(backend_ref: str, env_file: Path, *, maintenance: bool = False) -> None:
+    probe = LIFECYCLE_PROBE
+    if maintenance:
+        probe += (
+            "from scripts.verify_maintenance_quiescence import main as verify_quiescence\n"
+            "from mvtec_system.training_jobs import TrainingJobManager\n"
+            "assert callable(verify_quiescence)\n"
+            "assert callable(TrainingJobManager.certify_maintenance_quiescence)\n"
+            "assert callable(TrainingJobManager.verify_maintenance_quiescence)\n"
+        )
     result = _run([
         "docker", "run", "--rm", "--network", "none", "--read-only", "--user", "10001:10001",
         "--cap-drop=ALL", "--security-opt", "no-new-privileges:true", "--memory", "512m",
@@ -87,9 +96,11 @@ def _verify_lifecycle_image(backend_ref: str, env_file: Path) -> None:
         "--env-file", str(env_file), "--env",
         "INSPECTRA_DEPLOYMENT_MODE=protected_cloud", "--env",
         "INSPECTRA_LIFECYCLE_ROOT=/var/lib/inspectra/management/lifecycle",
-        "--entrypoint", "python", backend_ref, "-c", LIFECYCLE_PROBE,
+        "--entrypoint", "python", backend_ref, "-c", probe,
     ], timeout=35, check=False)
     if result.returncode:
+        if maintenance:
+            raise SafeStopError("Backend image lacks the required maintenance-quiescence runtime")
         raise SafeStopError("Backend image does not provide the protected-cloud lifecycle gate")
 
 
@@ -478,8 +489,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args and args[0] == "request" and len(args) <= 2:
             return request(args[1] if len(args) == 2 else None)
-        if len(args) == 3 and args[0] == "verify-image":
-            _verify_lifecycle_image(args[1], Path(args[2]))
+        if len(args) == 3 and args[0] in {"verify-image", "verify-maintenance-image"}:
+            if args[0] == "verify-maintenance-image":
+                _verify_lifecycle_image(args[1], Path(args[2]), maintenance=True)
+            else:
+                _verify_lifecycle_image(args[1], Path(args[2]))
             return 0
         if len(args) == 1 and args[0] in commands:
             return commands[args[0]]()
@@ -489,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"Inspectra safe-stop failed closed ({type(exc).__name__}).", file=sys.stderr)
         return 1
-    print("Usage: inspectra_safe_stop.py initialize-open|request [REQUEST_ID]|attempt|recover-start|fail-start|maintenance-begin|open-admission|verify-stop-safe", file=sys.stderr)
+    print("Usage: inspectra_safe_stop.py initialize-open|request [REQUEST_ID]|attempt|recover-start|fail-start|maintenance-begin|open-admission|verify-stop-safe|verify-image IMAGE ENV_FILE|verify-maintenance-image IMAGE ENV_FILE", file=sys.stderr)
     return 64
 
 

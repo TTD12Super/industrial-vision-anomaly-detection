@@ -92,6 +92,7 @@ if [[ ${1:-} == deployment/release_state.py && ${2:-} == window ]]; then exit 0;
 if [[ ${1:-} == deployment/systemd/inspectra_safe_stop.py ]]; then
   case ${2:-} in
     verify-image) [[ ${MOCK_INCOMPATIBLE:-} != "$3" ]]; exit $? ;;
+    verify-maintenance-image) [[ ${MOCK_LEGACY_BACKEND:-} != "$3" ]]; exit $? ;;
     maintenance-begin) [[ ${MOCK_DRAIN_FAIL:-0} != 1 ]] || exit 1; touch "$MOCK_CASE/gate-closed"; exit 0 ;;
     open-admission) [[ ${MOCK_OPEN_FAIL:-0} != 1 ]] || exit 1; rm -f "$MOCK_CASE/gate-closed"; exit 0 ;;
   esac
@@ -176,6 +177,7 @@ run_deploy() {
     "MOCK_OLD_CADDY=$OLD_CADDY" "MOCK_NEW_REV=$NEW_REV" "MOCK_OLD_REV=$OLD_REV" \
     "MOCK_READINESS_MODE=$mode" "MOCK_PULL_FAIL_NEW=${MOCK_PULL_FAIL_NEW:-0}" \
     "MOCK_CASE=$CASE_ROOT" "MOCK_INCOMPATIBLE=${MOCK_INCOMPATIBLE:-}" "MOCK_DRAIN_FAIL=${MOCK_DRAIN_FAIL:-0}" \
+    "MOCK_LEGACY_BACKEND=${MOCK_LEGACY_BACKEND:-}" \
     "MOCK_OPEN_FAIL=${MOCK_OPEN_FAIL:-0}" \
     "MOCK_INSPECT_FAIL_NEW=${MOCK_INSPECT_FAIL_NEW:-0}" "MOCK_REVISION_MISMATCH=${MOCK_REVISION_MISMATCH:-0}" \
     "MOCK_ACTIVATE_FAIL_NEW=${MOCK_ACTIVATE_FAIL_NEW:-0}" "MOCK_ACTIVATE_FAIL_OLD=${MOCK_ACTIVATE_FAIL_OLD:-0}" \
@@ -299,6 +301,26 @@ run_deploy success; expect 78; assert_no_candidate_activation
 [[ ! -e "$CASE_ROOT/gate-closed" ]]
 unset MOCK_INCOMPATIBLE
 echo "PASS: incompatible rollback refused before admission closure"
+
+make_case release-g-to-i-blocked yes
+MOCK_LEGACY_BACKEND=$OLD_BACKEND
+run_deploy success; expect 78; assert_no_candidate_activation
+grep -q 'Bootstrap is blocked before admission closure' "$OUTPUT"
+assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+sudo test ! -e "$STATE/transaction.json"
+[[ ! -e "$CASE_ROOT/gate-closed" ]]
+unset MOCK_LEGACY_BACKEND
+echo "PASS: legacy current pair cannot serve as the bootstrap rollback target"
+
+make_case legacy-target-blocked yes
+MOCK_LEGACY_BACKEND=$NEW_BACKEND
+run_deploy success; expect 78; assert_no_candidate_activation
+grep -q 'Requested pair cannot revalidate maintenance evidence' "$OUTPUT"
+assert_current "$OLD_BACKEND" "$OLD_BACKEND"
+sudo test ! -e "$STATE/transaction.json"
+[[ ! -e "$CASE_ROOT/gate-closed" ]]
+unset MOCK_LEGACY_BACKEND
+echo "PASS: legacy target cannot replace a maintenance-aware pair"
 
 make_case same-pair yes
 TARGET_BACKEND=$OLD_BACKEND; TARGET_CADDY=$OLD_CADDY

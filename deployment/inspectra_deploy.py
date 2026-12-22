@@ -23,6 +23,11 @@ def protected_file(path: Path) -> None:
         raise ValueError("invalid protected configuration")
 
 
+def verify_host_helper(path: Path) -> None:
+    if hashlib.sha256(path.read_bytes()).hexdigest() != HELPER_SHA256:
+        raise ValueError("installed safe-stop helper differs from accepted host hotfix")
+
+
 def validate(args: list[str], access_file: Path = ACCESS_FILE, helper: Path | None = None,
              approved_pairs: Path = APPROVED_PAIRS) -> list[str]:
     if len(args) != 3 or not re.fullmatch(r"[a-f0-9]{40}", args[0]):
@@ -44,8 +49,8 @@ def validate(args: list[str], access_file: Path = ACCESS_FILE, helper: Path | No
         headers.append(match.group(1))
     if sorted(headers) != ["CF-Access-Client-Id", "CF-Access-Client-Secret"]:
         raise ValueError("readiness requires both service credentials")
-    if helper is not None and hashlib.sha256(helper.read_bytes()).hexdigest() != HELPER_SHA256:
-        raise ValueError("installed safe-stop helper differs from accepted host hotfix")
+    if helper is not None:
+        verify_host_helper(helper)
     return [
         "/bin/bash", "deployment/release.sh", "deploy",
         f"ghcr.io/ttd12super/inspectra-backend@sha256:{args[1]}",

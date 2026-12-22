@@ -517,6 +517,20 @@ class HostShutdownPolicyTests(unittest.TestCase):
             run.assert_not_called()
             self.assertEqual(gate.state()["status"], "OPEN")
 
+    def test_legacy_image_can_pass_startup_probe_but_not_transition_probe(self):
+        env_file = Path("synthetic.env")
+        ok = SimpleNamespace(returncode=0)
+        missing_module = SimpleNamespace(returncode=1)
+        with patch.object(safe, "_run", side_effect=[ok, missing_module]) as run:
+            safe._verify_lifecycle_image("synthetic-image", env_file)
+            with self.assertRaisesRegex(safe.SafeStopError, "lacks the required maintenance"):
+                safe._verify_lifecycle_image("synthetic-image", env_file, maintenance=True)
+        startup, transition = (call.args[0] for call in run.call_args_list)
+        self.assertEqual(startup[:-1], transition[:-1])
+        self.assertNotIn("verify_maintenance_quiescence", startup[-1])
+        self.assertIn("scripts.verify_maintenance_quiescence", transition[-1])
+        self.assertIn("TrainingJobManager.verify_maintenance_quiescence", transition[-1])
+
     def test_unresolved_training_requires_container_certificate_revalidation(self):
         result = SimpleNamespace(returncode=0, stdout='{"ok":true,"verified_unresolved":1}', stderr="")
         with patch.object(safe, "_run", return_value=result) as run:

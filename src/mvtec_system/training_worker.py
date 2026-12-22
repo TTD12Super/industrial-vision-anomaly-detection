@@ -1341,8 +1341,19 @@ class WorkerSupervisor:
                 and isinstance(state.get("error"), dict)
                 and state["error"].get("code") == "FORCED_TERMINATION_UNRESOLVED"
             )
-            if old_state != "UNRESOLVED" or not state.get("error") or forced_stop_unresolved:
-                state.update({"state": "UNRESOLVED", "candidate": None, "error": {"code": "CANDIDATE_OR_RESULT_UNRESOLVED", "message": "Stopped execution lacks consistent result and candidate evidence; artifacts were retained."}, "updated_at_utc": _utc()})
+            orphan_unresolved = (
+                old_state == "UNRESOLVED"
+                and isinstance(state.get("error"), dict)
+                and state["error"].get("code") == "ORPHAN_RECONCILIATION_REQUIRED"
+            )
+            if old_state != "UNRESOLVED" or not state.get("error") or forced_stop_unresolved or orphan_unresolved:
+                historical_error = state.get("historical_error")
+                if orphan_unresolved and historical_error is None:
+                    historical_error = state.get("error")
+                state.update({"state": "UNRESOLVED", "candidate": None,
+                              "historical_error": historical_error,
+                              "error": {"code": "CANDIDATE_OR_RESULT_UNRESOLVED", "message": "Stopped execution lacks consistent result and candidate evidence; artifacts were retained."},
+                              "updated_at_utc": _utc()})
                 _atomic_json(state_path, state)
             return self._receipt_from_state(directory, state)
         finally:

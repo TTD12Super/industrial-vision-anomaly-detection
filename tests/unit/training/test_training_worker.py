@@ -666,6 +666,48 @@ def test_forced_termination_resolves_only_after_dead_owners_and_missing_completi
     assert partial.read_bytes() == b"retain untrusted partial output"
 
 
+def test_orphaned_execution_can_be_explicitly_interrupted_without_losing_failure_evidence(tmp_path, monkeypatch):
+    _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="UNRESOLVED")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state.update({
+        "error": {"code": "ORPHAN_RECONCILIATION_REQUIRED", "message": "Original startup failure."},
+        "child_exit_code": 1,
+    })
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    partial = Path(supervisor.config.worker_root) / "candidates" / request.worker_execution_id / "partial.bin"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b"retain partial evidence")
+
+    reviewed = supervisor.reconcile(request.worker_execution_id)
+    assert reviewed.state == "UNRESOLVED"
+    assert reviewed.error["code"] == "CANDIDATE_OR_RESULT_UNRESOLVED"
+    assert reviewed.child_exit_code == 1
+
+    resolved = supervisor.resolve_interrupted(request.worker_execution_id)
+    stored = json.loads(state_path.read_text("utf-8"))
+    assert resolved.state == "INTERRUPTED"
+    assert resolved.child_exit_code == 1
+    assert stored["historical_error"] == {"code": "ORPHAN_RECONCILIATION_REQUIRED", "message": "Original startup failure."}
+    assert stored["child_exit_code"] == 1
+    assert partial.read_bytes() == b"retain partial evidence"
+
+
+def test_orphaned_execution_with_live_owner_remains_unresolved(tmp_path, monkeypatch):
+    module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch, state_name="UNRESOLVED")
+    state_path = execution / "execution_state.json"
+    state = json.loads(state_path.read_text("utf-8"))
+    state["error"] = {"code": "ORPHAN_RECONCILIATION_REQUIRED", "message": "Original startup failure."}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(module, "_identity_is_alive", lambda _identity: True)
+
+    with pytest.raises(WorkerError) as error:
+        supervisor.resolve_interrupted(request.worker_execution_id)
+
+    assert error.value.code == "WORKER_BUSY"
+    assert json.loads(state_path.read_text("utf-8"))["error"]["code"] == "ORPHAN_RECONCILIATION_REQUIRED"
+
+
 def test_explicit_interruption_refuses_result_or_completed_candidate_receipt(tmp_path, monkeypatch):
     _module, supervisor, request, execution = _recovery_fixture(tmp_path, monkeypatch)
     (execution / "result.json").write_text("{}", encoding="utf-8")

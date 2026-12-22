@@ -1,10 +1,12 @@
 from contextlib import contextmanager
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -186,11 +188,13 @@ def _install_child_test_encoder():
     from mvtec_system.training_orchestrator import TrainingOrchestrator
 
     class Backbone(torch.nn.Module):
-        patch_size = 14
+        patch_embed = SimpleNamespace(patch_size=(14, 14))
+        embed_dim = 768
 
         def forward_features(self, images):
-            count = (images.shape[-2] // 14) * (images.shape[-1] // 14)
-            base = torch.arange(768, device=images.device).float() / 768
+            patch_height, patch_width = self.patch_embed.patch_size
+            count = (images.shape[-2] // patch_height) * (images.shape[-1] // patch_width)
+            base = torch.arange(self.embed_dim, device=images.device).float() / self.embed_dim
             spatial = torch.arange(count, device=images.device).float() / count
             means = images.mean(dim=(1, 2, 3))
             patches = torch.sin(base[None, None, :] + spatial[None, :, None] + means[:, None, None])
@@ -211,7 +215,10 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
     from mvtec_system.data.dataset_import import DatasetImportLimits, DatasetImportRequest, import_dataset
     from mvtec_system.data.managed_validation import ManagedDatasetValidationRequest, validate_managed_dataset
     from mvtec_system.training_jobs import TrainingJobManager, TrainingJobRequest, local_operator_context
-    from mvtec_system.training_worker import WorkerSupervisor, WorkerSupervisorConfig
+    from mvtec_system.training_worker import (
+        TrainingWorkerRequest, WorkerError, WorkerSupervisor, WorkerSupervisorConfig,
+        _verify_candidate_for_request,
+    )
 
     database, workers, evidence, verifier = recovery
     handoff = IsolatedNamespaceHandoff(database, workers, verifier)
@@ -279,12 +286,20 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
             assert record.state == "SUCCEEDED", (record.error, record.attempts)
             assert children[0].returncode == 0
             assert record.attempts[0]["candidate_integrity"] == "verified"
-            verified = manager.refresh(context, job.job_id)
-            assert verified.attempts[0]["candidate_integrity"] == "verified"
-            execution = verified.attempts[0]["worker_execution_id"]
-            receipts = list((destination / "candidates" / execution / "candidates").glob("*/candidate_receipt.json"))
+            execution = record.attempts[0]["worker_execution_id"]
+            execution_dir = destination / "executions" / execution
+            candidate_root = destination / "candidates" / execution
+            # The live supervisor already verified this result during job
+            # finalization. Reconciliation would require its recorded owner
+            # to exit, so exercise the same verifier directly for the tamper check.
+            request = TrainingWorkerRequest.from_dict(
+                json.loads((execution_dir / "request.json").read_text(encoding="utf-8"))
+            )
+            result = json.loads((execution_dir / "result.json").read_text(encoding="utf-8"))
+            verified = _verify_candidate_for_request(request, candidate_root, result)
+            assert verified is not None and verified["bundle_verification"]["pair"]["status"] == "passed"
+            receipts = list((candidate_root / "candidates").glob("*/candidate_receipt.json"))
             assert len(receipts) == 1
-            import json
             receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
             assert receipt["isolated_authority"]["namespace"] == "fresh"
             assert receipt["isolated_authority"]["epoch"] == evidence.fence_epoch
@@ -296,7 +311,9 @@ def test_authorized_destination_runs_worker_and_verifies_candidate(recovery, tmp
             changed = json.loads(provenance.read_text(encoding="utf-8"))
             changed["isolated_authority"]["epoch"] = "different-epoch"
             provenance.write_text(json.dumps(changed), encoding="utf-8")
-            assert manager.refresh(context, job.job_id).attempts[0]["candidate_integrity"] == "invalid_or_unavailable"
+            with pytest.raises(WorkerError) as error:
+                _verify_candidate_for_request(request, candidate_root, result)
+            assert error.value.code == "CANDIDATE_AUTHORITY_MISMATCH"
         finally:
             for child in children:
                 if child.poll() is None:

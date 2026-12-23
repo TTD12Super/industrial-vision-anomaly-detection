@@ -22,6 +22,7 @@ case "$mode" in
       --tmpfs /var/tmp/inspectra:rw,size=32m,mode=0700,uid=10001,gid=10001 \
       --mount "type=bind,source=$PWD/deployment/ci,target=/ci,readonly" \
       --env PYTHONDONTWRITEBYTECODE=1 --env TMPDIR=/tmp \
+      --env "INSPECTRA_CI_CLEAN_LEDGER=${INSPECTRA_CI_CLEAN_LEDGER:-0}" \
       --env TORCH_HOME=/tmp/torch --env HF_HUB_OFFLINE=1 --env TRANSFORMERS_OFFLINE=1 \
       --entrypoint python "$image" /ci/verify_backend_image.py
     ;;

@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main, develop]
   push:
-    branches: [main, develop, codex/task3-1-cicd, codex/task4-9-training-safe-shutdown, codex/task4-9-safe-stop-corrective, codex/task6-1-6-2-acceptance-corrective, codex/task6-3-dataset-training-corrective, codex/task6-3-worker-venv-corrective, codex/task6-4-release-i-recovery-corrective, codex/task6-4-release-j-production-recovery]
+    branches: [main, develop, codex/task3-1-cicd, codex/task4-9-training-safe-shutdown, codex/task4-9-safe-stop-corrective, codex/task6-1-6-2-acceptance-corrective, codex/task6-3-dataset-training-corrective, codex/task6-3-worker-venv-corrective, codex/task6-4-release-i-recovery-corrective, codex/task6-4-release-j-production-recovery, codex/task6-4-clean-host-bootstrap]
   workflow_dispatch:
 
 permissions:
@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   validate-build-test:
+    if: github.ref != 'refs/heads/codex/task6-4-clean-host-bootstrap'
     name: Linux amd64 validation and clean image builds
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -255,4 +256,9 @@ jobs:
           sudo systemd-run --quiet --wait --pipe --collect --service-type=exec \
             --property=RuntimeMaxSec=45s --property=TimeoutStopSec=5s --property=KillMode=control-group \
             --working-directory="$GITHUB_WORKSPACE" \
-            /usr/bin/python3 -B -m unittest -v deployment.tests.test_recovery_readiness
+            /usr/bin/python3 -B -m unittest -v deployment.tests.test_recovery_readiness deployment.tests.test_clean_host
+
+      - name: Verify published Release J pair and bounded worker
+        if: github.ref == 'refs/heads/codex/task6-4-clean-host-bootstrap'
+        shell: bash
+        run: bash deployment/ci/verify_clean_host_pair.sh

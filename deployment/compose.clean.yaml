@@ -1,0 +1,10 @@
+# Dedicated clean host only. Leave the parent cache writable for the runtime.
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ${INSPECTRA_STORAGE_ROOT:?Set the approved mount}/artifacts/torch-hub
+        target: /var/cache/inspectra/torch/hub
+        read_only: true
+        bind:
+          create_host_path: false

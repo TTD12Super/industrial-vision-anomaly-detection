@@ -193,6 +193,13 @@ with tempfile.TemporaryDirectory(prefix="inspectra-worker-smoke-", dir="/tmp") a
     cache = root / "cache"
     worker_root.mkdir()
     cache.mkdir()
+    if os.environ.get("INSPECTRA_CI_CLEAN_LEDGER") == "1":
+        from mvtec_system.namespace_handoff import require_legacy_ledger
+        from mvtec_system.training_jobs import TrainingJobRepository
+        ledger = root / "jobs.sqlite"
+        TrainingJobRepository(ledger)
+        require_legacy_ledger(ledger)
+        print("Worker fixture uses the fresh standard management ledger.")
     supervisor = WorkerSupervisor(WorkerSupervisorConfig(
         worker_root=worker_root, managed_root=managed, torch_hub_cache=cache,
         protected_roots=(), python_executable=Path(sys.executable),

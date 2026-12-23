@@ -72,6 +72,10 @@ if (url.scheme != "https" or not url.hostname or url.username or url.password
 PY
 exec 9>/run/lock/inspectra-release.lock
 flock -n 9 || { echo "Another deployment operation holds the release lock." >&2; exit 75; }
+if [[ -e /etc/inspectra/clean-host.json || -L /etc/inspectra/clean-host.json ]]; then
+  echo "Legacy deployment and recovery are unavailable on a dedicated clean host." >&2
+  exit 78
+fi
 
 bounded 30 2 bash "$preflight" check "$storage_root" "$storage_uuid"
 release_state="$storage_root/.inspectra-release-state"

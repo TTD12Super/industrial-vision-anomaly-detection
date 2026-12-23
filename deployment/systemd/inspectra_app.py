@@ -29,6 +29,7 @@ DOCKER_SOCKET_LOCK = Path("/run/lock/inspectra-release.lock")
 MONGO_SERVICE = "inspectra-mongodb.service"
 MONGO_CONTAINER = "inspectra-mongodb"
 MONGO_NETWORK = "inspectra-db-net"
+CLEAN_HOST_WRAPPER: Path | None = None
 PROJECT = "inspectra-task2-2"
 BACKEND_NAME = "inspectra-task2-2-backend-1"
 CADDY_NAME = "inspectra-task2-2-caddy-1"
@@ -163,7 +164,15 @@ def _compose_args(env_file: Path) -> list[str]:
     ]
     if os.path.lexists("/etc/inspectra/recovery-authority"):
         args.extend(["-f", str(SOURCE_ROOT / "deployment/compose.recovery.yaml")])
+    if CLEAN_HOST_WRAPPER is not None:
+        args.extend(["-f", str(SOURCE_ROOT / "deployment/compose.clean.yaml")])
     return args
+
+
+def _lifecycle_command() -> list[str]:
+    if CLEAN_HOST_WRAPPER is not None:
+        return ["/usr/bin/python3", str(CLEAN_HOST_WRAPPER), "safe-stop"]
+    return ["/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py")]
 
 
 def _lock_release() -> object:
@@ -171,8 +180,12 @@ def _lock_release() -> object:
         raise StartupError("Inspectra host recovery requires POSIX file locking")
     try:
         lock = DOCKER_SOCKET_LOCK.open("a", encoding="ascii")
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return lock
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock
+        except BaseException:
+            lock.close()
+            raise
     except (OSError, BlockingIOError) as exc:
         raise StartupError("another deployment or recovery operation holds the release lock") from exc
 
@@ -317,6 +330,25 @@ def _check_compose(env_file: Path, env: dict[str, str], refs: dict[str, str]) ->
         raise StartupError("rendered Compose image pair differs from the release checkpoint")
     if restart_policies != ["no", "no"]:
         raise StartupError("Compose restart policies bypass systemd lifecycle ownership")
+    if CLEAN_HOST_WRAPPER is not None:
+        mounts = {item["target"]: (item["source"], item.get("read_only", False))
+                  for item in services["backend"]["volumes"]}
+        if mounts != clean_mounts(Path(env["INSPECTRA_STORAGE_ROOT"])):
+            raise StartupError("Clean host requires only its approved storage mounts")
+        if services["caddy"].get("volumes"):
+            raise StartupError("Clean host Caddy must not mount writable host storage")
+
+
+def clean_mounts(root: Path) -> dict[str, tuple[str, bool]]:
+    return {
+        "/var/lib/inspectra": (str(root / "state"), False),
+        "/var/cache/inspectra": (str(root / "cache"), False),
+        "/var/tmp/inspectra": (str(root / "tmp"), False),
+        "/usr/local/bin/inspectra-storage-entrypoint.sh": (str(SOURCE_ROOT / "deployment/storage-entrypoint.sh"), True),
+        "/opt/inspectra/artifacts/exact-knn": (str(root / "artifacts/exact-knn"), True),
+        "/opt/inspectra/artifacts/raw-patchcore": (str(root / "artifacts/raw-patchcore"), True),
+        "/var/cache/inspectra/torch/hub": (str(root / "artifacts/torch-hub"), True),
+    }
 
 
 def _compose_up_command(env_file: Path) -> list[str]:
@@ -377,7 +409,25 @@ def _stop_service(service: str, timeout_seconds: int) -> bool:
         expected_name = BACKEND_NAME if service == "backend" else CADDY_NAME
         if name != expected_name:
             return False
-        stopped = _run(["docker", "stop", "--time", str(timeout_seconds), container_id], timeout=timeout_seconds + 15)
+        if CLEAN_HOST_WRAPPER is not None:
+            # The clean host never asks Docker to escalate a grace timeout to SIGKILL.
+            stopped = _run(["docker", "kill", "--signal=SIGTERM", container_id], timeout=8)
+            if stopped.returncode != 0:
+                return False
+            deadline = time.monotonic() + timeout_seconds
+            while time.monotonic() < deadline:
+                state = _run(["docker", "inspect", "--format", "{{.State.Running}}", container_id], timeout=8)
+                if state.returncode != 0:
+                    return False
+                if state.stdout.strip() == "false":
+                    break
+                time.sleep(1)
+            else:
+                return False
+            continue
+        else:
+            stopped = _run(["docker", "stop", "--time", str(timeout_seconds), container_id],
+                           timeout=timeout_seconds + 15)
         if stopped.returncode != 0:
             return False
         state = _run(["docker", "inspect", "--format", "{{.State.Running}}", container_id], timeout=8)
@@ -390,7 +440,7 @@ def stop_stack() -> int:
     """Stop only the known Compose containers in reverse dependency order."""
     lock = _lock_release()
     try:
-        lifecycle = _run(["/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
+        lifecycle = _run([*_lifecycle_command(),
                           "verify-stop-safe"], timeout=8)
         if lifecycle.returncode != 0:
             print("Inspectra stop refused because lifecycle admission is open or workload state is active/unknown.",
@@ -420,7 +470,7 @@ def start_stack() -> int:
         refs = load_checkpoint(storage_root / STATE_RELATIVE)
         _check_images(refs)  # local immutable images only; no pull during boot
         lifecycle_probe = _run([
-            "/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
+            *_lifecycle_command(),
             "verify-image", refs["backend"], str(env_file),
         ], timeout=45)
         if lifecycle_probe.returncode != 0:
@@ -434,7 +484,7 @@ def start_stack() -> int:
         if not _container_running(MONGO_CONTAINER):
             raise StartupError("systemd-managed MongoDB container is not running")
         _wait_for_database(env_file, refs["backend"])
-        lifecycle = _run(["/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
+        lifecycle = _run([*_lifecycle_command(),
                           "recover-start"], timeout=35)
         if lifecycle.returncode != 0:
             raise StartupError("lifecycle admission could not be safely recovered for startup")
@@ -449,7 +499,7 @@ def start_stack() -> int:
     except StartupError as exc:
         print(f"Inspectra startup refused: {exc}", file=sys.stderr)
         if activated:
-            lifecycle = _run(["/usr/bin/python3", str(SOURCE_ROOT / "deployment/systemd/inspectra_safe_stop.py"),
+            lifecycle = _run([*_lifecycle_command(),
                               "fail-start"], timeout=70)
             if lifecycle.returncode == 0:
                 caddy_ok = _stop_service("caddy", 15)
